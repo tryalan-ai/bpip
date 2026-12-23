@@ -1639,9 +1639,9 @@ pub fn cmd_install(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
     let want_compile = opts.compile_pyc && !opts.no_compile
     let wheel_cache_dir = if eff_g.no_cache_dir { "" } else { http_opts.cache_dir.clone() }
 
-    // Load cached wheel metadata ONCE in parallel across all cores (zero duplicate stat / meta.tsv reads!)
+    // Load cached wheel metadata ONCE (parallel only when >= 8 wheels to avoid thread-pool wake overhead on tiny installs!)
     let top_counts: Map<str, u64> = Map.new()
-    let cached_metas: Vec<Option<CachedWheelMeta>> = if !wheel_cache_dir.is_empty() && to_install.len() >= 2 {
+    let cached_metas: Vec<Option<CachedWheelMeta>> = if !wheel_cache_dir.is_empty() && to_install.len() >= 8 {
         std.tasks.par_map<str, Option<CachedWheelMeta>>(wheel_paths.view_of()) { wp =>
             load_cached_wheel_meta(wp, wheel_cache_dir)
         }

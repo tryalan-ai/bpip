@@ -831,6 +831,15 @@ priv fn env_index_cache_key(target_norm: str, env: PythonEnv, cfg: IndexConfig) 
     sha256_hex(buf.view_of())
 }
 
+priv fn next_tab_span(text: str, start: u64, end: u64) -> (u64, u64) {
+    let i = start
+    while i < end && text.byte(i) != '\t' {
+        i += 1
+    }
+    let next = if i < end { i + 1 } else { end }
+    (i, next)
+}
+
 priv fn read_env_index_cache(cache_dir: str, key: str, target_norm: str) -> Option<Vec<DistCandidate>> needs { std.sys.Fs } {
     let path = std.path.join(std.path.join(cache_dir, "simple-env-v2"), "$key.tsv")
     let text_opt = (try std.sys.Fs.read_text(path)).ok()
@@ -850,31 +859,63 @@ priv fn read_env_index_cache(cache_dir: str, key: str, target_norm: str) -> Opti
         if line_end <= line_start {
             continue
         }
-        let lv: view str = text[line_start..line_end]
-        let cols = lv.to_owned().split("\t")
-        if cols.len() < 9 {
+
+        // Zero-copy 9-column tab scan directly over `text` (no per-line `split("\t")` Vec!)
+        let (c0_end, p1) = next_tab_span(text, line_start, line_end)
+        let (c1_end, p2) = next_tab_span(text, p1, line_end)
+        let (c2_end, p3) = next_tab_span(text, p2, line_end)
+        let (c3_end, p4) = next_tab_span(text, p3, line_end)
+        let (c4_end, p5) = next_tab_span(text, p4, line_end)
+        let (c5_end, p6) = next_tab_span(text, p5, line_end)
+        let (c6_end, p7) = next_tab_span(text, p6, line_end)
+        let (c7_end, p8) = next_tab_span(text, p7, line_end)
+        if p8 > line_end || c0_end == line_start || c1_end == p1 {
             continue
         }
-        let is_wheel = cols[0] == "1"
-        let ver_str = cols[1].clone()
-        let filename = cols[2].clone()
-        let url = cols[3].clone()
-        let yanked = cols[4] == "1"
-        let has_meta = cols[5] == "1"
-        let sha = cols[6].clone()
-        let rank_opt: Option<u64> = if is_wheel && !cols[7].is_empty() {
-            (try std.num.parse_u64(cols[7])).ok()
+
+        let is_wheel = text.byte(line_start) == '1'
+        let ver_v: view str = text[p1..c1_end]
+        let ver_str = ver_v.to_owned()
+        let ver = (try parse_version(ver_str)).ok()
+        let .Some(parsed_ver) = ver else { continue }
+
+        let fn_v: view str = text[p2..c2_end]
+        let filename = fn_v.to_owned()
+        let url_v: view str = text[p3..c3_end]
+        let url = url_v.to_owned()
+        let yanked = p4 < c4_end && text.byte(p4) == '1'
+        let has_meta = p5 < c5_end && text.byte(p5) == '1'
+
+        let hashes: Vec<(str, str)> = []
+        if p6 < c6_end {
+            let sha_v: view str = text[p6..c6_end]
+            hashes.push(("sha256", sha_v.to_owned()))
+        }
+
+        let rank_opt: Option<u64> = if is_wheel && p7 < c7_end {
+            let rk: u64 = 0
+            let ok_rk = true
+            for k in p7..c7_end {
+                let b = text.byte(k)
+                if b >= '0' && b <= '9' {
+                    rk = rk * 10 + (b - '0').to_u64()
+                } else {
+                    ok_rk = false
+                    break
+                }
+            }
+            if ok_rk { .Some(rk) } else { .None }
         } else {
             .None
         }
-        let build_tag = cols[8].clone()
 
-        let ver = (try parse_version(ver_str)).ok()
-        let .Some(parsed_ver) = ver else { continue }
-        let hashes: Vec<(str, str)> = []
-        if !sha.is_empty() {
-            hashes.push(("sha256", sha))
+        let build_tag = if p8 < line_end {
+            let bt_v: view str = text[p8..line_end]
+            bt_v.to_owned()
+        } else {
+            ""
         }
+
         let meta_url: Option<str> = if has_meta {
             let clean = strip_url_fragment(url)
             .Some("$clean.metadata")

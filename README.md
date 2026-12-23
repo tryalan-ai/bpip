@@ -60,17 +60,17 @@ Target any Python interpreter or virtual environment with `--python`:
 
 ## Benchmarks (`bpip` vs `pip 26.1.2` vs `uv 0.14.0`)
 
-Measured with `hyperfine 2.0.0` on macOS arm64 (Python 3.14.6, identical venvs, isolated caches, `--no-compile` for apples-to-apples parity with `uv` defaults) using [Astral's `uv` benchmark workloads](https://github.com/astral-sh/uv/blob/main/BENCHMARKS.md):
+Measured with `hyperfine 2.0.0` on macOS arm64 (Apple M1 Pro, APFS, Python 3.14.6, identical venvs, isolated caches, `--no-compile` for apples-to-apples parity with `uv` defaults) using [Astral's `uv` benchmark workloads](https://github.com/astral-sh/uv/blob/main/BENCHMARKS.md). See [notes/hill-climb.md](notes/hill-climb.md) for the full 7-iteration optimization log.
 
-| Benchmark | `pip 26.1.2` | `uv 0.14.0` | `bpip` (Blood) | `bpip` vs `pip` |
-|---|---:|---:|---:|---:|
-| `list` (30 pkgs) | 273.2 ms *(39.1 MiB)* | 15.9 ms *(17.5 MiB)* | **9.2 ms** *(5.9 MiB)* | **29.6x faster** |
-| `freeze` (30 pkgs) | 240.9 ms *(41.3 MiB)* | 13.5 ms *(17.4 MiB)* | **9.3 ms** *(5.8 MiB)* | **26.0x faster** |
-| `check` (30 pkgs) | 238.5 ms *(41.7 MiB)* | 15.4 ms *(18.4 MiB)* | **10.0 ms** *(5.9 MiB)* | **23.8x faster** |
-| Warm install: `requests` (5 pkgs, fresh venv) | 810.3 ms *(70.8 MiB)* | 80.1 ms clone / 116.1 ms copy | **59.2 ms** *(med 46.7 ms)* | **13.7x faster** |
-| Warm install: `black` (7 pkgs, fresh venv) | 857.0 ms *(68.2 MiB)* | 85.8 ms clone / 148.8 ms copy | **66.9 ms** *(med 62.9 ms)* | **12.8x faster** |
-| Warm install: `trio.lock.txt` (29 pkgs, fresh venv) | 2,488.3 ms *(72.5 MiB)* | 163.9 ms clone / 1,158.0 ms copy | **710.0 ms** *(med 682.0 ms)* | **3.5x faster** |
-| Warm resolution: `trio.in` (29 pkgs) | 990.0 ms *(73.6 MiB)* | 24.3 ms *(29.8 MiB)* | **54.4 ms** *(med 50.1 ms)* | **18.2x faster** |
+| Benchmark | `pip 26.1.2` | `uv 0.14.0` | `bpip` (Blood) | `bpip` vs `pip` | `bpip` vs `uv` | `bpip` RSS |
+|---|---:|---:|---:|---:|---:|---:|
+| `list` (30 pkgs) | 188.0 ms | 12.4 ms | **5.5 ms** *(med 4.6)* | **34.0x faster** | **2.25x faster** | 4.3 MiB |
+| `freeze` (30 pkgs) | 212.8 ms | 12.7 ms | **4.9 ms** *(med 4.8)* | **43.5x faster** | **2.58x faster** | 4.3 MiB |
+| `check` (30 pkgs) | 216.1 ms | 13.3 ms | **4.5 ms** *(med 4.4)* | **47.6x faster** | **2.93x faster** | 4.3 MiB |
+| Warm install: `requests` (5 pkgs, fresh venv) | 726.8 ms | 76.7 ms | **10.8 ms** *(med 10.7)* | **67.1x faster** | **7.09x faster** | 8.5 MiB |
+| Warm install: `black` (7 pkgs, fresh venv) | 692.5 ms | 79.1 ms | **14.9 ms** *(med 12.8)* | **46.4x faster** | **5.30x faster** | 9.1 MiB |
+| Warm install: `trio.lock.txt` (29 pkgs, fresh venv) | 1,683.8 ms | 155.6 ms | **71.7 ms** *(med 71.1)* | **23.5x faster** | **2.17x faster** | 18.3 MiB |
+| Warm resolution: `trio.in` (29 pkgs) | 860.0 ms | 19.9 ms | **13.2 ms** *(med 13.2)* | **65.2x faster** | **1.51x faster** | 16.6 MiB |
 
 Reproduce locally:
 
@@ -110,7 +110,7 @@ Reproduce locally:
 
 - Isolated PEP 517 build environments (auto-provisioning `[build-system].requires` into a temporary venv for sdists without pre-installed build tools) are not yet implemented; wheels install without Python build tools.
 - VCS (`git+https://...`) cloning is not yet implemented.
-- Warm wheel installs unpack `.whl` archives sequentially rather than using a pre-unpacked APFS `clonefile()` / hardlink cache.
+- On macOS APFS, warm installs use single-syscall `clonefile(2)` directory cloning from the unpacked wheel cache; Linux falls back to parallel file copies (reflink/`FICLONE` support can be added similarly).
 
 ## Contributing
 

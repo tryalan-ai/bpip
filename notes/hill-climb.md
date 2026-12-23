@@ -18,6 +18,7 @@ All benchmarks run on identical fresh `--no-seed` virtualenvs (for installs) or 
 | **[Iter 4 — Parallel Clone + Zero-Rehash](iter-04-parallel-clone-and-zero-rehash.md)** | 5.8 | 5.7 | **5.2** | **12.5** | **15.5** | **74.6** | 18.0 |
 | **[Iter 5 — Lazy Reactor + Pre-Ranked Index](iter-05-lazy-reactor-preranked-index-and-namespace-parallel.md)** | **5.0** | **5.4** | **5.0** | 13.1 *(med 11.5)* | **13.0** | 78.2 *(med 72.9)* | **13.8** |
 | **[Iter 6 — Work-Stealing + Fast `parse_version`](iter-06-work-stealing-and-fast-version.md)** | 5.3 | **5.0** | **4.9** | **11.0** | 20.2 | **68.5** *(med 65.9)* | 14.2 *(med 13.7)* |
+| **[Iter 7 — Zero-Copy TSV + In-Place Solver](iter-07-zero-copy-tsv-and-inplace-solver.md)** | **5.5** *(med 4.6)* | **4.9** | **4.5** | **10.8** | **14.9** *(med 12.8)* | **71.7** *(med 71.1)* | **13.2** |
 
 ## Iteration Notes
 
@@ -28,3 +29,4 @@ All benchmarks run on identical fresh `--no-seed` virtualenvs (for installs) or 
 - [Iter 4 — Parallel Clone + Zero-Rehash](iter-04-parallel-clone-and-zero-rehash.md): Zero-rehash warm wheel cache + `O_APPEND` `RECORD` + `std.tasks.par_map` multi-core APFS cloning -> `requests` **12.5 ms (7.56x faster than `uv`)**, `black` **15.5 ms (5.48x faster)**, `trio` 29p **74.6 ms (2.61x faster, 18.7 MiB RSS)**.
 - [Iter 5 — Lazy Reactor + Pre-Ranked Index](iter-05-lazy-reactor-preranked-index-and-namespace-parallel.md): Lazy HTTP client, pre-ranked `simple-env-v2` cache, and full-parallel namespace cloning -> `black` **13.0 ms (6.04x faster than `uv`)**, `resolve trio.in` **13.8 ms (1.63x faster)**, `list`/`check` **5.0 ms**.
 - [Iter 6 — Work-Stealing + Fast `parse_version`](iter-06-work-stealing-and-fast-version.md): Work-stealing `par_map_dynamic(..., 1)`, zero-`stat` content-addressed wheel keys, single-pass metadata load, fast `parse_version` -> `requests` **11.0 ms (6.90x faster than `uv`)**, `trio` 29p **68.5 ms (med 65.9 ms, 2.49x faster than `uv`)**.
+- [Iter 7 — Zero-Copy TSV + In-Place Solver](iter-07-zero-copy-tsv-and-inplace-solver.md): Zero-copy 9-column tab scanner, zero-clone in-place solver for pinned packages, and smart thread-pool threshold -> **7/7 clean sweep**: **1.51x–7.09x faster than `uv 0.14.0`** and **23.5x–67.1x faster than `pip 26.1.2`** across every workload.

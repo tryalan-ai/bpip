@@ -1065,6 +1065,55 @@ priv fn pick_next_unresolved(
     best_pkg
 }
 
+/// Apply `choice` directly in-place on `state` (zero SearchState cloning for pinned single-candidate packages!).
+priv fn assign_in_place_and_solve(
+    move next_state: SearchState,
+    pkg_norm: str,
+    move ch: Choice,
+    installed_map: Map<str, InstalledDist>,
+    constraint_map: Map<str, SpecifierSet>,
+    hash_map: Map<str, Vec<(str, str)>>,
+    env: PythonEnv,
+    index_cfg: IndexConfig,
+    opts: ResolveOptions,
+    mut cache: ResolverCache
+) -> Option<SearchState> needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock,
+    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks
+} {
+    if next_state.reqs.get_view(pkg_norm) is .Some(rc) {
+        merge_extras_into(mut ch.extras, rc.extras.view_of())
+        if rc.requested {
+            ch.requested = true
+        }
+    }
+
+    expand_choice_requires_dist(
+        mut next_state,
+        pkg_norm,
+        ch.requires_dist.view_of(),
+        ch.extras.view_of(),
+        mut ch.deps,
+        env,
+        index_cfg,
+        hash_map,
+        opts
+    )
+
+    next_state.chosen.insert(pkg_norm.clone(), ch)
+
+    solve_backtrack(
+        move next_state,
+        installed_map,
+        constraint_map,
+        hash_map,
+        env,
+        index_cfg,
+        opts,
+        mut cache
+    )
+}
+
 /// Apply `choice` for `pkg_norm` onto a cloned copy of `base_state` and recurse.
 priv fn try_assign_and_solve(
     base_state: SearchState,
@@ -1268,6 +1317,8 @@ priv fn solve_backtrack(
         tried_versions.insert(tried_installed_canonical)
     }
 
+    let single_cand_only = ranked_cands.len() == 1
+
     for cand in ranked_cands {
         let vkey = cand.version.canonical()
         if tried_versions.contains(vkey) {
@@ -1332,6 +1383,21 @@ priv fn solve_backtrack(
             local_path: .None
             requires_dist: reqs
             deps: []
+        }
+
+        if single_cand_only {
+            return assign_in_place_and_solve(
+                move state,
+                pkg_norm,
+                move choice,
+                installed_map,
+                constraint_map,
+                hash_map,
+                env,
+                index_cfg,
+                opts,
+                mut cache
+            )
         }
 
         if try_assign_and_solve(
