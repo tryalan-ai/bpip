@@ -808,6 +808,214 @@ pub fn fetch_package_candidates(norm_name: str, cfg: IndexConfig) -> Vec<DistCan
     out
 }
 
+priv fn env_index_cache_key(target_norm: str, env: PythonEnv, cfg: IndexConfig) -> str {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("simple-env-v1\n")
+    buf.push_str(target_norm)
+    buf.push_byte('\n')
+    buf.push_str(cfg.index_url)
+    buf.push_byte('\n')
+    for u in cfg.extra_index_urls {
+        buf.push_str(u)
+        buf.push_byte('\n')
+    }
+    buf.push_str(env.version)
+    buf.push_byte('\n')
+    let ntags = if env.supported_tags.len() < 4 { env.supported_tags.len() } else { 4u64 }
+    for i in 0..ntags {
+        buf.push_str(env.supported_tags[i].to_str())
+        buf.push_byte('\n')
+    }
+    sha256_hex(buf.view_of())
+}
+
+priv fn read_env_index_cache(cache_dir: str, key: str, target_norm: str) -> Option<Vec<DistCandidate>> needs { std.sys.Fs } {
+    let path = std.path.join(std.path.join(cache_dir, "simple-env-v1"), "$key.tsv")
+    let text_opt = (try std.sys.Fs.read_text(path)).ok()
+    let .Some(text) = text_opt else { return .None }
+    let out: Vec<DistCandidate> = []
+    let pos: u64 = 0
+    let n = text.len()
+    while pos < n {
+        let line_start = pos
+        while pos < n && text.byte(pos) != '\n' {
+            pos += 1
+        }
+        let line_end = pos
+        if pos < n && text.byte(pos) == '\n' {
+            pos += 1
+        }
+        if line_end <= line_start {
+            continue
+        }
+        let lv: view str = text[line_start..line_end]
+        let cols = lv.to_owned().split("\t")
+        if cols.len() < 7 {
+            continue
+        }
+        let is_wheel = cols[0] == "1"
+        let ver_str = cols[1].clone()
+        let filename = cols[2].clone()
+        let url = cols[3].clone()
+        let yanked = cols[4] == "1"
+        let has_meta = cols[5] == "1"
+        let sha = cols[6].clone()
+
+        let ver = (try parse_version(ver_str)).ok()
+        let .Some(parsed_ver) = ver else { continue }
+        let wheel_info: Option<WheelFilename> = if is_wheel {
+            parse_wheel_filename(filename)
+        } else {
+            .None
+        }
+        let hashes: Vec<(str, str)> = []
+        if !sha.is_empty() {
+            hashes.push(("sha256", sha))
+        }
+        let meta_url: Option<str> = if has_meta {
+            let clean = strip_url_fragment(url)
+            .Some("$clean.metadata")
+        } else {
+            .None
+        }
+        out.push(DistCandidate {
+            name: target_norm.clone()
+            filename
+            url
+            version: parsed_ver
+            version_str: ver_str
+            is_wheel
+            wheel_info
+            requires_python: .None
+            hashes
+            yanked
+            yanked_reason: ""
+            has_core_metadata: has_meta
+            metadata_url: meta_url
+            local_path: .None
+        })
+    }
+    .Some(out)
+}
+
+priv fn write_env_index_cache(cache_dir: str, key: str, cands: [DistCandidate]) needs { std.sys.Fs } {
+    let dir = std.path.join(cache_dir, "simple-env-v1")
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let path = std.path.join(dir, "$key.tsv")
+    let out = std.bytes.Bytes.with_capacity(cands.len() * 140)
+    for c in cands {
+        out.push_str(if c.is_wheel { "1\t" } else { "0\t" })
+        out.push_str(c.version_str)
+        out.push_byte('\t')
+        out.push_str(c.filename)
+        out.push_byte('\t')
+        out.push_str(c.url)
+        out.push_byte('\t')
+        out.push_str(if c.yanked { "1\t" } else { "0\t" })
+        out.push_str(if c.has_core_metadata { "1\t" } else { "0\t" })
+        let sha = ""
+        for h in c.hashes {
+            if h.0 == "sha256" {
+                sha = h.1.clone()
+                break
+            }
+        }
+        out.push_str(sha)
+        out.push_byte('\n')
+    }
+    let _ = try write_bytes_fast(path, out.view_of())
+}
+
+/// Fast environment-scoped candidate fetch: caches only env-compatible candidates (best wheel + sdist
+/// per version) in `<cache_dir>/simple-env-v1/<key>.tsv`, shrinking megabytes of PyPI JSON to ~2 KB.
+pub fn fetch_package_candidates_for_env(
+    norm_name: str,
+    env: PythonEnv,
+    cfg: IndexConfig,
+    require_hashes: bool,
+) -> Vec<DistCandidate>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks }
+    fails { HttpError }
+{
+    let target_norm = normalize_name(norm_name)
+    let use_env_cache = !cfg.http.no_cache && !cfg.http.cache_dir.is_empty() && cfg.find_links.len() == 0 && !cfg.no_index && !require_hashes
+    let cache_key = if use_env_cache {
+        env_index_cache_key(target_norm, env, cfg)
+    } else {
+        ""
+    }
+
+    if use_env_cache {
+        if read_env_index_cache(cfg.http.cache_dir, cache_key, target_norm) is .Some(cached) {
+            return cached
+        }
+    }
+
+    let raw = fetch_package_candidates(target_norm, cfg)?
+    if !use_env_cache {
+        return raw
+    }
+
+    // Filter to env-compatible candidates (Requires-Python + wheel tag) and keep best wheel + sdist per version
+    let py_ver = (try parse_version(env.version)).ok()
+    let best_wheel_idx: Map<str, (u64, u64)> = Map.new()
+    let best_sdist_idx: Map<str, u64> = Map.new()
+
+    for i in 0..raw.len() {
+        let c = raw[i]
+        if c.requires_python is .Some(rp) {
+            if py_ver is .Some(pv) {
+                if !rp.contains(pv, true) {
+                    continue
+                }
+            }
+        }
+        let vkey = c.version.canonical()
+        if c.is_wheel {
+            let wf_opt: Option<WheelFilename> = match c.wheel_info {
+                .Some(w) => .Some(w.clone())
+                .None => parse_wheel_filename(c.filename)
+            }
+            let .Some(wf) = wf_opt else { continue }
+            let .Some(rank) = wheel_rank_in_map(wf, env.tag_ranks) else { continue }
+            match best_wheel_idx.get_view(vkey) {
+                .Some(prev) => {
+                    let prev_rank = prev.1
+                    if rank < prev_rank {
+                        best_wheel_idx.insert(vkey, (i, rank))
+                    }
+                }
+                .None => {
+                    best_wheel_idx.insert(vkey, (i, rank))
+                }
+            }
+        } else {
+            if !best_sdist_idx.contains(vkey) {
+                best_sdist_idx.insert(vkey, i)
+            }
+        }
+    }
+
+    let keep_idx: Set<u64> = Set.new()
+    let wvals = best_wheel_idx.values_view()
+    for i in 0..wvals.len() {
+        let _ = keep_idx.insert(wvals[i].0)
+    }
+    let svals = best_sdist_idx.values_view()
+    for i in 0..svals.len() {
+        let _ = keep_idx.insert(svals[i])
+    }
+
+    let compact: Vec<DistCandidate> = Vec.with_capacity<DistCandidate>(keep_idx.len())
+    for i in 0..raw.len() {
+        if keep_idx.contains(i) {
+            compact.push(raw[i].clone())
+        }
+    }
+    write_env_index_cache(cfg.http.cache_dir, cache_key, compact.view_of())
+    compact
+}
+
 priv fn is_top_level_dist_info_metadata(entry_path: str) -> bool {
     if !entry_path.ends_with(".dist-info/METADATA") {
         return false
@@ -831,7 +1039,7 @@ priv fn extract_wheel_metadata(wheel_path: str) -> Option<DistMetadata> needs { 
         if is_top_level_dist_info_metadata(entries[i].path) {
             if (try arch.bytes_at(i, zip.Options.default())).ok() is .Some(meta_bytes) {
                 let text = bytes_to_utf8_lossy(meta_bytes.view_of())
-                return .Some(parse_metadata(text))
+                return .Some(parse_metadata_headers_only(text))
             }
         }
     }
@@ -861,19 +1069,74 @@ priv fn copy_http_options_for_metadata(opts: HttpOptions) -> HttpOptions needs {
     }
 }
 
+priv fn read_compact_meta_cache(cache_dir: str, url_key: str) -> Option<DistMetadata> needs { std.sys.Fs } {
+    let key = sha256_hex(std.bytes.of_str(url_key).view_of())
+    let path = std.path.join(std.path.join(cache_dir, "meta-v1"), "$key.txt")
+    let text_opt = (try std.sys.Fs.read_text(path)).ok()
+    let .Some(text) = text_opt else { return .None }
+    .Some(parse_metadata_headers_only(text))
+}
+
+priv fn write_compact_meta_cache(cache_dir: str, url_key: str, meta: DistMetadata) needs { std.sys.Fs } {
+    let dir = std.path.join(cache_dir, "meta-v1")
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let key = sha256_hex(std.bytes.of_str(url_key).view_of())
+    let path = std.path.join(dir, "$key.txt")
+    let out = std.bytes.Bytes.new()
+    if !meta.name.is_empty() {
+        out.push_str("Name: ")
+        out.push_str(meta.name)
+        out.push_byte('\n')
+    }
+    if !meta.version.is_empty() {
+        out.push_str("Version: ")
+        out.push_str(meta.version)
+        out.push_byte('\n')
+    }
+    if !meta.requires_python.is_empty() {
+        out.push_str("Requires-Python: ")
+        out.push_str(meta.requires_python)
+        out.push_byte('\n')
+    }
+    for ex in meta.provides_extra {
+        out.push_str("Provides-Extra: ")
+        out.push_str(ex)
+        out.push_byte('\n')
+    }
+    for rd in meta.requires_dist {
+        out.push_str("Requires-Dist: ")
+        out.push_str(rd)
+        out.push_byte('\n')
+    }
+    let _ = try write_bytes_fast(path, out.view_of())
+}
+
 /// Fetch package core metadata for a candidate:
+/// 0. Tiny compact `<cache_dir>/meta-v1/<hash>.txt` cache (~200 bytes, zero README body)
 /// 1. PEP 658 `.metadata` fast path (cached on disk via `http_get`)
 /// 2. Fallback: download wheel to cache (or read local wheel) and extract `*.dist-info/METADATA`
 pub fn fetch_candidate_metadata(cand: DistCandidate, cfg: IndexConfig) -> Option<DistMetadata>
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks }
 {
+    let meta_cache_key = strip_url_fragment(cand.url)
+    let use_meta_cache = !cfg.http.no_cache && !cfg.http.cache_dir.is_empty()
+    if use_meta_cache {
+        if read_compact_meta_cache(cfg.http.cache_dir, meta_cache_key) is .Some(cached_meta) {
+            return .Some(cached_meta)
+        }
+    }
+
     // 1. PEP 658 fast path
     if cand.metadata_url is .Some(meta_url) {
         let meta_http = copy_http_options_for_metadata(cfg.http)
         if (try http_get(meta_url, "text/plain, */*", meta_http)).ok() is .Some(res) {
             if res.status >= 200u16 && res.status < 300u16 {
                 let text = bytes_to_utf8_lossy(res.body.view_of())
-                return .Some(parse_metadata(text))
+                let parsed = parse_metadata_headers_only(text)
+                if use_meta_cache {
+                    write_compact_meta_cache(cfg.http.cache_dir, meta_cache_key, parsed)
+                }
+                return .Some(parsed)
             }
         }
     }
@@ -885,7 +1148,12 @@ pub fn fetch_candidate_metadata(cand: DistCandidate, cfg: IndexConfig) -> Option
             .None => (try download_to_cache(cand.url, cand.hashes.view_of(), cfg.http)).ok()
         }
         if wheel_path_opt is .Some(wp) {
-            return extract_wheel_metadata(wp)
+            if extract_wheel_metadata(wp) is .Some(parsed) {
+                if use_meta_cache {
+                    write_compact_meta_cache(cfg.http.cache_dir, meta_cache_key, parsed)
+                }
+                return .Some(parsed)
+            }
         }
     }
 

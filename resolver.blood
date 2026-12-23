@@ -720,7 +720,9 @@ priv fn build_direct_url_choice(
 /// Cached Simple API / find-links candidate lookup.
 priv fn get_candidates_cached(
     pkg_norm: str,
+    env: PythonEnv,
     index_cfg: IndexConfig,
+    require_hashes: bool,
     mut cache: ResolverCache
 ) -> Vec<DistCandidate> needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock,
@@ -735,7 +737,7 @@ priv fn get_candidates_cached(
     }
 
     let fetched: Result<Vec<DistCandidate>, str> = try {
-        let cs = fetch_package_candidates(pkg_norm, index_cfg)?
+        let cs = fetch_package_candidates_for_env(pkg_norm, env, index_cfg, require_hashes)?
         Result.Ok(cs)
     } catch {
         HttpError { url: _, message } => Result.Err("failed fetching index candidates for '$pkg_norm': $message")
@@ -1233,7 +1235,7 @@ priv fn solve_backtrack(
     }
 
     // 5. Fetch & rank index candidates (cached in memory for instant backtracking)
-    let raw_cands = get_candidates_cached(pkg_norm, index_cfg, mut cache)
+    let raw_cands = get_candidates_cached(pkg_norm, env, index_cfg, opts.require_hashes, mut cache)
     let ranked_cands = filter_and_rank_candidates(raw_cands.view_of(), eff_spec, env, opts)
 
     if ranked_cands.len() == 0 {

@@ -144,7 +144,7 @@ priv fn read_http_cache(cache_dir: str, url: str, accept: str) -> Option<HttpRes
     })
 }
 
-priv fn write_bytes_fast(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn write_bytes_fast(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(path, .Truncate)?
     defer std.sys.Fs.close_quiet(move fd)
     if data.len() > 0 {
