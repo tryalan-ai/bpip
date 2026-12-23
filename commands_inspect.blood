@@ -1,0 +1,1882 @@
+namespace bpip
+
+// ============================================================================
+// Shared CLI & Formatting Helpers
+// ============================================================================
+
+priv fn inspect_split_eq(arg: str) -> Option<(str, str)> {
+    let eq = (try arg.find("=")).ok()
+    let .Some(idx) = eq else { return .None }
+    let k: view str = arg[0..idx]
+    let v: view str = arg[idx + 1..arg.len()]
+    .Some((k.to_owned(), v.to_owned()))
+}
+
+priv fn push_repeat_byte(mut buf: std.bytes.Bytes, ch: u8, count: u64) {
+    for _ in 0..count {
+        buf.push_byte(ch)
+    }
+}
+
+priv fn push_padded_right(mut buf: std.bytes.Bytes, s: str, width: u64) {
+    buf.push_str(s)
+    if s.len() < width {
+        push_repeat_byte(mut buf, ' ', width - s.len())
+    }
+}
+
+priv fn json_push_str(mut buf: std.bytes.Bytes, s: str) {
+    buf.push_str(std.json.encode(s))
+}
+
+priv fn json_push_str_array(mut buf: std.bytes.Bytes, items: [str], indent: str) {
+    if items.len() == 0 {
+        buf.push_str("[]")
+        return
+    }
+    buf.push_str("[\n")
+    for i in 0..items.len() {
+        buf.push_str(indent)
+        buf.push_str("  ")
+        json_push_str(mut buf, items[i])
+        if i + 1 < items.len() {
+            buf.push_byte(',')
+        }
+        buf.push_byte('\n')
+    }
+    buf.push_str(indent)
+    buf.push_byte(']')
+}
+
+priv fn strip_file_scheme(url: str) -> str {
+    if url.starts_with("file://") {
+        let rest: view str = url[7..url.len()]
+        url_percent_decode(rest.to_owned())
+    } else {
+        url.clone()
+    }
+}
+
+priv fn dist_is_editable(d: InstalledDist) -> bool {
+    if d.editable_location.is_some() {
+        return true
+    }
+    if d.direct_url is .Some(du) && du.editable {
+        return true
+    }
+    false
+}
+
+priv fn dist_editable_location(d: InstalledDist) -> str {
+    if d.editable_location is .Some(loc) && !loc.is_empty() {
+        return loc.clone()
+    }
+    if d.direct_url is .Some(du) && du.editable {
+        if du.url.starts_with("file://") {
+            return strip_file_scheme(du.url)
+        }
+        return du.url.clone()
+    }
+    ""
+}
+
+/// Return indices `0..dists.len()` sorted case-insensitively by `dist.name`.
+priv fn sorted_dist_indices(dists: [InstalledDist]) -> Vec<u64> {
+    let n = dists.len()
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0..n {
+        order.push(i)
+    }
+    if n <= 1 {
+        return order
+    }
+    let gap = n / 2
+    while gap > 0 {
+        for i in gap..n {
+            let j = i
+            while j >= gap {
+                let a = dists[order[j - gap]].name
+                let b = dists[order[j]].name
+                let cmp = cmp_ascii_icase(a, b)
+                let swap = match cmp {
+                    .Greater => true
+                    .Equal => cmp_ascii_lex(a, b) is .Greater
+                    .Less => false
+                }
+                if swap {
+                    let tmp = order[j]
+                    order[j] = order[j - gap]
+                    order[j - gap] = tmp
+                    j -= gap
+                } else {
+                    break
+                }
+            }
+        }
+        gap /= 2
+    }
+    order
+}
+
+/// Return direct non-extra dependencies of a dist that apply in `marker_env`.
+priv fn dist_direct_requires(dist: InstalledDist, marker_env: MarkerEnv) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for req_str in dist.metadata.requires_dist {
+        if (try parse_requirement(req_str)).ok() is .Some(req) {
+            if req.marker is .Some(m) {
+                if !eval_marker(m, marker_env, "") {
+                    continue
+                }
+            }
+            if !seen.contains(req.normalized_name) {
+                seen.insert(req.normalized_name.clone())
+                out.push(req.name.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Build reverse dependency map: normalized_dep_name -> sorted list of requiring dist names.
+priv fn build_required_by(dists: [InstalledDist], marker_env: MarkerEnv) -> Map<str, Vec<str>> {
+    let rev: Map<str, Vec<str>> = Map.new()
+    for i in 0..dists.len() {
+        let d = dists[i]
+        let seen_deps: Set<str> = Set.new()
+        for req_str in d.metadata.requires_dist {
+            if (try parse_requirement(req_str)).ok() is .Some(req) {
+                if req.marker is .Some(m) {
+                    if !eval_marker(m, marker_env, "") {
+                        continue
+                    }
+                }
+                if seen_deps.contains(req.normalized_name) {
+                    continue
+                }
+                seen_deps.insert(req.normalized_name.clone())
+                let list: Vec<str> = match rev.get_view(req.normalized_name) {
+                    .Some(existing) => existing.to_owned()
+                    .None => []
+                }
+                let already = false
+                for ex in list {
+                    if eq_ascii_icase(ex, d.name) {
+                        already = true
+                        break
+                    }
+                }
+                if !already {
+                    list.push(d.name.clone())
+                    rev.insert(req.normalized_name.clone(), list)
+                }
+            }
+        }
+    }
+    let sorted_rev: Map<str, Vec<str>> = Map.new()
+    let keys = rev.keys_view()
+    for k in keys {
+        if rev.get_view(k) is .Some(vals) {
+            let v = vals.to_owned()
+            sort_strs_icase(mut v)
+            sorted_rev.insert(k.clone(), v)
+        }
+    }
+    sorted_rev
+}
+
+priv fn format_direct_url_freeze(dist: InstalledDist, du: DirectUrl) -> str {
+    if du.editable || dist_is_editable(dist) {
+        if !du.vcs.is_empty() {
+            let out = std.bytes.Bytes.new()
+            out.push_str("-e ")
+            out.push_str(du.vcs)
+            out.push_byte('+')
+            out.push_str(du.url)
+            if !du.commit_id.is_empty() {
+                out.push_byte('@')
+                out.push_str(du.commit_id)
+            } else if !du.requested_revision.is_empty() {
+                out.push_byte('@')
+                out.push_str(du.requested_revision)
+            }
+            out.push_str("#egg=")
+            out.push_str(dist.name)
+            return out.to_str() ?? "-e ${du.url}"
+        }
+        if du.url.starts_with("file://") {
+            let p = strip_file_scheme(du.url)
+            return "-e $p"
+        }
+        let loc = dist_editable_location(dist)
+        if !loc.is_empty() {
+            return "-e $loc"
+        }
+        return "-e ${du.url}"
+    }
+
+    if !du.vcs.is_empty() {
+        let out = std.bytes.Bytes.new()
+        out.push_str(dist.name)
+        out.push_str(" @ ")
+        out.push_str(du.vcs)
+        out.push_byte('+')
+        out.push_str(du.url)
+        if !du.commit_id.is_empty() {
+            out.push_byte('@')
+            out.push_str(du.commit_id)
+        } else if !du.requested_revision.is_empty() {
+            out.push_byte('@')
+            out.push_str(du.requested_revision)
+        }
+        return out.to_str() ?? "${dist.name} @ ${du.url}"
+    }
+    "${dist.name} @ ${du.url}"
+}
+
+priv fn format_freeze_line(dist: InstalledDist) -> str {
+    if dist.direct_url is .Some(du) {
+        return format_direct_url_freeze(dist, du)
+    }
+    if dist_is_editable(dist) {
+        let loc = dist_editable_location(dist)
+        if !loc.is_empty() {
+            return "-e $loc"
+        }
+        return "-e ${dist.location}"
+    }
+    "${dist.name}==${dist.version}"
+}
+
+priv fn build_index_config(
+    g: GlobalOpts,
+    index_url: str,
+    extra_index_urls: [str],
+    no_index: bool,
+    find_links: [str]
+) -> IndexConfig needs { std.sys.Env } {
+    let eff_index = index_url.clone()
+    let eff_extra: Vec<str> = []
+    for u in extra_index_urls {
+        eff_extra.push(u.clone())
+    }
+    let eff_no_index = no_index
+    let eff_find_links: Vec<str> = []
+    for fl in find_links {
+        eff_find_links.push(fl.clone())
+    }
+
+    if !g.isolated {
+        if eff_index.is_empty() {
+            if std.sys.Env.var("PIP_INDEX_URL") is .Some(v) && !v.trim().is_empty() {
+                eff_index = v.trim()
+            }
+        }
+        if std.sys.Env.var("PIP_EXTRA_INDEX_URL") is .Some(v) {
+            for tok in v.split(" ") {
+                let t = tok.trim()
+                if !t.is_empty() {
+                    eff_extra.push(t)
+                }
+            }
+        }
+        if !eff_no_index {
+            if std.sys.Env.var("PIP_NO_INDEX") is .Some(v) {
+                let low = to_ascii_lower(v.trim())
+                if low == "1" || low == "true" || low == "yes" || low == "on" {
+                    eff_no_index = true
+                }
+            }
+        }
+        if std.sys.Env.var("PIP_FIND_LINKS") is .Some(v) {
+            for tok in v.split(" ") {
+                let t = tok.trim()
+                if !t.is_empty() {
+                    eff_find_links.push(t)
+                }
+            }
+        }
+    }
+
+    if eff_index.is_empty() {
+        eff_index = "https://pypi.org/simple"
+    }
+
+    IndexConfig {
+        index_url: eff_index
+        extra_index_urls: eff_extra
+        find_links: eff_find_links
+        no_index: eff_no_index
+        http: make_http_options(g, [])
+    }
+}
+
+// ============================================================================
+// 1. pip list
+// ============================================================================
+
+priv struct ListEntry {
+    pub name: str
+    pub version: str
+    pub latest_version: str = ""
+    pub latest_filetype: str = ""
+    pub editable_location: str = ""
+}
+
+priv fn print_list_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = """
+Usage:   
+  pip list [options]
+
+Description:
+  List installed packages, including editables.
+  
+  Packages are listed in a case-insensitive sorted order.
+
+List Options:
+  -o, --outdated              List outdated packages
+  -u, --uptodate              List uptodate packages
+  -e, --editable              List editable projects.
+  -l, --local                 If in a virtualenv that has global access, do not list globally-installed packages.
+  --user                      Only output packages installed in user-site.
+  --path <path>               Restrict to the specified installation path for listing packages (can be used multiple times).
+  --pre                       Include pre-release and development versions. By default, pip only finds stable versions.
+  --format <list_format>      Select the output format among: columns (default), freeze, or json.
+  --not-required              List packages that are not dependencies of installed packages.
+  --exclude-editable          Exclude editable package from output.
+  --include-editable          Include editable package in output.
+  --exclude <package>         Exclude specified package from the output
+
+Package Index Options:
+  -i, --index-url <url>       Base URL of the Python Package Index (default https://pypi.org/simple).
+  --extra-index-url <url>     Extra URLs of package indexes to use in addition to --index-url.
+  --no-index                  Ignore package index (only looking at --find-links URLs instead).
+  -f, --find-links <url>      If a URL or path to an html file, then parse for links to archives.
+"""
+    write_out_str(text)?
+}
+
+pub fn cmd_list(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+} fails { std.sys.IoError } {
+    let format = "columns"
+    let outdated = false
+    let uptodate = false
+    let editable_only = false
+    let local_only = false
+    let user_only = false
+    let paths: Vec<str> = []
+    let include_pre = false
+    let not_required = false
+    let exclude_editable = false
+    let excludes: Set<str> = Set.new()
+    let index_url = ""
+    let extra_index_urls: Vec<str> = []
+    let no_index = false
+    let find_links: Vec<str> = []
+
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            print_list_help()?
+            return 0
+        }
+        if arg == "-o" || arg == "--outdated" {
+            outdated = true
+            i += 1
+            continue
+        }
+        if arg == "-u" || arg == "--uptodate" {
+            uptodate = true
+            i += 1
+            continue
+        }
+        if arg == "-e" || arg == "--editable" {
+            editable_only = true
+            i += 1
+            continue
+        }
+        if arg == "-l" || arg == "--local" {
+            local_only = true
+            i += 1
+            continue
+        }
+        if arg == "--user" {
+            user_only = true
+            i += 1
+            continue
+        }
+        if arg == "--pre" {
+            include_pre = true
+            i += 1
+            continue
+        }
+        if arg == "--not-required" {
+            not_required = true
+            i += 1
+            continue
+        }
+        if arg == "--exclude-editable" {
+            exclude_editable = true
+            i += 1
+            continue
+        }
+        if arg == "--include-editable" {
+            exclude_editable = false
+            i += 1
+            continue
+        }
+        if arg == "--no-index" {
+            no_index = true
+            i += 1
+            continue
+        }
+        if arg == "--format" && i + 1 < args.len() {
+            format = to_ascii_lower(args[i + 1])
+            i += 2
+            continue
+        }
+        if arg == "--path" && i + 1 < args.len() {
+            paths.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if arg == "--exclude" && i + 1 < args.len() {
+            excludes.insert(normalize_name(args[i + 1]))
+            i += 2
+            continue
+        }
+        if (arg == "-i" || arg == "--index-url") && i + 1 < args.len() {
+            index_url = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if arg == "--extra-index-url" && i + 1 < args.len() {
+            extra_index_urls.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if (arg == "-f" || arg == "--find-links") && i + 1 < args.len() {
+            find_links.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if inspect_split_eq(arg) is .Some((k, v)) {
+            if k == "--format" {
+                format = to_ascii_lower(v)
+                i += 1
+                continue
+            }
+            if k == "--path" {
+                paths.push(v)
+                i += 1
+                continue
+            }
+            if k == "--exclude" {
+                excludes.insert(normalize_name(v))
+                i += 1
+                continue
+            }
+            if k == "--index-url" || k == "-i" {
+                index_url = v
+                i += 1
+                continue
+            }
+            if k == "--extra-index-url" {
+                extra_index_urls.push(v)
+                i += 1
+                continue
+            }
+            if k == "--find-links" || k == "-f" {
+                find_links.push(v)
+                i += 1
+                continue
+            }
+        }
+        write_err_str("ERROR: no such option: $arg")
+        return 2
+    }
+
+    if outdated && uptodate {
+        write_err_str("ERROR: Options --outdated and --uptodate cannot be combined.")
+        return 2
+    }
+    if format != "columns" && format != "freeze" && format != "json" {
+        write_err_str("ERROR: Invalid format '$format'. Choose from: columns, freeze, json.")
+        return 2
+    }
+    if outdated && format == "freeze" {
+        write_err_str("ERROR: List format 'freeze' cannot be used with the --outdated option.")
+        return 2
+    }
+
+    let all_dists = scan_installed_dists(env, paths.view_of(), user_only, local_only)
+    let req_by: Map<str, Vec<str>> = if not_required {
+        build_required_by(all_dists.view_of(), env.marker_env)
+    } else {
+        Map.new()
+    }
+
+    let order = sorted_dist_indices(all_dists.view_of())
+    let selected_indices: Vec<u64> = []
+    for idx in order {
+        let d = all_dists[idx]
+        if excludes.contains(d.normalized_name) {
+            continue
+        }
+        let is_ed = dist_is_editable(d)
+        if editable_only && !is_ed {
+            continue
+        }
+        if exclude_editable && is_ed {
+            continue
+        }
+        if not_required {
+            if req_by.get_view(d.normalized_name) is .Some(requirers) {
+                if requirers.len() > 0 {
+                    continue
+                }
+            }
+        }
+        selected_indices.push(idx)
+    }
+
+    let rows: Vec<ListEntry> = []
+    if outdated || uptodate {
+        let idx_cfg = build_index_config(g, index_url, extra_index_urls.view_of(), no_index, find_links.view_of())
+        let res_opts = ResolveOptions { include_prereleases: include_pre }
+        for idx in selected_indices {
+            let d = all_dists[idx]
+            let cands_res = try fetch_package_candidates(d.normalized_name, idx_cfg)
+            let .Ok(cands) = cands_res else { continue }
+            let ranked = filter_and_rank_candidates(cands.view_of(), SpecifierSet.empty(), env, res_opts)
+            if ranked.len() == 0 {
+                continue
+            }
+            let best = ranked[0]
+            let latest_str = if best.version_str.is_empty() {
+                best.version.canonical()
+            } else {
+                best.version_str.clone()
+            }
+            let latest_type = if best.is_wheel { "wheel" } else { "sdist" }
+            let inst_parsed = (try parse_version(d.version)).ok()
+            let is_outdated = match inst_parsed {
+                .Some(iv) => cmp_version(best.version, iv) is .Greater
+                .None => latest_str != d.version
+            }
+            if (outdated && is_outdated) || (uptodate && !is_outdated) {
+                rows.push(ListEntry {
+                    name: d.name.clone()
+                    version: d.version.clone()
+                    latest_version: latest_str
+                    latest_filetype: latest_type
+                    editable_location: dist_editable_location(d)
+                })
+            }
+        }
+    } else {
+        for idx in selected_indices {
+            let d = all_dists[idx]
+            rows.push(ListEntry {
+                name: d.name.clone()
+                version: d.version.clone()
+                editable_location: dist_editable_location(d)
+            })
+        }
+    }
+
+    if format == "json" {
+        let out = std.bytes.Bytes.new()
+        out.push_byte('[')
+        for r_idx in 0..rows.len() {
+            if r_idx > 0 {
+                out.push_str(", ")
+            }
+            let r = rows[r_idx]
+            out.push_str("{\"name\": ")
+            json_push_str(mut out, r.name)
+            out.push_str(", \"version\": ")
+            json_push_str(mut out, r.version)
+            if outdated {
+                out.push_str(", \"latest_version\": ")
+                json_push_str(mut out, r.latest_version)
+                out.push_str(", \"latest_filetype\": ")
+                json_push_str(mut out, r.latest_filetype)
+            }
+            if !r.editable_location.is_empty() {
+                out.push_str(", \"editable_project_location\": ")
+                json_push_str(mut out, r.editable_location)
+            }
+            out.push_byte('}')
+        }
+        out.push_str("]\n")
+        write_out_str(out.to_str() ?? "[]\n")?
+        return 0
+    }
+
+    if format == "freeze" {
+        let out = std.bytes.Bytes.new()
+        for r in rows {
+            out.push_str(r.name)
+            out.push_str("==")
+            out.push_str(r.version)
+            out.push_byte('\n')
+        }
+        write_out_str(out.to_str() ?? "")?
+        return 0
+    }
+
+    // Default: --format=columns
+    if rows.len() == 0 {
+        return 0
+    }
+
+    let has_editable = false
+    for r in rows {
+        if !r.editable_location.is_empty() {
+            has_editable = true
+            break
+        }
+    }
+
+    let headers: Vec<str> = ["Package", "Version"]
+    if outdated {
+        headers.push("Latest")
+        headers.push("Type")
+    }
+    if has_editable {
+        headers.push("Editable project location")
+    }
+
+    let widths: Vec<u64> = []
+    for h in headers {
+        widths.push(h.len())
+    }
+    for r in rows {
+        let col: u64 = 0
+        if r.name.len() > widths[col] { widths[col] = r.name.len() }
+        col += 1
+        if r.version.len() > widths[col] { widths[col] = r.version.len() }
+        col += 1
+        if outdated {
+            if r.latest_version.len() > widths[col] { widths[col] = r.latest_version.len() }
+            col += 1
+            if r.latest_filetype.len() > widths[col] { widths[col] = r.latest_filetype.len() }
+            col += 1
+        }
+        if has_editable {
+            if r.editable_location.len() > widths[col] { widths[col] = r.editable_location.len() }
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    let ncols = headers.len()
+
+    // Header row
+    for c in 0..ncols {
+        if c > 0 { out.push_byte(' ') }
+        if c + 1 < ncols {
+            push_padded_right(mut out, headers[c], widths[c])
+        } else {
+            out.push_str(headers[c])
+        }
+    }
+    out.push_byte('\n')
+
+    // Dash separator row
+    for c in 0..ncols {
+        if c > 0 { out.push_byte(' ') }
+        push_repeat_byte(mut out, '-', widths[c])
+    }
+    out.push_byte('\n')
+
+    // Data rows
+    for r in rows {
+        let cells: Vec<str> = [r.name.clone(), r.version.clone()]
+        if outdated {
+            cells.push(r.latest_version.clone())
+            cells.push(r.latest_filetype.clone())
+        }
+        if has_editable {
+            cells.push(r.editable_location.clone())
+        }
+        let last_non_empty = ncols
+        while last_non_empty > 0 && cells[last_non_empty - 1].is_empty() {
+            last_non_empty -= 1
+        }
+        for c in 0..last_non_empty {
+            if c > 0 { out.push_byte(' ') }
+            if c + 1 < last_non_empty {
+                push_padded_right(mut out, cells[c], widths[c])
+            } else {
+                out.push_str(cells[c])
+            }
+        }
+        out.push_byte('\n')
+    }
+
+    write_out_str(out.to_str() ?? "")?
+    0
+}
+
+// ============================================================================
+// 2. pip freeze
+// ============================================================================
+
+priv fn print_freeze_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = """
+Usage:   
+  pip freeze [options]
+
+Description:
+  Output installed packages in requirements format.
+  
+  packages are listed in a case-insensitive sorted order.
+
+Freeze Options:
+  -r, --requirement <file>    Use the order in the given requirements file and its comments when generating output. This option can be used multiple times.
+  -l, --local                 If in a virtualenv that has global access, do not output globally-installed packages.
+  --user                      Only output packages installed in user-site.
+  --path <path>               Restrict to the specified installation path for listing packages (can be used multiple times).
+  --all                       Do not skip these packages in the output: pip
+  --exclude-editable          Exclude editable package from output.
+  --exclude <package>         Exclude specified package from the output
+"""
+    write_out_str(text)?
+}
+
+/// Strip inline `# ...` comment from a requirements line (preserving `#egg=...` in URLs/editables).
+priv fn strip_req_inline_comment(line: str) -> str {
+    let i: u64 = 0
+    while i < line.len() {
+        if line.byte(i) == '#' {
+            if i == 0 || is_ascii_space(line.byte(i - 1)) {
+                let head: view str = line[0..i]
+                return head.to_owned().trim()
+            }
+        }
+        i += 1
+    }
+    line.trim()
+}
+
+/// Try to extract a normalized package name from a `-e ...` requirement line (e.g. `#egg=foo`).
+priv fn extract_editable_req_name(line: str) -> Option<str> {
+    if (try line.find("#egg=")).ok() is .Some(pos) {
+        let rest: view str = line[pos + 5..line.len()]
+        let end = rest.len()
+        for i in 0..rest.len() {
+            let b = rest.byte(i)
+            if b == '&' || b == '[' || is_ascii_space(b) {
+                end = i
+                break
+            }
+        }
+        let name_view: view str = rest[0..end]
+        let name = name_view.to_owned()
+        if !name.is_empty() {
+            return .Some(normalize_name(name))
+        }
+    }
+    .None
+}
+
+pub fn cmd_freeze(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
+    std.sys.Fs, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let _ = g
+    let req_files: Vec<str> = []
+    let local_only = false
+    let user_only = false
+    let paths: Vec<str> = []
+    let include_all = false
+    let exclude_editable = false
+    let excludes: Set<str> = Set.new()
+
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            print_freeze_help()?
+            return 0
+        }
+        if arg == "-l" || arg == "--local" {
+            local_only = true
+            i += 1
+            continue
+        }
+        if arg == "--user" {
+            user_only = true
+            i += 1
+            continue
+        }
+        if arg == "--all" {
+            include_all = true
+            i += 1
+            continue
+        }
+        if arg == "--exclude-editable" {
+            exclude_editable = true
+            i += 1
+            continue
+        }
+        if (arg == "-r" || arg == "--requirement") && i + 1 < args.len() {
+            req_files.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if arg == "--path" && i + 1 < args.len() {
+            paths.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if arg == "--exclude" && i + 1 < args.len() {
+            excludes.insert(normalize_name(args[i + 1]))
+            i += 2
+            continue
+        }
+        if inspect_split_eq(arg) is .Some((k, v)) {
+            if k == "--requirement" || k == "-r" {
+                req_files.push(v)
+                i += 1
+                continue
+            }
+            if k == "--path" {
+                paths.push(v)
+                i += 1
+                continue
+            }
+            if k == "--exclude" {
+                excludes.insert(normalize_name(v))
+                i += 1
+                continue
+            }
+        }
+        write_err_str("ERROR: no such option: $arg")
+        return 2
+    }
+
+    let all_dists = scan_installed_dists(env, paths.view_of(), user_only, local_only)
+    let order = sorted_dist_indices(all_dists.view_of())
+
+    let kept_indices: Vec<u64> = []
+    let by_norm: Map<str, u64> = Map.new()
+    for idx in order {
+        let d = all_dists[idx]
+        if !include_all && d.normalized_name == "pip" {
+            continue
+        }
+        if excludes.contains(d.normalized_name) {
+            continue
+        }
+        if exclude_editable && dist_is_editable(d) {
+            continue
+        }
+        kept_indices.push(idx)
+        by_norm.insert(d.normalized_name.clone(), idx)
+    }
+
+    let out = std.bytes.Bytes.new()
+
+    if req_files.len() == 0 {
+        for idx in kept_indices {
+            out.push_str(format_freeze_line(all_dists[idx]))
+            out.push_byte('\n')
+        }
+        write_out_str(out.to_str() ?? "")?
+        return 0
+    }
+
+    // `-r <file>` template mode
+    let emitted: Set<str> = Set.new()
+    for req_file in req_files {
+        let content_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(req_file)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+        }
+        let .Some(content) = content_opt else {
+            write_err_str("ERROR: Could not open requirements file: [Errno 2] No such file or directory: '$req_file'")
+            return 1
+        }
+        let lines = content.lines()
+        for raw_line in lines {
+            let trimmed = raw_line.trim()
+            if trimmed.is_empty() || trimmed.starts_with("#") {
+                out.push_str(raw_line)
+                out.push_byte('\n')
+                continue
+            }
+            if trimmed.starts_with("-e ") || trimmed.starts_with("--editable ") || trimmed.starts_with("--editable=") {
+                if extract_editable_req_name(trimmed) is .Some(norm) {
+                    if by_norm.get_view(norm) is .Some(idx_v) {
+                        let d_idx: u64 = idx_v.to_owned()
+                        if !emitted.contains(norm) {
+                            out.push_str(format_freeze_line(all_dists[d_idx]))
+                            out.push_byte('\n')
+                            emitted.insert(norm)
+                        }
+                        continue
+                    }
+                }
+                let matched_edit = false
+                for idx in kept_indices {
+                    let d = all_dists[idx]
+                    if dist_is_editable(d) {
+                        let loc = dist_editable_location(d)
+                        if !loc.is_empty() && trimmed.contains(loc) {
+                            if !emitted.contains(d.normalized_name) {
+                                out.push_str(format_freeze_line(d))
+                                out.push_byte('\n')
+                                emitted.insert(d.normalized_name.clone())
+                            }
+                            matched_edit = true
+                            break
+                        }
+                    }
+                }
+                if !matched_edit {
+                    write_err_str("WARNING: Requirement file [$req_file] contains $trimmed, but package is not installed")
+                }
+                continue
+            }
+            if trimmed.starts_with("-") {
+                out.push_str(raw_line)
+                out.push_byte('\n')
+                continue
+            }
+            let cleaned = strip_req_inline_comment(trimmed)
+            if (try parse_requirement(cleaned)).ok() is .Some(req) {
+                if by_norm.get_view(req.normalized_name) is .Some(idx_v) {
+                    let d_idx: u64 = idx_v.to_owned()
+                    if !emitted.contains(req.normalized_name) {
+                        out.push_str(format_freeze_line(all_dists[d_idx]))
+                        out.push_byte('\n')
+                        emitted.insert(req.normalized_name.clone())
+                    }
+                } else {
+                    write_err_str("WARNING: Requirement file [$req_file] contains $trimmed, but package '${req.name}' is not installed")
+                }
+            } else {
+                out.push_str(raw_line)
+                out.push_byte('\n')
+            }
+        }
+    }
+
+    let extra_lines: Vec<str> = []
+    for idx in kept_indices {
+        let d = all_dists[idx]
+        if !emitted.contains(d.normalized_name) {
+            extra_lines.push(format_freeze_line(d))
+        }
+    }
+    if extra_lines.len() > 0 {
+        out.push_str("## The following requirements were added by pip freeze:\n")
+        for line in extra_lines {
+            out.push_str(line)
+            out.push_byte('\n')
+        }
+    }
+
+    write_out_str(out.to_str() ?? "")?
+    0
+}
+
+// ============================================================================
+// 3. pip show
+// ============================================================================
+
+priv fn print_show_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = """
+Usage:   
+  pip show [options] <package> ...
+
+Description:
+  Show information about one or more installed packages.
+  
+  The output is in RFC-compliant mail header format.
+
+Show Options:
+  -f, --files                 Show the full list of installed files for each package.
+"""
+    write_out_str(text)?
+}
+
+pub fn cmd_show(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
+    std.sys.Fs, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let _ = g
+    let show_files = false
+    let queries: Vec<str> = []
+
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            print_show_help()?
+            return 0
+        }
+        if arg == "-f" || arg == "--files" {
+            show_files = true
+            i += 1
+            continue
+        }
+        if arg.starts_with("-") {
+            write_err_str("ERROR: no such option: $arg")
+            return 2
+        }
+        queries.push(arg.clone())
+        i += 1
+    }
+
+    if queries.len() == 0 {
+        write_err_str("WARNING: Please provide a package name or names.")
+        return 1
+    }
+
+    let all_dists = scan_installed_dists(env, [], false, false)
+    let by_norm: Map<str, u64> = Map.new()
+    for idx in 0..all_dists.len() {
+        let norm = all_dists[idx].normalized_name
+        if !by_norm.contains(norm) {
+            by_norm.insert(norm.clone(), idx)
+        }
+    }
+
+    let required_by = build_required_by(all_dists.view_of(), env.marker_env)
+
+    let found_indices: Vec<u64> = []
+    let seen_found: Set<str> = Set.new()
+    let missing: Vec<str> = []
+
+    for q in queries {
+        let norm = normalize_name(q)
+        if by_norm.get_view(norm) is .Some(idx_v) {
+            let d_idx: u64 = idx_v.to_owned()
+            if !seen_found.contains(norm) {
+                seen_found.insert(norm)
+                found_indices.push(d_idx)
+            }
+        } else {
+            missing.push(q.clone())
+        }
+    }
+
+    if missing.len() > 0 {
+        let joined = std.text.join(missing, ", ")
+        write_err_str("WARNING: Package(s) not found: $joined")
+    }
+
+    if found_indices.len() == 0 {
+        return 1
+    }
+
+    let out = std.bytes.Bytes.new()
+    for f_i in 0..found_indices.len() {
+        if f_i > 0 {
+            out.push_str("---\n")
+        }
+        let d = all_dists[found_indices[f_i]]
+        let m = d.metadata
+        let license_val = if !m.license.is_empty() {
+            m.license.clone()
+        } else {
+            m.license_expression.clone()
+        }
+        let reqs = dist_direct_requires(d, env.marker_env)
+        sort_strs_icase(mut reqs)
+        let reqs_str = std.text.join(reqs, ", ")
+        let req_by_str = match required_by.get_view(d.normalized_name) {
+            .Some(v) => std.text.join(v.to_owned(), ", ")
+            .None => ""
+        }
+
+        out.push_str("Name: ")
+        out.push_str(d.name)
+        out.push_byte('\n')
+
+        out.push_str("Version: ")
+        out.push_str(d.version)
+        out.push_byte('\n')
+
+        out.push_str("Summary: ")
+        out.push_str(m.summary)
+        out.push_byte('\n')
+
+        out.push_str("Home-page: ")
+        out.push_str(m.home_page)
+        out.push_byte('\n')
+
+        out.push_str("Author: ")
+        out.push_str(m.author)
+        out.push_byte('\n')
+
+        out.push_str("Author-email: ")
+        out.push_str(m.author_email)
+        out.push_byte('\n')
+
+        out.push_str("License: ")
+        out.push_str(license_val)
+        out.push_byte('\n')
+
+        out.push_str("Location: ")
+        out.push_str(d.location)
+        out.push_byte('\n')
+
+        if dist_is_editable(d) {
+            let loc = dist_editable_location(d)
+            if !loc.is_empty() {
+                out.push_str("Editable project location: ")
+                out.push_str(loc)
+                out.push_byte('\n')
+            }
+        }
+
+        out.push_str("Requires: ")
+        out.push_str(reqs_str)
+        out.push_byte('\n')
+
+        out.push_str("Required-by: ")
+        out.push_str(req_by_str)
+        out.push_byte('\n')
+
+        if show_files {
+            out.push_str("Files:\n")
+            if d.record_entries.len() == 0 {
+                out.push_str("Cannot locate RECORD or installed-files.txt\n")
+            } else {
+                for rec in d.record_entries {
+                    out.push_str("  ")
+                    out.push_str(rec.path)
+                    out.push_byte('\n')
+                }
+            }
+        }
+    }
+
+    write_out_str(out.to_str() ?? "")?
+    0
+}
+
+// ============================================================================
+// 4. pip check
+// ============================================================================
+
+priv fn print_check_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = """
+Usage:   
+  pip check [options]
+
+Description:
+  Verify installed packages have compatible dependencies.
+"""
+    write_out_str(text)?
+}
+
+pub fn cmd_check(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
+    std.sys.Fs, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let _ = g
+    for arg in args {
+        if arg == "-h" || arg == "--help" {
+            print_check_help()?
+            return 0
+        }
+        write_err_str("ERROR: no such option: $arg")
+        return 2
+    }
+
+    let all_dists = scan_installed_dists(env, [], false, false)
+    let order = sorted_dist_indices(all_dists.view_of())
+
+    let installed_map: Map<str, u64> = Map.new()
+    for idx in 0..all_dists.len() {
+        let norm = all_dists[idx].normalized_name
+        if !installed_map.contains(norm) {
+            installed_map.insert(norm.clone(), idx)
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    let has_broken = false
+
+    for idx in order {
+        let d = all_dists[idx]
+        for req_str in d.metadata.requires_dist {
+            let parsed = (try parse_requirement(req_str)).ok()
+            let .Some(req) = parsed else { continue }
+            if req.marker is .Some(m) {
+                if !eval_marker(m, env.marker_env, "") {
+                    continue
+                }
+            }
+            match installed_map.get_view(req.normalized_name) {
+                .None => {
+                    out.push_str(d.name)
+                    out.push_byte(' ')
+                    out.push_str(d.version)
+                    out.push_str(" requires ")
+                    out.push_str(req.name)
+                    out.push_str(", which is not installed.\n")
+                    has_broken = true
+                }
+                .Some(inst_idx_v) => {
+                    let inst = all_dists[inst_idx_v.to_owned()]
+                    if !req.specifiers.is_empty() {
+                        if (try parse_version(inst.version)).ok() is .Some(inst_ver) {
+                            if !req.specifiers.contains(inst_ver, true) {
+                                let extras_part = if req.extras.len() > 0 {
+                                    let joined_ex = std.text.join(req.extras.clone(), ",")
+                                    "[$joined_ex]"
+                                } else {
+                                    ""
+                                }
+                                let req_display = "${req.name}$extras_part${req.specifiers.to_str()}"
+                                out.push_str(d.name)
+                                out.push_byte(' ')
+                                out.push_str(d.version)
+                                out.push_str(" has requirement ")
+                                out.push_str(req_display)
+                                out.push_str(", but you have ")
+                                out.push_str(inst.name)
+                                out.push_byte(' ')
+                                out.push_str(inst.version)
+                                out.push_str(".\n")
+                                has_broken = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !has_broken {
+        write_out_str("No broken requirements found.\n")?
+        return 0
+    }
+
+    write_out_str(out.to_str() ?? "")?
+    1
+}
+
+// ============================================================================
+// 5. pip inspect
+// ============================================================================
+
+priv fn print_inspect_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = """
+Usage:   
+  pip inspect [options]
+
+Description:
+  Inspect the python environment and produce a JSON report describing
+  installed packages and environment markers.
+
+Inspect Options:
+  --local                     If in a virtualenv that has global access, do not list globally-installed packages.
+  --user                      Only output packages installed in user-site.
+  --path <path>               Restrict to the specified installation path for listing packages (can be used multiple times).
+"""
+    write_out_str(text)?
+}
+
+priv fn push_json_meta_str_field(
+    mut out: std.bytes.Bytes,
+    mut first: bool,
+    key: str,
+    val: str
+) {
+    if val.is_empty() {
+        return
+    }
+    if !first {
+        out.push_str(",\n")
+    }
+    first = false
+    out.push_str("        ")
+    json_push_str(mut out, key)
+    out.push_str(": ")
+    json_push_str(mut out, val)
+}
+
+priv fn push_json_meta_arr_field(
+    mut out: std.bytes.Bytes,
+    mut first: bool,
+    key: str,
+    vals: [str]
+) {
+    if vals.len() == 0 {
+        return
+    }
+    if !first {
+        out.push_str(",\n")
+    }
+    first = false
+    out.push_str("        ")
+    json_push_str(mut out, key)
+    out.push_str(": ")
+    json_push_str_array(mut out, vals, "        ")
+}
+
+priv fn push_json_direct_url(mut out: std.bytes.Bytes, du: DirectUrl) {
+    out.push_str("{\n")
+    out.push_str("        \"url\": ")
+    json_push_str(mut out, du.url)
+    if !du.vcs.is_empty() {
+        out.push_str(",\n        \"vcs_info\": {\n")
+        out.push_str("          \"vcs\": ")
+        json_push_str(mut out, du.vcs)
+        if !du.commit_id.is_empty() {
+            out.push_str(",\n          \"commit_id\": ")
+            json_push_str(mut out, du.commit_id)
+        }
+        if !du.requested_revision.is_empty() {
+            out.push_str(",\n          \"requested_revision\": ")
+            json_push_str(mut out, du.requested_revision)
+        }
+        out.push_str("\n        }")
+    } else if du.editable {
+        out.push_str(",\n        \"dir_info\": {\n          \"editable\": true\n        }")
+    } else if !du.archive_hash.is_empty() {
+        out.push_str(",\n        \"archive_info\": {\n          \"hash\": ")
+        json_push_str(mut out, du.archive_hash)
+        out.push_str("\n        }")
+    }
+    out.push_str("\n      }")
+}
+
+priv fn parse_keywords_list(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if raw.trim().is_empty() {
+        return out
+    }
+    let sep = if raw.contains(",") { "," } else { " " }
+    for part in raw.split(sep) {
+        let t = part.trim()
+        if !t.is_empty() {
+            out.push(t)
+        }
+    }
+    out
+}
+
+pub fn cmd_inspect(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
+    std.sys.Fs, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let _ = g
+    let local_only = false
+    let user_only = false
+    let paths: Vec<str> = []
+
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            print_inspect_help()?
+            return 0
+        }
+        if arg == "--local" || arg == "-l" {
+            local_only = true
+            i += 1
+            continue
+        }
+        if arg == "--user" {
+            user_only = true
+            i += 1
+            continue
+        }
+        if arg == "--path" && i + 1 < args.len() {
+            paths.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if inspect_split_eq(arg) is .Some((k, v)) {
+            if k == "--path" {
+                paths.push(v)
+                i += 1
+                continue
+            }
+        }
+        write_err_str("ERROR: no such option: $arg")
+        return 2
+    }
+
+    let all_dists = scan_installed_dists(env, paths.view_of(), user_only, local_only)
+    let order = sorted_dist_indices(all_dists.view_of())
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n")
+    out.push_str("  \"version\": \"1\",\n")
+    out.push_str("  \"pip_version\": ")
+    json_push_str(mut out, BPIP_VERSION)
+    out.push_str(",\n")
+    out.push_str("  \"installed\": [")
+
+    if order.len() > 0 {
+        out.push_byte('\n')
+        for k in 0..order.len() {
+            let d = all_dists[order[k]]
+            let m = d.metadata
+            out.push_str("    {\n")
+            out.push_str("      \"metadata\": {\n")
+
+            let first = true
+            let mv = if m.metadata_version.is_empty() { "2.1" } else { m.metadata_version.clone() }
+            let mn = if m.name.is_empty() { d.name.clone() } else { m.name.clone() }
+            let ver = if m.version.is_empty() { d.version.clone() } else { m.version.clone() }
+            let kw_list = parse_keywords_list(m.keywords)
+            let proj_urls: Vec<str> = []
+            for p_idx in 0..m.project_urls.len() {
+                let pair = m.project_urls[p_idx]
+                proj_urls.push("${pair.0}, ${pair.1}")
+            }
+
+            push_json_meta_str_field(mut out, mut first, "metadata_version", mv)
+            push_json_meta_str_field(mut out, mut first, "name", mn)
+            push_json_meta_str_field(mut out, mut first, "version", ver)
+            push_json_meta_str_field(mut out, mut first, "summary", m.summary)
+            push_json_meta_str_field(mut out, mut first, "description", m.description)
+            push_json_meta_str_field(mut out, mut first, "description_content_type", m.description_content_type)
+            push_json_meta_arr_field(mut out, mut first, "keywords", kw_list.view_of())
+            push_json_meta_str_field(mut out, mut first, "home_page", m.home_page)
+            push_json_meta_str_field(mut out, mut first, "author", m.author)
+            push_json_meta_str_field(mut out, mut first, "author_email", m.author_email)
+            push_json_meta_str_field(mut out, mut first, "maintainer", m.maintainer)
+            push_json_meta_str_field(mut out, mut first, "maintainer_email", m.maintainer_email)
+            push_json_meta_str_field(mut out, mut first, "license", m.license)
+            push_json_meta_str_field(mut out, mut first, "license_expression", m.license_expression)
+            push_json_meta_arr_field(mut out, mut first, "classifier", m.classifiers.view_of())
+            push_json_meta_arr_field(mut out, mut first, "requires_dist", m.requires_dist.view_of())
+            push_json_meta_str_field(mut out, mut first, "requires_python", m.requires_python)
+            push_json_meta_arr_field(mut out, mut first, "provides_extra", m.provides_extra.view_of())
+            push_json_meta_arr_field(mut out, mut first, "project_url", proj_urls.view_of())
+
+            out.push_str("\n      },\n")
+
+            out.push_str("      \"metadata_location\": ")
+            json_push_str(mut out, d.dist_info_dir)
+
+            if !d.installer.is_empty() {
+                out.push_str(",\n      \"installer\": ")
+                json_push_str(mut out, d.installer)
+            }
+
+            out.push_str(",\n      \"requested\": ")
+            out.push_str(if d.requested { "true" } else { "false" })
+
+            if d.direct_url is .Some(du) {
+                out.push_str(",\n      \"direct_url\": ")
+                push_json_direct_url(mut out, du)
+            }
+
+            out.push_str("\n    }")
+            if k + 1 < order.len() {
+                out.push_byte(',')
+            }
+            out.push_byte('\n')
+        }
+        out.push_str("  ],\n")
+    } else {
+        out.push_str("],\n")
+    }
+
+    let me = env.marker_env
+    out.push_str("  \"environment\": {\n")
+    out.push_str("    \"implementation_name\": ")
+    json_push_str(mut out, me.implementation_name)
+    out.push_str(",\n    \"implementation_version\": ")
+    json_push_str(mut out, me.implementation_version)
+    out.push_str(",\n    \"os_name\": ")
+    json_push_str(mut out, me.os_name)
+    out.push_str(",\n    \"platform_machine\": ")
+    json_push_str(mut out, me.platform_machine)
+    out.push_str(",\n    \"platform_release\": ")
+    json_push_str(mut out, me.platform_release)
+    out.push_str(",\n    \"platform_system\": ")
+    json_push_str(mut out, me.platform_system)
+    out.push_str(",\n    \"platform_version\": ")
+    json_push_str(mut out, me.platform_version)
+    out.push_str(",\n    \"python_full_version\": ")
+    json_push_str(mut out, me.python_full_version)
+    out.push_str(",\n    \"platform_python_implementation\": ")
+    json_push_str(mut out, me.platform_python_implementation)
+    out.push_str(",\n    \"python_version\": ")
+    json_push_str(mut out, me.python_version)
+    out.push_str(",\n    \"sys_platform\": ")
+    json_push_str(mut out, me.sys_platform)
+    out.push_str("\n  }\n}\n")
+
+    write_out_str(out.to_str() ?? "{}\n")?
+    0
+}
+
+// ============================================================================
+// 6. pip debug
+// ============================================================================
+
+priv fn print_debug_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = """
+Usage:   
+  pip debug [options]
+
+Description:
+  Display debug information.
+
+Debug Options:
+  --platform <platform>       Only use wheels compatible with <platform>.
+  --python-version <version>  The Python interpreter version to use for wheel and "Requires-Python" compatibility checks.
+  --implementation <impl>     Only use wheels compatible with Python implementation <implementation>.
+  --abi <abi>                 Only use wheels compatible with Python abi <abi>.
+"""
+    write_out_str(text)?
+}
+
+pub fn cmd_debug(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
+    std.sys.Stdio
+} fails { std.sys.IoError } {
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            print_debug_help()?
+            return 0
+        }
+        if (arg == "--platform" || arg == "--python-version" || arg == "--implementation" || arg == "--abi") && i + 1 < args.len() {
+            i += 2
+            continue
+        }
+        if inspect_split_eq(arg) is .Some((k, _)) {
+            if k == "--platform" || k == "--python-version" || k == "--implementation" || k == "--abi" {
+                i += 1
+                continue
+            }
+        }
+        write_err_str("ERROR: no such option: $arg")
+        return 2
+    }
+
+    write_err_str("WARNING: This command is only meant for debugging. Do not use this with automation for parsing and getting these details, since the output and options of this command may change without notice.")
+
+    let me = env.marker_env
+    let sys_ver = if !env.sys_version_full.is_empty() {
+        env.sys_version_full.clone()
+    } else {
+        me.python_full_version.clone()
+    }
+    let def_enc = if !env.default_encoding.is_empty() {
+        env.default_encoding.clone()
+    } else {
+        "utf-8"
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("pip version: pip ")
+    out.push_str(BPIP_VERSION)
+    out.push_str(" from ")
+    out.push_str(env.purelib)
+    out.push_str("/pip (python ")
+    out.push_str(env.version_short)
+    out.push_str(")\n")
+
+    out.push_str("sys.version: ")
+    out.push_str(sys_ver)
+    out.push_byte('\n')
+
+    out.push_str("sys.executable: ")
+    out.push_str(env.executable)
+    out.push_byte('\n')
+
+    out.push_str("sys.getdefaultencoding: ")
+    out.push_str(def_enc)
+    out.push_byte('\n')
+
+    out.push_str("sys.getfilesystemencoding: ")
+    out.push_str(def_enc)
+    out.push_byte('\n')
+
+    out.push_str("sys.platform: ")
+    out.push_str(me.sys_platform)
+    out.push_byte('\n')
+
+    out.push_str("sys.implementation:\n")
+    out.push_str("  name: ")
+    out.push_str(me.implementation_name)
+    out.push_byte('\n')
+
+    let total_tags = env.supported_tags.len()
+    out.push_str("Compatible tags: ")
+    out.push_u64(total_tags)
+    out.push_byte('\n')
+
+    let show_all = g.verbose > 0 || total_tags <= 10
+    let limit = if show_all { total_tags } else { 10 }
+    for t_i in 0..limit {
+        out.push_str("  ")
+        out.push_str(env.supported_tags[t_i].to_str())
+        out.push_byte('\n')
+    }
+    if !show_all {
+        out.push_str("  ...\n")
+        out.push_str("  [First 10 tags shown. Pass --verbose to show all.]\n")
+    }
+
+    write_out_str(out.to_str() ?? "")?
+    0
+}
+
+// ============================================================================
+// 7. pip index
+// ============================================================================
+
+priv fn print_index_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = """
+Usage:   
+  pip index versions <package> [options]
+
+Description:
+  Inspect information available from package indexes.
+
+Index Options:
+  --pre                       Include pre-release and development versions. By default, pip only finds stable versions.
+  --json                      Output data in a machine-readable JSON format.
+  --ignore-requires-python    Ignore the Requires-Python information.
+
+Package Index Options:
+  -i, --index-url <url>       Base URL of the Python Package Index (default https://pypi.org/simple).
+  --extra-index-url <url>     Extra URLs of package indexes to use in addition to --index-url.
+  --no-index                  Ignore package index (only looking at --find-links URLs instead).
+  -f, --find-links <url>      If a URL or path to an html file, then parse for links to archives.
+"""
+    write_out_str(text)?
+}
+
+/// Return deduplicated indices into `cands`, sorted descending by PEP 440 version (newest first).
+priv fn unique_cand_indices_desc(cands: [DistCandidate]) -> Vec<u64> {
+    let order: Vec<u64> = []
+    let seen: Set<str> = Set.new()
+    for idx in 0..cands.len() {
+        let canon = cands[idx].version.canonical()
+        if !seen.contains(canon) {
+            seen.insert(canon)
+            order.push(idx)
+        }
+    }
+    let n = order.len()
+    if n <= 1 {
+        return order
+    }
+    let gap = n / 2
+    while gap > 0 {
+        for i in gap..n {
+            let j = i
+            while j >= gap {
+                if cmp_version(cands[order[j - gap]].version, cands[order[j]].version) is .Less {
+                    let tmp = order[j]
+                    order[j] = order[j - gap]
+                    order[j - gap] = tmp
+                    j -= gap
+                } else {
+                    break
+                }
+            }
+        }
+        gap /= 2
+    }
+    order
+}
+
+pub fn cmd_index(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+} fails { std.sys.IoError } {
+    let include_pre = false
+    let json_out = false
+    let index_url = ""
+    let extra_index_urls: Vec<str> = []
+    let no_index = false
+    let find_links: Vec<str> = []
+    let positionals: Vec<str> = []
+
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            print_index_help()?
+            return 0
+        }
+        if arg == "--pre" {
+            include_pre = true
+            i += 1
+            continue
+        }
+        if arg == "--json" {
+            json_out = true
+            i += 1
+            continue
+        }
+        if arg == "--ignore-requires-python" {
+            i += 1
+            continue
+        }
+        if arg == "--no-index" {
+            no_index = true
+            i += 1
+            continue
+        }
+        if (arg == "-i" || arg == "--index-url") && i + 1 < args.len() {
+            index_url = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if arg == "--extra-index-url" && i + 1 < args.len() {
+            extra_index_urls.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if (arg == "-f" || arg == "--find-links") && i + 1 < args.len() {
+            find_links.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if inspect_split_eq(arg) is .Some((k, v)) {
+            if k == "--index-url" || k == "-i" {
+                index_url = v
+                i += 1
+                continue
+            }
+            if k == "--extra-index-url" {
+                extra_index_urls.push(v)
+                i += 1
+                continue
+            }
+            if k == "--find-links" || k == "-f" {
+                find_links.push(v)
+                i += 1
+                continue
+            }
+        }
+        if arg.starts_with("-") {
+            write_err_str("ERROR: no such option: $arg")
+            return 2
+        }
+        positionals.push(arg.clone())
+        i += 1
+    }
+
+    if positionals.len() == 0 {
+        write_err_str("ERROR: Need an action (versions) to perform.")
+        return 2
+    }
+    let action = positionals[0]
+    if action != "versions" {
+        write_err_str("ERROR: - Need an action (versions) to perform.")
+        return 2
+    }
+    if positionals.len() < 2 {
+        write_err_str("ERROR: You must give a package name.")
+        return 2
+    }
+
+    let pkg_query = positionals[1]
+    let norm = normalize_name(pkg_query)
+
+    let idx_cfg = build_index_config(g, index_url, extra_index_urls.view_of(), no_index, find_links.view_of())
+    let res_opts = ResolveOptions { include_prereleases: include_pre }
+    let cands_res = try fetch_package_candidates(norm, idx_cfg)
+    let cands = match cands_res {
+        .Ok(cs) => cs
+        .Err(e) => {
+            write_err_str("ERROR: Could not fetch index for $pkg_query: ${e.message}")
+            return 1
+        }
+    }
+    let ranked = filter_and_rank_candidates(cands.view_of(), SpecifierSet.empty(), env, res_opts)
+    let ver_indices = unique_cand_indices_desc(ranked.view_of())
+
+    if ver_indices.len() == 0 {
+        write_err_str("ERROR: No matching distribution found for $pkg_query")
+        return 1
+    }
+
+    let latest_cand = ranked[ver_indices[0]]
+    let latest_str = if latest_cand.version_str.is_empty() {
+        latest_cand.version.canonical()
+    } else {
+        latest_cand.version_str.clone()
+    }
+
+    let installed_ver: Option<str> = .None
+    let all_dists = scan_installed_dists(env, [], false, false)
+    for d in all_dists {
+        if d.normalized_name == norm {
+            installed_ver = .Some(d.version.clone())
+            break
+        }
+    }
+
+    let ver_labels: Vec<str> = []
+    for idx in ver_indices {
+        let c = ranked[idx]
+        let lbl = if c.version_str.is_empty() {
+            c.version.canonical()
+        } else {
+            c.version_str.clone()
+        }
+        ver_labels.push(lbl)
+    }
+
+    if json_out {
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\n")
+        out.push_str("  \"name\": ")
+        json_push_str(mut out, pkg_query)
+        out.push_str(",\n  \"versions\": ")
+        json_push_str_array(mut out, ver_labels.view_of(), "  ")
+        out.push_str(",\n  \"latest\": ")
+        json_push_str(mut out, latest_str)
+        if installed_ver is .Some(iv) {
+            out.push_str(",\n  \"installed_version\": ")
+            json_push_str(mut out, iv)
+        }
+        out.push_str("\n}\n")
+        write_out_str(out.to_str() ?? "{}\n")?
+        return 0
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str(pkg_query)
+    out.push_str(" (")
+    out.push_str(latest_str)
+    out.push_str(")\n")
+    out.push_str("Available versions: ")
+    out.push_str(std.text.join(ver_labels, ", "))
+    out.push_byte('\n')
+
+    if installed_ver is .Some(iv) {
+        out.push_str("  INSTALLED: ")
+        out.push_str(iv)
+        out.push_byte('\n')
+        out.push_str("  LATEST:    ")
+        out.push_str(latest_str)
+        if latest_cand.version.is_prerelease() {
+            out.push_str(" (pre-release; install with `pip install --pre`)")
+        }
+        out.push_byte('\n')
+    } else {
+        out.push_str("  INSTALLED: none\n")
+        out.push_str("  LATEST:    ")
+        out.push_str(latest_str)
+        out.push_byte('\n')
+    }
+
+    write_out_str(out.to_str() ?? "")?
+    0
+}

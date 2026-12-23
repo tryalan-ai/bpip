@@ -1,0 +1,415 @@
+namespace bpip
+
+pub fn print_main_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = """
+Usage:   
+  pip <command> [options]
+
+Commands:
+  install                     Install packages.
+  lock                        Generate a lock file.
+  download                    Download packages.
+  uninstall                   Uninstall packages.
+  freeze                      Output installed packages in requirements format.
+  inspect                     Inspect the python environment.
+  list                        List installed packages.
+  show                        Show information about installed packages.
+  check                       Verify installed packages have compatible dependencies.
+  config                      Manage local and global configuration.
+  search                      Search PyPI for packages.
+  cache                       Inspect and manage pip's wheel cache.
+  index                       Inspect information available from package indexes.
+  wheel                       Build wheels from your requirements.
+  hash                        Compute hashes of package archives.
+  completion                  A helper command used for command completion.
+  debug                       Show information useful for debugging.
+  help                        Show help for commands.
+
+General Options:
+  -h, --help                  Show help.
+  --debug                     Let unhandled exceptions propagate outside the main subroutine.
+  --isolated                  Run pip in an isolated mode, ignoring environment variables and user configuration.
+  --require-virtualenv        Allow pip to only run in a virtual environment; exit with an error otherwise.
+  --python <python>           Run pip with the specified Python interpreter.
+  -v, --verbose               Give more output. Option is additive, and can be used up to 3 times.
+  -V, --version               Show version and exit.
+  -q, --quiet                 Give less output. Option is additive, and can be used up to 3 times.
+  --log <path>                Path to a verbose appending log.
+  --no-input                  Disable prompting for input.
+  --proxy <proxy>             Specify a proxy in the form scheme://[user:passwd@]proxy.server:port.
+  --retries <retries>         Maximum attempts to establish a new HTTP connection. (default: 5)
+  --timeout <sec>             Set the socket timeout (default 15 seconds).
+  --exists-action <action>    Default action when a path already exists: (s)witch, (i)gnore, (w)ipe, (b)ackup, (a)bort.
+  --trusted-host <hostname>   Mark this host or host:port pair as trusted.
+  --cert <path>               Path to PEM-encoded CA certificate bundle.
+  --client-cert <path>        Path to SSL client certificate.
+  --cache-dir <dir>           Store the cache data in <dir>.
+  --no-cache-dir              Disable the cache.
+  --disable-pip-version-check Don't periodically check PyPI to determine whether a new version of pip is available.
+  --no-color                  Suppress colored output.
+"""
+    write_out_str(text)?
+}
+
+priv fn env_truthy(val: str) -> bool {
+    let low = to_ascii_lower(val.trim())
+    low == "1" || low == "true" || low == "yes" || low == "on"
+}
+
+priv fn apply_env_and_config(mut g: GlobalOpts, cmd_name: str, venv_prefix: str) needs { std.sys.Fs, std.sys.Env } {
+    if g.isolated {
+        return
+    }
+    let cfg = load_pip_config(false, venv_prefix)
+    if g.proxy.is_empty() {
+        if cfg.get(cmd_name, "proxy") is .Some(v) { g.proxy = v }
+    }
+    if g.cache_dir.is_empty() {
+        if cfg.get(cmd_name, "cache-dir") is .Some(v) { g.cache_dir = v }
+    }
+    if !g.no_cache_dir {
+        if cfg.get(cmd_name, "no-cache-dir") is .Some(v) && env_truthy(v) { g.no_cache_dir = true }
+    }
+    if cfg.get(cmd_name, "timeout") is .Some(v) {
+        if (try std.num.parse_u64(v.trim())).ok() is .Some(n) { g.timeout_secs = n }
+    }
+    if cfg.get(cmd_name, "retries") is .Some(v) {
+        if (try std.num.parse_u64(v.trim())).ok() is .Some(n) { g.retries = n }
+    }
+    if cfg.get(cmd_name, "cert") is .Some(v) && g.cert.is_empty() { g.cert = v }
+    if cfg.get(cmd_name, "client-cert") is .Some(v) && g.client_cert.is_empty() { g.client_cert = v }
+    if cfg.get(cmd_name, "trusted-host") is .Some(v) {
+        for tok in v.split(" ") {
+            let t = tok.trim()
+            if !t.is_empty() { g.trusted_hosts.push(t) }
+        }
+    }
+    if cfg.get(cmd_name, "require-virtualenv") is .Some(v) && env_truthy(v) { g.require_virtualenv = true }
+    if cfg.get(cmd_name, "no-input") is .Some(v) && env_truthy(v) { g.no_input = true }
+    if cfg.get(cmd_name, "no-color") is .Some(v) && env_truthy(v) { g.no_color = true }
+
+    if std.sys.Env.var("PIP_REQUIRE_VIRTUALENV") is .Some(v) && env_truthy(v) { g.require_virtualenv = true }
+    if std.sys.Env.var("PIP_NO_CACHE_DIR") is .Some(v) && env_truthy(v) { g.no_cache_dir = true }
+    if std.sys.Env.var("PIP_CACHE_DIR") is .Some(v) && !v.is_empty() && g.cache_dir.is_empty() { g.cache_dir = v }
+    if std.sys.Env.var("PIP_PROXY") is .Some(v) && !v.is_empty() && g.proxy.is_empty() { g.proxy = v }
+    if std.sys.Env.var("PIP_TIMEOUT") is .Some(v) {
+        if (try std.num.parse_u64(v.trim())).ok() is .Some(n) { g.timeout_secs = n }
+    }
+    if std.sys.Env.var("PIP_RETRIES") is .Some(v) {
+        if (try std.num.parse_u64(v.trim())).ok() is .Some(n) { g.retries = n }
+    }
+    if std.sys.Env.var("PIP_CERT") is .Some(v) && !v.is_empty() && g.cert.is_empty() { g.cert = v }
+    if std.sys.Env.var("PIP_CLIENT_CERT") is .Some(v) && !v.is_empty() && g.client_cert.is_empty() { g.client_cert = v }
+    if std.sys.Env.var("PIP_NO_INPUT") is .Some(v) && env_truthy(v) { g.no_input = true }
+    if std.sys.Env.var("PIP_NO_COLOR") is .Some(v) && env_truthy(v) { g.no_color = true }
+    if std.sys.Env.var("NO_COLOR") is .Some(_) { g.no_color = true }
+    if std.sys.Env.var("PIP_DISABLE_PIP_VERSION_CHECK") is .Some(v) && env_truthy(v) { g.disable_pip_version_check = true }
+    if std.sys.Env.var("PIP_TRUSTED_HOST") is .Some(v) {
+        for tok in v.split(" ") {
+            let t = tok.trim()
+            if !t.is_empty() { g.trusted_hosts.push(t) }
+        }
+    }
+}
+
+priv fn split_flag_eq(arg: str) -> Option<(str, str)> {
+    let eq = (try arg.find("=")).ok()
+    let .Some(idx) = eq else { return .None }
+    let k: view str = arg[0..idx]
+    let v: view str = arg[idx + 1..arg.len()]
+    .Some((k.to_owned(), v.to_owned()))
+}
+
+priv fn is_known_subcommand(s: str) -> bool {
+    s == "install"
+        || s == "download"
+        || s == "uninstall"
+        || s == "freeze"
+        || s == "inspect"
+        || s == "list"
+        || s == "show"
+        || s == "check"
+        || s == "config"
+        || s == "search"
+        || s == "cache"
+        || s == "index"
+        || s == "wheel"
+        || s == "hash"
+        || s == "completion"
+        || s == "debug"
+        || s == "lock"
+        || s == "help"
+}
+
+/// Extract global options from argv (before and after the subcommand) while keeping subcommand args intact.
+priv fn parse_global_and_cmd(argv: [str]) -> (GlobalOpts, str, Vec<str>, bool, bool) {
+    let g = GlobalOpts {}
+    let cmd = ""
+    let cmd_args: Vec<str> = []
+    let show_help = false
+    let show_version = false
+
+    let i: u64 = 0
+    while i < argv.len() {
+        let arg = argv[i]
+        if cmd.is_empty() {
+            if arg == "-h" || arg == "--help" {
+                show_help = true
+                i += 1
+                continue
+            }
+            if arg == "-V" || arg == "--version" {
+                show_version = true
+                i += 1
+                continue
+            }
+            if !arg.starts_with("-") {
+                cmd = arg.clone()
+                i += 1
+                continue
+            }
+        }
+
+        // Global flags accepted anywhere on the command line
+        if arg == "--isolated" {
+            g.isolated = true
+            i += 1
+            continue
+        }
+        if arg == "--require-virtualenv" {
+            g.require_virtualenv = true
+            i += 1
+            continue
+        }
+        if arg == "--debug" {
+            g.debug = true
+            i += 1
+            continue
+        }
+        if arg == "--no-input" {
+            g.no_input = true
+            i += 1
+            continue
+        }
+        if arg == "--no-color" {
+            g.no_color = true
+            i += 1
+            continue
+        }
+        if arg == "--no-cache-dir" {
+            g.no_cache_dir = true
+            i += 1
+            continue
+        }
+        if arg == "--disable-pip-version-check" || arg == "--no-python-version-warning" {
+            g.disable_pip_version_check = true
+            i += 1
+            continue
+        }
+        if arg == "-v" || arg == "--verbose" {
+            g.verbose += 1
+            i += 1
+            continue
+        }
+        if arg == "-vv" {
+            g.verbose += 2
+            i += 1
+            continue
+        }
+        if arg == "-vvv" {
+            g.verbose += 3
+            i += 1
+            continue
+        }
+        if arg == "-q" || arg == "--quiet" {
+            g.quiet += 1
+            i += 1
+            continue
+        }
+        if arg == "-qq" {
+            g.quiet += 2
+            i += 1
+            continue
+        }
+        if arg == "-qqq" {
+            g.quiet += 3
+            i += 1
+            continue
+        }
+        if arg == "--python" && i + 1 < argv.len() {
+            g.python = .Some(argv[i + 1].clone())
+            i += 2
+            continue
+        }
+        if arg == "--log" && i + 1 < argv.len() {
+            g.log_path = .Some(argv[i + 1].clone())
+            i += 2
+            continue
+        }
+        if arg == "--proxy" && i + 1 < argv.len() {
+            g.proxy = argv[i + 1].clone()
+            i += 2
+            continue
+        }
+        if arg == "--retries" && i + 1 < argv.len() {
+            if (try std.num.parse_u64(argv[i + 1])).ok() is .Some(n) { g.retries = n }
+            i += 2
+            continue
+        }
+        if (arg == "--timeout" || arg == "--default-timeout") && i + 1 < argv.len() {
+            if (try std.num.parse_u64(argv[i + 1])).ok() is .Some(n) { g.timeout_secs = n }
+            i += 2
+            continue
+        }
+        if arg == "--trusted-host" && i + 1 < argv.len() {
+            g.trusted_hosts.push(argv[i + 1].clone())
+            i += 2
+            continue
+        }
+        if arg == "--cert" && i + 1 < argv.len() {
+            g.cert = argv[i + 1].clone()
+            i += 2
+            continue
+        }
+        if arg == "--client-cert" && i + 1 < argv.len() {
+            g.client_cert = argv[i + 1].clone()
+            i += 2
+            continue
+        }
+        if arg == "--cache-dir" && i + 1 < argv.len() {
+            g.cache_dir = argv[i + 1].clone()
+            i += 2
+            continue
+        }
+        if arg == "--exists-action" && i + 1 < argv.len() {
+            g.exists_action = argv[i + 1].clone()
+            i += 2
+            continue
+        }
+        if (arg == "--use-feature" || arg == "--use-deprecated" || arg == "--keyring-provider" || arg == "--resume-retries") && i + 1 < argv.len() {
+            i += 2
+            continue
+        }
+
+        // `--flag=value` global forms
+        if split_flag_eq(arg) is .Some((k, v)) {
+            if k == "--python" { g.python = .Some(v); i += 1; continue }
+            if k == "--log" { g.log_path = .Some(v); i += 1; continue }
+            if k == "--proxy" { g.proxy = v; i += 1; continue }
+            if k == "--retries" {
+                if (try std.num.parse_u64(v)).ok() is .Some(n) { g.retries = n }
+                i += 1; continue
+            }
+            if k == "--timeout" || k == "--default-timeout" {
+                if (try std.num.parse_u64(v)).ok() is .Some(n) { g.timeout_secs = n }
+                i += 1; continue
+            }
+            if k == "--trusted-host" { g.trusted_hosts.push(v); i += 1; continue }
+            if k == "--cert" { g.cert = v; i += 1; continue }
+            if k == "--client-cert" { g.client_cert = v; i += 1; continue }
+            if k == "--cache-dir" { g.cache_dir = v; i += 1; continue }
+            if k == "--exists-action" { g.exists_action = v; i += 1; continue }
+            if k == "--use-feature" || k == "--use-deprecated" || k == "--keyring-provider" || k == "--resume-retries" {
+                i += 1; continue
+            }
+        }
+
+        if !cmd.is_empty() {
+            cmd_args.push(arg.clone())
+        }
+        i += 1
+    }
+
+    (g, cmd, cmd_args, show_help, show_version)
+}
+
+pub fn run_cli(argv: [str]) -> u8 needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+} fails { std.sys.IoError } {
+    let (g, cmd, cmd_args, show_help, show_version) = parse_global_and_cmd(argv)
+
+    if show_version {
+        let env_res = try detect_python_env(g.python)
+        match env_res {
+            .Ok(env) => {
+                write_out_str("pip $BPIP_VERSION from ${env.purelib}/pip (python ${env.version_short})\n")?
+            }
+            .Err(_) => {
+                write_out_str("pip $BPIP_VERSION (bpip)\n")?
+            }
+        }
+        return 0
+    }
+
+    if show_help || cmd.is_empty() {
+        print_main_help()?
+        return 0
+    }
+
+    if cmd == "help" {
+        if cmd_args.len() == 0 {
+            print_main_help()?
+            return 0
+        }
+        let target = cmd_args[0].clone()
+        let help_argv: Vec<str> = [target, "--help"]
+        return run_cli(help_argv.view_of())?
+    }
+
+    if !is_known_subcommand(cmd) {
+        write_err_str("ERROR: unknown command \"$cmd\"")
+        return 1
+    }
+
+    let venv_hint = std.sys.Env.var("VIRTUAL_ENV") ?? ""
+    apply_env_and_config(mut g, cmd, venv_hint)
+
+    // Fast path for commands that do not require probing Python
+    if cmd == "hash" {
+        return cmd_hash(cmd_args.view_of(), g)?
+    }
+    if cmd == "cache" {
+        return cmd_cache(cmd_args.view_of(), g)?
+    }
+    if cmd == "completion" {
+        return cmd_completion(cmd_args.view_of())?
+    }
+    if cmd == "search" {
+        return cmd_search(cmd_args.view_of())?
+    }
+    if cmd == "config" {
+        return run_config_command(cmd_args.view_of(), g.isolated, venv_hint)?
+    }
+
+    let env_res = try detect_python_env(g.python)
+    let env = match env_res {
+        .Ok(e) => e
+        .Err(ioe) => {
+            write_err_str("ERROR: Could not find a Python interpreter: ${ioe.path}")
+            return 1
+        }
+    }
+
+    if g.require_virtualenv && !env.is_venv {
+        write_err_str("ERROR: Could not find an activated virtualenv (required).")
+        return 3
+    }
+
+    if cmd == "list" { return cmd_list(cmd_args.view_of(), g, env)? }
+    if cmd == "freeze" { return cmd_freeze(cmd_args.view_of(), g, env)? }
+    if cmd == "show" { return cmd_show(cmd_args.view_of(), g, env)? }
+    if cmd == "check" { return cmd_check(cmd_args.view_of(), g, env)? }
+    if cmd == "inspect" { return cmd_inspect(cmd_args.view_of(), g, env)? }
+    if cmd == "debug" { return cmd_debug(cmd_args.view_of(), g, env)? }
+    if cmd == "index" { return cmd_index(cmd_args.view_of(), g, env)? }
+    if cmd == "uninstall" { return cmd_uninstall(cmd_args.view_of(), g, env)? }
+    if cmd == "install" { return cmd_install(cmd_args.view_of(), g, env)? }
+    if cmd == "download" { return cmd_download(cmd_args.view_of(), g, env)? }
+    if cmd == "wheel" { return cmd_wheel(cmd_args.view_of(), g, env)? }
+    if cmd == "lock" { return cmd_lock(cmd_args.view_of(), g, env)? }
+
+    write_err_str("ERROR: unknown command \"$cmd\"")
+    1
+}

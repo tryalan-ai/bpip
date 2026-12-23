@@ -1,0 +1,1106 @@
+namespace bpip
+
+// ============================================================================
+// Private Helpers
+// ============================================================================
+
+priv fn util_split_opt_eq(arg: str) -> Option<(str, str)> {
+    let eq = (try arg.find("=")).ok()
+    let .Some(idx) = eq else { return .None }
+    let k: view str = arg[0..idx]
+    let v: view str = arg[idx + 1..arg.len()]
+    .Some((k.to_owned(), v.to_owned()))
+}
+
+priv fn util_split_csv_into(val: str, mut out: Vec<str>) {
+    for part in val.split(",") {
+        let trimmed = part.trim()
+        if !trimmed.is_empty() {
+            out.push(trimmed)
+        }
+    }
+}
+
+/// Format byte counts using pip's exact decimal units (bytes, kB, MB, GB).
+priv fn util_format_cache_size(bytes: u64) -> str {
+    if bytes > 1000000000 {
+        let whole = bytes / 1000000000
+        let rem = bytes % 1000000000
+        let tenths = (rem * 10 + 500000000) / 1000000000
+        if tenths >= 10 {
+            "${whole + 1}.0 GB"
+        } else {
+            "$whole.$tenths GB"
+        }
+    } else if bytes > 1000000 {
+        let whole = bytes / 1000000
+        let rem = bytes % 1000000
+        let tenths = (rem * 10 + 500000) / 1000000
+        if tenths >= 10 {
+            "${whole + 1}.0 MB"
+        } else {
+            "$whole.$tenths MB"
+        }
+    } else if bytes > 1000 {
+        let whole = bytes / 1000
+        let rem = bytes % 1000
+        let tenths = (rem * 10 + 500) / 1000
+        if tenths >= 10 {
+            "${whole + 1}.0 kB"
+        } else {
+            "$whole.$tenths kB"
+        }
+    } else {
+        "$bytes bytes"
+    }
+}
+
+/// Iterative case-insensitive ASCII glob matcher supporting `*` and `?`.
+priv fn util_glob_match_icase(pattern: str, text: str) -> bool {
+    let p = to_ascii_lower(pattern)
+    let t = to_ascii_lower(text)
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star_p: Option<u64> = .None
+    let star_t: u64 = 0
+    while ti < t.len() {
+        if pi < p.len() && (p.byte(pi) == '?' || p.byte(pi) == t.byte(ti)) {
+            pi += 1
+            ti += 1
+        } else if pi < p.len() && p.byte(pi) == '*' {
+            star_p = .Some(pi)
+            star_t = ti
+            pi += 1
+        } else if star_p is .Some(sp) {
+            pi = sp + 1
+            star_t += 1
+            ti = star_t
+        } else {
+            return false
+        }
+    }
+    while pi < p.len() && p.byte(pi) == '*' {
+        pi += 1
+    }
+    pi == p.len()
+}
+
+/// Match a wheel filename against a pip cache pattern (glob or package name).
+priv fn util_wheel_matches_pattern(pattern: str, filename: str) -> bool {
+    if pattern == "*" {
+        return true
+    }
+    if pattern.contains("*") || pattern.contains("?") {
+        if util_glob_match_icase(pattern, filename) {
+            return true
+        }
+        let underscored = pattern.replace("-", "_")
+        if util_glob_match_icase(underscored, filename) {
+            return true
+        }
+        if !pattern.ends_with(".whl") && !pattern.ends_with("*") {
+            if util_glob_match_icase("$pattern*", filename) || util_glob_match_icase("$underscored*", filename) {
+                return true
+            }
+        }
+        return false
+    }
+    if eq_ascii_icase(filename, pattern) {
+        return true
+    }
+    let low_file = to_ascii_lower(filename)
+    let low_pat = to_ascii_lower(pattern)
+    let esc_pat = wheel_escaped_name(pattern)
+    low_file.starts_with("$esc_pat-") || low_file.starts_with("$low_pat-")
+}
+
+priv struct UtilCachedFile {
+    pub path: str
+    pub name: str
+    pub size: u64
+}
+
+priv fn util_cmp_cached_file(a: UtilCachedFile, b: UtilCachedFile, by_path: bool) -> Ordering {
+    if by_path {
+        cmp_ascii_lex(a.path, b.path)
+    } else {
+        cmp_ascii_lex(a.name, b.name)
+    }
+}
+
+priv fn util_sort_cached_files(mut files: Vec<UtilCachedFile>, by_path: bool) {
+    let n = files.len()
+    if n <= 1 {
+        return
+    }
+    let gap = n / 2
+    while gap > 0 {
+        for i in gap..n {
+            let j = i
+            while j >= gap {
+                if util_cmp_cached_file(files[j - gap], files[j], by_path) is .Greater {
+                    let tmp = files[j].clone()
+                    files[j] = files[j - gap].clone()
+                    files[j - gap] = tmp
+                    j -= gap
+                } else {
+                    break
+                }
+            }
+        }
+        gap /= 2
+    }
+}
+
+priv fn util_collect_cache_files(dir: str, wheels_only: bool, mut out: Vec<UtilCachedFile>) needs { std.sys.Fs } {
+    let exists_res = try std.sys.Fs.exists(dir)
+    if !(exists_res is .Ok(true)) {
+        return
+    }
+    let list_res = try std.sys.Fs.list(dir)
+    let .Ok(entries) = list_res else { return }
+    for entry in entries {
+        let full = std.path.join(dir, entry.name)
+        if entry.kind is .Dir {
+            util_collect_cache_files(full, wheels_only, mut out)
+        } else if entry.kind is .File {
+            if !wheels_only || entry.name.ends_with(".whl") {
+                let sz: u64 = match (try std.sys.Fs.stat(full)) {
+                    .Ok(st) => st.len
+                    .Err(_) => 0
+                }
+                out.push(UtilCachedFile {
+                    path: full
+                    name: entry.name.clone()
+                    size: sz
+                })
+            }
+        }
+    }
+}
+
+priv fn util_toml_escape_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+// ============================================================================
+// 1. pip hash
+// ============================================================================
+
+priv fn print_hash_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = """
+Usage:
+  pip hash [options] <file> ...
+
+Description:
+  Compute a hash of a local package archive.
+
+  These can be used with --hash in a requirements file to do repeatable
+  installs.
+
+Hash Options:
+  -a, --algorithm <algorithm> The hash algorithm to use: one of sha256,
+                              sha384, sha512
+"""
+    write_out_str("$text\n")?
+}
+
+pub fn cmd_hash(args: [str], g: GlobalOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = g.quiet
+    let algorithm = "sha256"
+    let files: Vec<str> = []
+    let after_ddash = false
+
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if after_ddash {
+            files.push(arg.clone())
+            i += 1
+            continue
+        }
+        if arg == "--" {
+            after_ddash = true
+            i += 1
+            continue
+        }
+        if arg == "-h" || arg == "--help" {
+            print_hash_help()?
+            return 0
+        }
+        if arg == "-a" || arg == "--algorithm" {
+            if i + 1 >= args.len() {
+                write_err_str("ERROR: $arg option requires an argument")
+                return 1
+            }
+            algorithm = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if util_split_opt_eq(arg) is .Some((k, v)) {
+            if k == "--algorithm" || k == "-a" {
+                algorithm = v
+                i += 1
+                continue
+            }
+        }
+        if arg.starts_with("-a") && arg.len() > 2 {
+            let rest: view str = arg[2..arg.len()]
+            algorithm = rest.to_owned()
+            i += 1
+            continue
+        }
+        if arg.starts_with("-") && arg != "-" {
+            write_err_str("ERROR: no such option: $arg")
+            return 1
+        }
+        files.push(arg.clone())
+        i += 1
+    }
+
+    let alg = to_ascii_lower(algorithm)
+    if alg != "sha256" && alg != "sha384" && alg != "sha512" {
+        write_err_str("ERROR: Invalid algorithm '$algorithm'. Choose from: sha256, sha384, sha512")
+        return 1
+    }
+
+    if files.len() == 0 {
+        write_err_str("ERROR: You must give at least one file to hash.")
+        return 1
+    }
+
+    for path in files {
+        let stat_res = try std.sys.Fs.stat(path)
+        match stat_res {
+            .Ok(st) => {
+                if st.kind is .Dir {
+                    write_err_str("ERROR: '$path' is a directory, not a file.")
+                    return 1
+                }
+            }
+            .Err(ioe) => {
+                write_err_str("ERROR: Could not read file '$path': ${ioe.kind}")
+                return 1
+            }
+        }
+        let data_res = try std.sys.Fs.read(path)
+        let data = match data_res {
+            .Ok(bytes) => bytes
+            .Err(ioe) => {
+                write_err_str("ERROR: Could not read file '$path': ${ioe.kind}")
+                return 1
+            }
+        }
+        let .Some(digest) = hash_hex(alg, data.view_of()) else {
+            write_err_str("ERROR: Unsupported hash algorithm '$alg'")
+            return 1
+        }
+        write_out_str("$path:\n--hash=$alg:$digest\n")?
+    }
+
+    0
+}
+
+// ============================================================================
+// 2. pip cache
+// ============================================================================
+
+priv fn print_cache_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = """
+Usage:
+  pip cache dir
+  pip cache info
+  pip cache list [<pattern>] [--format=[human, abspath]]
+  pip cache remove <pattern>
+  pip cache purge
+
+Description:
+  Inspect and manage pip's wheel cache.
+
+  Subcommands:
+
+  - dir: Show the cache directory.
+  - info: Show information about the cache.
+  - list: List filenames of packages stored in the cache.
+  - remove: Remove one or more package from the cache.
+  - purge: Remove all items from the cache.
+
+  <pattern> can be a glob expression or a package name.
+
+Cache Options:
+  --format <list_format>      Select the output format among: human (default)
+                              or abspath
+"""
+    write_out_str("$text\n")?
+}
+
+pub fn cmd_cache(args: [str], g: GlobalOpts) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let fmt = "human"
+    let pos: Vec<str> = []
+
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            print_cache_help()?
+            return 0
+        }
+        if arg == "--format" {
+            if i + 1 >= args.len() {
+                write_err_str("ERROR: --format option requires an argument")
+                return 1
+            }
+            fmt = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if util_split_opt_eq(arg) is .Some((k, v)) {
+            if k == "--format" {
+                fmt = v
+                i += 1
+                continue
+            }
+        }
+        if arg.starts_with("-") {
+            write_err_str("ERROR: no such option: $arg")
+            return 1
+        }
+        pos.push(arg.clone())
+        i += 1
+    }
+
+    if fmt != "human" && fmt != "abspath" {
+        write_err_str("ERROR: Invalid --format '$fmt'. Choose from: human, abspath")
+        return 1
+    }
+
+    if pos.len() == 0 {
+        write_err_str("ERROR: Need an action (dir, info, list, remove, purge) to perform.")
+        return 1
+    }
+
+    if g.no_cache_dir {
+        write_err_str("ERROR: pip cache commands can not function since cache is disabled.")
+        return 1
+    }
+
+    let cache_dir = if g.cache_dir.is_empty() { default_cache_dir() } else { g.cache_dir.clone() }
+    let http_v2_dir = std.path.join(cache_dir, "http-v2")
+    let http_legacy_dir = std.path.join(cache_dir, "http")
+    let wheels_dir = std.path.join(cache_dir, "wheels")
+
+    let action = pos[0]
+
+    if action == "dir" {
+        write_out_str("$cache_dir\n")?
+        return 0
+    }
+
+    if action == "info" {
+        let http_files: Vec<UtilCachedFile> = []
+        util_collect_cache_files(http_v2_dir, false, mut http_files)
+        util_collect_cache_files(http_legacy_dir, false, mut http_files)
+        let http_bytes: u64 = 0
+        for f in http_files {
+            http_bytes += f.size
+        }
+
+        let all_wheel_dir_files: Vec<UtilCachedFile> = []
+        util_collect_cache_files(wheels_dir, false, mut all_wheel_dir_files)
+        let wheels_bytes: u64 = 0
+        let wheel_count: u64 = 0
+        for f in all_wheel_dir_files {
+            wheels_bytes += f.size
+            if f.name.ends_with(".whl") {
+                wheel_count += 1
+            }
+        }
+
+        write_out_str("Package index page cache location (pip v23.3+): $http_v2_dir\n")?
+        write_out_str("Package index page cache location (older pips): $http_legacy_dir\n")?
+        write_out_str("Package index page cache size: ${util_format_cache_size(http_bytes)}\n")?
+        write_out_str("Number of HTTP files: ${http_files.len()}\n")?
+        write_out_str("Locally built wheels location: $wheels_dir\n")?
+        write_out_str("Locally built wheels size: ${util_format_cache_size(wheels_bytes)}\n")?
+        write_out_str("Number of locally built wheels: $wheel_count\n")?
+        return 0
+    }
+
+    if action == "list" {
+        let pattern = if pos.len() >= 2 { pos[1].clone() } else { "*" }
+        let wheels: Vec<UtilCachedFile> = []
+        util_collect_cache_files(wheels_dir, true, mut wheels)
+
+        let matched: Vec<UtilCachedFile> = []
+        for f in wheels {
+            if util_wheel_matches_pattern(pattern, f.name) {
+                matched.push(f.clone())
+            }
+        }
+        util_sort_cached_files(mut matched, fmt == "abspath")
+
+        if fmt == "abspath" {
+            for f in matched {
+                write_out_str("${f.path}\n")?
+            }
+        } else {
+            if matched.len() == 0 {
+                write_out_str("No locally built wheels cached.\n")?
+            } else {
+                write_out_str("Cache contents:\n\n")?
+                for f in matched {
+                    write_out_str(" - ${f.name} (${util_format_cache_size(f.size)})\n")?
+                }
+            }
+        }
+        return 0
+    }
+
+    if action == "remove" {
+        if pos.len() < 2 {
+            write_err_str("ERROR: Please provide a package name or patterns to remove")
+            return 1
+        }
+        let pattern = pos[1]
+        let wheels: Vec<UtilCachedFile> = []
+        util_collect_cache_files(wheels_dir, true, mut wheels)
+
+        let removed: u64 = 0
+        for f in wheels {
+            if util_wheel_matches_pattern(pattern, f.name) {
+                if (try std.sys.Fs.remove(f.path)).is_ok() {
+                    removed += 1
+                }
+            }
+        }
+
+        if pattern == "*" {
+            let http_files: Vec<UtilCachedFile> = []
+            util_collect_cache_files(http_v2_dir, false, mut http_files)
+            util_collect_cache_files(http_legacy_dir, false, mut http_files)
+            for f in http_files {
+                if (try std.sys.Fs.remove(f.path)).is_ok() {
+                    removed += 1
+                }
+            }
+        }
+
+        if removed == 0 {
+            write_err_str("WARNING: No matching packages")
+        }
+        write_out_str("Files removed: $removed\n")?
+        return 0
+    }
+
+    if action == "purge" {
+        let all_files: Vec<UtilCachedFile> = []
+        util_collect_cache_files(http_v2_dir, false, mut all_files)
+        util_collect_cache_files(http_legacy_dir, false, mut all_files)
+        util_collect_cache_files(wheels_dir, false, mut all_files)
+        let total = all_files.len()
+
+        let _ = try std.sys.Fs.remove_tree(http_v2_dir)
+        let _ = try std.sys.Fs.remove_tree(http_legacy_dir)
+        let _ = try std.sys.Fs.remove_tree(wheels_dir)
+
+        write_out_str("Files removed: $total\n")?
+        return 0
+    }
+
+    write_err_str("ERROR: Unknown action '$action'. Expected one of: dir, info, list, remove, purge.")
+    1
+}
+
+// ============================================================================
+// 3. pip lock (PEP 751 pylock.toml)
+// ============================================================================
+
+priv fn print_lock_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = """
+Usage:
+  pip lock [options] [-e] <local project path> ...
+  pip lock [options] <requirement specifier> ...
+  pip lock [options] -r <requirements file> ...
+
+Description:
+  Generate a PEP 751 lock file (pylock.toml) for the given requirements.
+
+Lock Options:
+  -o, --output <path>         Lock file name (default=pylock.toml). Use - for
+                              stdout.
+  -r, --requirement <file>    Lock from the given requirements file. This
+                              option can be used multiple times.
+  -c, --constraint <file>     Constrain versions using the given constraints
+                              file. This option can be used multiple times.
+  -e, --editable <path/url>   Lock a project in editable mode.
+  --pre                       Include pre-release and development versions.
+
+Package Index Options:
+  -i, --index-url <url>       Base URL of the Python Package Index (default
+                              https://pypi.org/simple).
+  --extra-index-url <url>     Extra URLs of package indexes to use in addition
+                              to --index-url.
+  --no-index                  Ignore package index (only looking at
+                              --find-links URLs instead).
+  -f, --find-links <url>      If a URL or path to an html file, then parse for
+                              links to archives such as sdist (.tar.gz) or
+                              wheel (.whl) files.
+  --no-binary <format_control> Do not use binary packages.
+  --only-binary <format_control> Do not use source packages.
+"""
+    write_out_str("$text\n")?
+}
+
+priv fn util_sort_resolved_packages(mut pkgs: Vec<ResolvedPackage>) {
+    let n = pkgs.len()
+    if n <= 1 {
+        return
+    }
+    let gap = n / 2
+    while gap > 0 {
+        for i in gap..n {
+            let j = i
+            while j >= gap {
+                if cmp_ascii_icase(pkgs[j - gap].normalized_name, pkgs[j].normalized_name) is .Greater {
+                    let tmp = pkgs[j].clone()
+                    pkgs[j] = pkgs[j - gap].clone()
+                    pkgs[j - gap] = tmp
+                    j -= gap
+                } else {
+                    break
+                }
+            }
+        }
+        gap /= 2
+    }
+}
+
+priv fn util_render_hashes_toml(hashes: [(str, str)], url: str) -> str {
+    let pairs: Vec<(str, str)> = []
+    for h in hashes {
+        if !h.0.is_empty() && !h.1.is_empty() {
+            pairs.push((to_ascii_lower(h.0), to_ascii_lower(h.1)))
+        }
+    }
+    if pairs.len() == 0 {
+        if url_fragment_hash(url) is .Some((fa, fv)) {
+            pairs.push((fa, fv))
+        }
+    }
+    if pairs.len() == 0 {
+        return ""
+    }
+    let parts: Vec<str> = []
+    for p in pairs {
+        parts.push("${p.0} = \"${util_toml_escape_str(p.1)}\"")
+    }
+    let joined = std.text.join(parts, ", ")
+    "hashes = { $joined }\n"
+}
+
+priv fn util_render_pylock_toml(pkgs: [ResolvedPackage]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("lock-version = \"1.0\"\n")
+    out.push_str("created-by = \"pip\"\n")
+
+    for pkg in pkgs {
+        let ver_str = if pkg.version_str.is_empty() { pkg.version.canonical() } else { pkg.version_str.clone() }
+        out.push_str("\n[[packages]]\n")
+        out.push_str("name = \"${util_toml_escape_str(pkg.name)}\"\n")
+        out.push_str("version = \"${util_toml_escape_str(ver_str)}\"\n")
+
+        if pkg.editable_path is .Some(ep) {
+            out.push_str("\n[packages.directory]\n")
+            out.push_str("path = \"${util_toml_escape_str(ep)}\"\n")
+            out.push_str("editable = true\n")
+        } else if pkg.candidate is .Some(cand) {
+            let clean_url = strip_url_fragment(cand.url)
+            let fname = if cand.filename.is_empty() { url_filename(clean_url) } else { cand.filename.clone() }
+            let hashes_line = util_render_hashes_toml(cand.hashes.view_of(), cand.url)
+
+            if cand.is_wheel {
+                out.push_str("\n[[packages.wheels]]\n")
+                out.push_str("name = \"${util_toml_escape_str(fname)}\"\n")
+                if !clean_url.is_empty() {
+                    out.push_str("url = \"${util_toml_escape_str(clean_url)}\"\n")
+                }
+                if !hashes_line.is_empty() {
+                    out.push_str(hashes_line)
+                }
+            } else {
+                out.push_str("\n[packages.sdist]\n")
+                out.push_str("name = \"${util_toml_escape_str(fname)}\"\n")
+                if !clean_url.is_empty() {
+                    out.push_str("url = \"${util_toml_escape_str(clean_url)}\"\n")
+                }
+                if !hashes_line.is_empty() {
+                    out.push_str(hashes_line)
+                }
+            }
+        } else if pkg.local_path is .Some(lp) {
+            out.push_str("\n[packages.directory]\n")
+            out.push_str("path = \"${util_toml_escape_str(lp)}\"\n")
+        }
+    }
+
+    out.to_str() ?? ""
+}
+
+pub fn cmd_lock(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+} fails { std.sys.IoError } {
+    let output_path = "pylock.toml"
+    let req_files: Vec<str> = []
+    let constraint_files: Vec<str> = []
+    let editables: Vec<str> = []
+    let pos_specs: Vec<str> = []
+
+    let pre = false
+    let index_url = "https://pypi.org/simple"
+    let extra_index_urls: Vec<str> = []
+    let no_index = false
+    let find_links: Vec<str> = []
+    let no_binary: Vec<str> = []
+    let only_binary: Vec<str> = []
+    let prefer_binary = false
+    let require_hashes = false
+    let extra_trusted: Vec<str> = []
+    let after_ddash = false
+
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if after_ddash {
+            pos_specs.push(arg.clone())
+            i += 1
+            continue
+        }
+        if arg == "--" {
+            after_ddash = true
+            i += 1
+            continue
+        }
+        if arg == "-h" || arg == "--help" {
+            print_lock_help()?
+            return 0
+        }
+        if arg == "--pre" {
+            pre = true
+            i += 1
+            continue
+        }
+        if arg == "--no-index" {
+            no_index = true
+            i += 1
+            continue
+        }
+        if arg == "--prefer-binary" {
+            prefer_binary = true
+            i += 1
+            continue
+        }
+        if arg == "--require-hashes" {
+            require_hashes = true
+            i += 1
+            continue
+        }
+        if (arg == "-o" || arg == "--output") && i + 1 < args.len() {
+            output_path = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if (arg == "-r" || arg == "--requirement") && i + 1 < args.len() {
+            req_files.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if (arg == "-c" || arg == "--constraint") && i + 1 < args.len() {
+            constraint_files.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if (arg == "-e" || arg == "--editable") && i + 1 < args.len() {
+            editables.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if (arg == "-i" || arg == "--index-url") && i + 1 < args.len() {
+            index_url = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if arg == "--extra-index-url" && i + 1 < args.len() {
+            extra_index_urls.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if (arg == "-f" || arg == "--find-links") && i + 1 < args.len() {
+            find_links.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if arg == "--no-binary" && i + 1 < args.len() {
+            util_split_csv_into(args[i + 1], mut no_binary)
+            i += 2
+            continue
+        }
+        if arg == "--only-binary" && i + 1 < args.len() {
+            util_split_csv_into(args[i + 1], mut only_binary)
+            i += 2
+            continue
+        }
+        if util_split_opt_eq(arg) is .Some((k, v)) {
+            if k == "-o" || k == "--output" { output_path = v; i += 1; continue }
+            if k == "-r" || k == "--requirement" { req_files.push(v); i += 1; continue }
+            if k == "-c" || k == "--constraint" { constraint_files.push(v); i += 1; continue }
+            if k == "-e" || k == "--editable" { editables.push(v); i += 1; continue }
+            if k == "-i" || k == "--index-url" { index_url = v; i += 1; continue }
+            if k == "--extra-index-url" { extra_index_urls.push(v); i += 1; continue }
+            if k == "-f" || k == "--find-links" { find_links.push(v); i += 1; continue }
+            if k == "--no-binary" { util_split_csv_into(v, mut no_binary); i += 1; continue }
+            if k == "--only-binary" { util_split_csv_into(v, mut only_binary); i += 1; continue }
+        }
+        if arg.starts_with("-") {
+            write_err_str("ERROR: no such option: $arg")
+            return 1
+        }
+        pos_specs.push(arg.clone())
+        i += 1
+    }
+
+    if req_files.len() == 0 && editables.len() == 0 && pos_specs.len() == 0 {
+        write_err_str("ERROR: You must give at least one requirement to lock (see \"pip help lock\")")
+        return 1
+    }
+
+    let root_items: Vec<ParsedReqItem> = []
+    let constraints: Vec<Requirement> = []
+    let required_hashes: Map<str, Vec<(str, str)>> = Map.new()
+
+    for spec in pos_specs {
+        let item_opt: Option<ParsedReqItem> = try {
+            Option.Some(parse_req_spec_arg(spec)?)
+        } catch {
+            RequirementParseError { message, .. } => {
+                write_err_str("ERROR: Invalid requirement '$spec': $message")
+                Option.None
+            }
+        }
+        let .Some(item) = item_opt else { return 1 }
+        root_items.push(item)
+    }
+
+    for ed in editables {
+        root_items.push(ParsedReqItem {
+            kind: .Editable(ed.clone())
+            raw: ed.clone()
+        })
+    }
+
+    for rfile in req_files {
+        let file_opt: Option<ReqFileOptions> = try {
+            Option.Some(parse_requirements_file(rfile, false)?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                write_err_str("ERROR: Could not open requirements file '$rfile': $kind")
+                Option.None
+            }
+            RequirementParseError { message, .. } => {
+                write_err_str("ERROR: Invalid requirement in '$rfile': $message")
+                Option.None
+            }
+        }
+        let .Some(file_opts) = file_opt else { return 1 }
+        if file_opts.index_url is .Some(u) { index_url = u }
+        for u in file_opts.extra_index_urls { extra_index_urls.push(u.clone()) }
+        if file_opts.no_index { no_index = true }
+        for fl in file_opts.find_links { find_links.push(fl.clone()) }
+        for th in file_opts.trusted_hosts { extra_trusted.push(th.clone()) }
+        for nb in file_opts.no_binary { no_binary.push(nb.clone()) }
+        for ob in file_opts.only_binary { only_binary.push(ob.clone()) }
+        if file_opts.pre { pre = true }
+        if file_opts.prefer_binary { prefer_binary = true }
+        if file_opts.require_hashes { require_hashes = true }
+        for c in file_opts.constraints { constraints.push(c.clone()) }
+        for item in file_opts.items {
+            if item.hashes.len() > 0 {
+                if item.kind is .Req(r) {
+                    required_hashes.insert(r.normalized_name.clone(), item.hashes.clone())
+                }
+            }
+            root_items.push(item.clone())
+        }
+    }
+
+    for cfile in constraint_files {
+        let file_opt: Option<ReqFileOptions> = try {
+            Option.Some(parse_requirements_file(cfile, true)?)
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                write_err_str("ERROR: Could not open constraints file '$cfile': $kind")
+                Option.None
+            }
+            RequirementParseError { message, .. } => {
+                write_err_str("ERROR: Invalid constraint in '$cfile': $message")
+                Option.None
+            }
+        }
+        let .Some(file_opts) = file_opt else { return 1 }
+        for c in file_opts.constraints { constraints.push(c.clone()) }
+    }
+
+    let http_opts = make_http_options(g, extra_trusted.view_of())
+    let idx_cfg = IndexConfig {
+        index_url
+        extra_index_urls
+        find_links
+        no_index
+        http: http_opts
+    }
+    let res_opts = ResolveOptions {
+        include_prereleases: pre
+        no_deps: false
+        upgrade: true
+        eager_upgrade: true
+        force_reinstall: false
+        ignore_installed: true
+        no_binary
+        only_binary
+        prefer_binary
+        require_hashes
+        constraints
+        required_hashes
+    }
+
+    let empty_installed: Vec<InstalledDist> = []
+    let resolved_opt: Option<Vec<ResolvedPackage>> = try {
+        Option.Some(resolve_dependencies(
+            root_items.view_of(),
+            env,
+            empty_installed.view_of(),
+            idx_cfg,
+            res_opts
+        )?)
+    } catch {
+        ResolveError { message } => {
+            write_err_str("ERROR: $message")
+            Option.None
+        }
+    }
+    let .Some(resolved) = resolved_opt else { return 1 }
+
+    util_sort_resolved_packages(mut resolved)
+    let toml_out = util_render_pylock_toml(resolved.view_of())
+
+    if output_path == "-" {
+        write_out_str(toml_out)?
+    } else {
+        if (try std.path.parent(output_path)).ok() is .Some(parent) {
+            if !parent.is_empty() && parent != "." {
+                let _ = try std.sys.Fs.make_dir_all(parent)
+            }
+        }
+        std.sys.write_text(output_path, toml_out)?
+        if g.quiet == 0 {
+            write_out_str("Successfully locked ${resolved.len()} packages to $output_path\n")?
+        }
+    }
+
+    0
+}
+
+// ============================================================================
+// 4. pip completion
+// ============================================================================
+
+priv fn print_completion_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = """
+Usage:
+  pip completion [options]
+
+Description:
+  A helper command to be used for command completion.
+
+Completion Options:
+  -b, --bash                  Emit completion code for bash
+  -z, --zsh                   Emit completion code for zsh
+  -f, --fish                  Emit completion code for fish
+  -p, --powershell            Emit completion code for powershell
+"""
+    write_out_str("$text\n")?
+}
+
+pub fn cmd_completion(args: [str]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let shell = ""
+    let count: u64 = 0
+
+    for arg in args {
+        if arg == "-h" || arg == "--help" {
+            print_completion_help()?
+            return 0
+        }
+        if arg == "-b" || arg == "--bash" {
+            shell = "bash"
+            count += 1
+        } else if arg == "-z" || arg == "--zsh" {
+            shell = "zsh"
+            count += 1
+        } else if arg == "-f" || arg == "--fish" {
+            shell = "fish"
+            count += 1
+        } else if arg == "-p" || arg == "--powershell" {
+            shell = "powershell"
+            count += 1
+        } else if arg.starts_with("-") {
+            write_err_str("ERROR: no such option: $arg")
+            return 1
+        }
+    }
+
+    if count == 0 {
+        write_err_str("ERROR: You must pass --bash, --zsh, --fish, or --powershell")
+        return 1
+    }
+    if count > 1 {
+        write_err_str("ERROR: Please pass only one of --bash, --zsh, --fish, or --powershell")
+        return 1
+    }
+
+    if shell == "bash" {
+        let script = """
+# pip bash completion start
+_pip_completion()
+{
+    COMPREPLY=( $$( COMP_WORDS="$${COMP_WORDS[*]}" \\
+                   COMP_CWORD=$$COMP_CWORD \\
+                   PIP_AUTO_COMPLETE=1 $$1 2>/dev/null ) )
+}
+complete -o default -F _pip_completion pip
+# pip bash completion end
+"""
+        write_out_str("\n$script\n\n")?
+        return 0
+    }
+
+    if shell == "zsh" {
+        let script = """
+# pip zsh completion start
+#compdef -P pip[0-9.]#
+__pip() {
+  compadd $$( COMP_WORDS="$$words[*]" \\
+             COMP_CWORD=$$((CURRENT-1)) \\
+             PIP_AUTO_COMPLETE=1 $$words[1] 2>/dev/null )
+}
+if [[ $$zsh_eval_context[-1] == loadautofunc ]]; then
+  # autoload from fpath, call function directly
+  __pip "$$@"
+else
+  # eval/source/. command, register function for later
+  compdef __pip -P 'pip[0-9.]#'
+fi
+# pip zsh completion end
+"""
+        write_out_str("\n$script\n\n")?
+        return 0
+    }
+
+    if shell == "fish" {
+        let script = """
+# pip fish completion start
+function __fish_complete_pip
+    set -lx COMP_WORDS (commandline -o) ""
+    set -lx COMP_CWORD ( \\
+        math (contains -i -- (commandline -t) $$COMP_WORDS)-1 \\
+    )
+    set -lx PIP_AUTO_COMPLETE 1
+    string split \\  -- (eval $$COMP_WORDS[1])
+end
+complete -fa "(__fish_complete_pip)" -c pip
+# pip fish completion end
+"""
+        write_out_str("\n$script\n\n")?
+        return 0
+    }
+
+    if shell == "powershell" {
+        let script = """
+# pip powershell completion start
+if ((Test-Path Function:\\TabExpansion) -and -not `
+    (Test-Path Function:\\_pip_completeBackup)) {
+    Rename-Item Function:\\TabExpansion _pip_completeBackup
+}
+function TabExpansion($$line, $$lastWord) {
+    $$lastBlock = [regex]::Split($$line, '[|;]')[-1].TrimStart()
+    if ($$lastBlock.StartsWith("pip ")) {
+        $$Env:COMP_WORDS=$$lastBlock
+        $$Env:COMP_CWORD=$$lastBlock.Split().Length - 1
+        $$Env:PIP_AUTO_COMPLETE=1
+        (& pip).Split()
+        Remove-Item Env:COMP_WORDS
+        Remove-Item Env:COMP_CWORD
+        Remove-Item Env:PIP_AUTO_COMPLETE
+    }
+    elseif (Test-Path Function:\\_pip_completeBackup) {
+        # Fall back on existing tab expansion
+        _pip_completeBackup $$line $$lastWord
+    }
+}
+# pip powershell completion end
+"""
+        write_out_str("\n$script\n\n")?
+        return 0
+    }
+
+    1
+}
+
+// ============================================================================
+// 5. pip search
+// ============================================================================
+
+priv fn print_search_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = """
+Usage:
+  pip search [options] <query>
+
+Description:
+  Search for PyPI packages whose name or summary contains <query>.
+
+Search Options:
+  -i, --index <url>           Base URL of Python Package Index (default
+                              https://pypi.org/pypi)
+"""
+    write_out_str("$text\n")?
+}
+
+pub fn cmd_search(args: [str]) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for arg in args {
+        if arg == "-h" || arg == "--help" {
+            print_search_help()?
+            return 0
+        }
+    }
+
+    write_err_str("ERROR: XMLRPC request failed [code: -32500]")
+    write_err_str("RuntimeError: PyPI no longer supports 'pip search' (or XML-RPC search). Please use https://pypi.org/search (via a browser) instead. See https://warehouse.pypa.io/api-reference/xml-rpc.html#deprecated-methods for more information.")
+    23
+}

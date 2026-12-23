@@ -1,0 +1,708 @@
+namespace bpip
+
+@derive(Eq, Show)
+pub enum ReqItemKind {
+    Req(Requirement)
+    Editable(str)
+    LocalPath(str)
+    DirectUrl(str)
+}
+
+@derive(Eq, Show)
+pub struct ParsedReqItem {
+    pub kind: ReqItemKind
+    pub hashes: Vec<(str, str)> = []
+    pub raw: str = ""
+    pub source_file: str = ""
+}
+
+@derive(Eq, Show)
+pub struct ReqFileOptions {
+    pub index_url: Option<str> = .None
+    pub extra_index_urls: Vec<str> = []
+    pub find_links: Vec<str> = []
+    pub no_index: bool = false
+    pub trusted_hosts: Vec<str> = []
+    pub no_binary: Vec<str> = []
+    pub only_binary: Vec<str> = []
+    pub prefer_binary: bool = false
+    pub pre: bool = false
+    pub require_hashes: bool = false
+    pub constraints: Vec<Requirement> = []
+    pub items: Vec<ParsedReqItem> = []
+}
+
+priv fn is_direct_url_spec(s: str) -> bool {
+    let low = to_ascii_lower(s)
+    low.starts_with("http://")
+        || low.starts_with("https://")
+        || low.starts_with("file://")
+        || low.starts_with("ftp://")
+        || low.starts_with("git+")
+        || low.starts_with("hg+")
+        || low.starts_with("svn+")
+        || low.starts_with("bzr+")
+}
+
+priv fn has_archive_extension(s: str) -> bool {
+    let base = to_ascii_lower(strip_url_fragment(s))
+    base.ends_with(".whl")
+        || base.ends_with(".tar.gz")
+        || base.ends_with(".tgz")
+        || base.ends_with(".tar.bz2")
+        || base.ends_with(".tar.xz")
+        || base.ends_with(".zip")
+}
+
+priv fn is_local_path_spec(s: str) -> bool {
+    if s == "." || s == ".." {
+        return true
+    }
+    if s.starts_with("./")
+        || s.starts_with("../")
+        || s.starts_with("/")
+        || s.starts_with("~/")
+        || s.starts_with(".[")
+    {
+        return true
+    }
+
+    let head = match (try s.find(";")).ok() {
+        .Some(semi) => {
+            let hv: view str = s[0..semi]
+            hv.to_owned().trim()
+        }
+        .None => s.trim()
+    }
+
+    // PEP 508 direct references like `pkg @ file:///...` or `pkg @ https://...` have '@'
+    if head.contains("@") {
+        return false
+    }
+
+    if has_archive_extension(head) {
+        return true
+    }
+
+    if head.contains("/") {
+        return true
+    }
+
+    false
+}
+
+/// Parse a single CLI requirement specification argument.
+/// Detects direct URLs (`http://`, `https://`, `file://`, `git+`, etc.), local archive/directory paths
+/// (`.whl`, `.tar.gz`, `.zip`, `./`, `../`, `/`, `.`), or standard PEP 508 requirements.
+pub fn parse_req_spec_arg(arg: str) -> ParsedReqItem fails { RequirementParseError } {
+    let t = arg.trim()
+    if t.is_empty() {
+        fail RequirementParseError { input: arg.clone(), message: "empty requirement" }
+    }
+
+    if is_direct_url_spec(t) {
+        return ParsedReqItem {
+            kind: .DirectUrl(t.clone())
+            raw: t
+        }
+    }
+
+    if is_local_path_spec(t) {
+        return ParsedReqItem {
+            kind: .LocalPath(t.clone())
+            raw: t
+        }
+    }
+
+    let req = parse_requirement(t)?
+    ParsedReqItem {
+        kind: .Req(req)
+        raw: t
+    }
+}
+
+priv fn read_req_file_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, RequirementParseError } {
+    let bytes = std.sys.Fs.read(path)?
+    let decoded = try std.text.from_utf8(bytes)
+    let text = match decoded {
+        .Ok(s) => s
+        .Err(_) => fail RequirementParseError { input: path.clone(), message: "requirements file is not valid UTF-8" }
+    }
+    // Strip UTF-8 BOM if present
+    if text.len() >= 3 && text.byte(0) == 239u8 && text.byte(1) == 187u8 && text.byte(2) == 191u8 {
+        let rest: view str = text[3..text.len()]
+        rest.to_owned()
+    } else {
+        text
+    }
+}
+
+/// Split file text into logical lines, joining physical lines that end with a trailing `\`.
+priv fn join_continued_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let acc = std.bytes.Bytes.new()
+    let in_cont = false
+
+    let pos: u64 = 0
+    let n = text.len()
+    while pos < n {
+        let line_start = pos
+        while pos < n && text.byte(pos) != '\n' {
+            pos += 1
+        }
+        let line_end = pos
+        if pos < n && text.byte(pos) == '\n' {
+            pos += 1
+        }
+        let clean_end = if line_end > line_start && text.byte(line_end - 1) == '\r' {
+            line_end - 1
+        } else {
+            line_end
+        }
+        let line_view: view str = text[line_start..clean_end]
+        let line = line_view.to_owned()
+
+        let trimmed = line.trim()
+        let is_comment_line = !in_cont && trimmed.starts_with("#")
+
+        if !is_comment_line && line.len() > 0 && line.byte(line.len() - 1) == '\\' {
+            let without_bs: view str = line[0..line.len() - 1]
+            acc.push_str(without_bs.to_owned())
+            in_cont = true
+        } else {
+            if in_cont {
+                acc.push_str(line)
+                out.push(acc.to_str() ?? "")
+                acc.clear()
+                in_cont = false
+            } else {
+                out.push(line)
+            }
+        }
+    }
+
+    if in_cont {
+        out.push(acc.to_str() ?? "")
+    }
+
+    out
+}
+
+/// Strip `#` comments using pip's rule: `#` at start of line or preceded by space/tab (outside quotes).
+priv fn strip_inline_comment(line: str) -> str {
+    let in_sq = false
+    let in_dq = false
+    let i: u64 = 0
+    let n = line.len()
+    while i < n {
+        let b = line.byte(i)
+        if b == '\\' && in_dq && i + 1 < n {
+            i += 2
+            continue
+        }
+        if b == '\'' && !in_dq {
+            in_sq = !in_sq
+        } else if b == '"' && !in_sq {
+            in_dq = !in_dq
+        } else if !in_sq && !in_dq && b == '#' {
+            if i == 0 || line.byte(i - 1) == ' ' || line.byte(i - 1) == '\t' {
+                let head: view str = line[0..i]
+                return head.to_owned()
+            }
+        }
+        i += 1
+    }
+    line.clone()
+}
+
+/// Expand `${VAR}` environment variables via `std.sys.Env.var`, leaving unset variables unchanged.
+priv fn expand_env_vars(line: str) -> str needs { std.sys.Env } {
+    let out = std.bytes.Bytes.with_capacity(line.len())
+    let i: u64 = 0
+    let n = line.len()
+    while i < n {
+        let b = line.byte(i)
+        if b == '$' && i + 2 < n && line.byte(i + 1) == '{' {
+            let name_start = i + 2
+            let j = name_start
+            while j < n {
+                let c = line.byte(j)
+                if is_ascii_alnum(c) || c == '_' {
+                    j += 1
+                } else {
+                    break
+                }
+            }
+            if j > name_start && j < n && line.byte(j) == '}' {
+                let nv: view str = line[name_start..j]
+                let name = nv.to_owned()
+                match std.sys.Env.var(name) {
+                    .Some(val) => out.push_str(val)
+                    .None => {
+                        let raw: view str = line[i..j + 1]
+                        out.push_str(raw.to_owned())
+                    }
+                }
+                i = j + 1
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() ?? line.clone()
+}
+
+priv fn split_shell_tokens(line: str) -> Vec<str> {
+    let tokens: Vec<str> = []
+    let i: u64 = 0
+    let n = line.len()
+
+    while i < n {
+        while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') {
+            i += 1
+        }
+        if i >= n {
+            break
+        }
+        let buf = std.bytes.Bytes.new()
+        let in_sq = false
+        let in_dq = false
+        while i < n {
+            let b = line.byte(i)
+            if in_sq {
+                if b == '\'' {
+                    in_sq = false
+                } else {
+                    buf.push_byte(b)
+                }
+                i += 1
+            } else if in_dq {
+                if b == '\\' && i + 1 < n {
+                    let next = line.byte(i + 1)
+                    if next == '"' || next == '\\' {
+                        buf.push_byte(next)
+                        i += 2
+                    } else {
+                        buf.push_byte(b)
+                        i += 1
+                    }
+                } else if b == '"' {
+                    in_dq = false
+                    i += 1
+                } else {
+                    buf.push_byte(b)
+                    i += 1
+                }
+            } else {
+                if b == ' ' || b == '\t' {
+                    break
+                } else if b == '\'' {
+                    in_sq = true
+                    i += 1
+                } else if b == '"' {
+                    in_dq = true
+                    i += 1
+                } else if b == '\\' && i + 1 < n {
+                    buf.push_byte(line.byte(i + 1))
+                    i += 2
+                } else {
+                    buf.push_byte(b)
+                    i += 1
+                }
+            }
+        }
+        tokens.push(buf.to_str() ?? "")
+    }
+
+    tokens
+}
+
+/// Separate a requirement spec from any trailing per-requirement `--option` flags on the same line.
+priv fn split_spec_and_inline_opts(line: str) -> (str, str) {
+    let in_sq = false
+    let in_dq = false
+    let i: u64 = 0
+    let n = line.len()
+    while i < n {
+        let b = line.byte(i)
+        if b == '\\' && in_dq && i + 1 < n {
+            i += 2
+            continue
+        }
+        if b == '\'' && !in_dq {
+            in_sq = !in_sq
+        } else if b == '"' && !in_sq {
+            in_dq = !in_dq
+        } else if !in_sq && !in_dq {
+            if i > 0 && b == '-' && i + 1 < n && line.byte(i + 1) == '-' {
+                let prev = line.byte(i - 1)
+                if prev == ' ' || prev == '\t' {
+                    let sv: view str = line[0..i]
+                    let ov: view str = line[i..n]
+                    return (sv.to_owned().trim(), ov.to_owned().trim())
+                }
+            }
+        }
+        i += 1
+    }
+    (line.trim(), "")
+}
+
+priv fn parse_hash_value(val: str, raw_line: str) -> (str, str) fails { RequirementParseError } {
+    let colon_opt = (try val.find(":")).ok()
+    let .Some(colon) = colon_opt else {
+        fail RequirementParseError { input: raw_line.clone(), message: "invalid --hash format, expected alg:hex" }
+    }
+    let av: view str = val[0..colon]
+    let dv: view str = val[colon + 1..val.len()]
+    let alg = av.to_owned().trim()
+    let digest = dv.to_owned().trim()
+    if alg.is_empty() || digest.is_empty() {
+        fail RequirementParseError { input: raw_line.clone(), message: "invalid --hash format, expected alg:hex" }
+    }
+    (to_ascii_lower(alg), to_ascii_lower(digest))
+}
+
+priv fn push_binary_spec(val: str, mut dst: Vec<str>) {
+    for part in val.split(",") {
+        let p = part.trim()
+        if !p.is_empty() {
+            dst.push(p)
+        }
+    }
+}
+
+priv fn consume_opt_value(
+    tokens: [str],
+    mut idx: u64,
+    long_eq_prefix: str,
+    short_flag: str,
+    raw_line: str,
+) -> Option<str> fails { RequirementParseError } {
+    let tok = tokens[idx]
+    if !long_eq_prefix.is_empty() && tok.starts_with(long_eq_prefix) {
+        let v: view str = tok[long_eq_prefix.len()..tok.len()]
+        idx += 1
+        return .Some(v.to_owned())
+    }
+    let long_flag = if long_eq_prefix.len() > 0 {
+        let lf: view str = long_eq_prefix[0..long_eq_prefix.len() - 1]
+        lf.to_owned()
+    } else {
+        ""
+    }
+    if (!long_flag.is_empty() && tok == long_flag) || (!short_flag.is_empty() && tok == short_flag) {
+        if idx + 1 >= tokens.len() {
+            fail RequirementParseError { input: raw_line.clone(), message: "missing value for option $tok" }
+        }
+        let val = tokens[idx + 1].clone()
+        idx += 2
+        return .Some(val)
+    }
+    if !short_flag.is_empty() && tok.starts_with(short_flag) && tok.len() > short_flag.len() {
+        let rest_start = short_flag.len()
+        if tok.byte(rest_start) == '=' {
+            let v: view str = tok[rest_start + 1..tok.len()]
+            idx += 1
+            return .Some(v.to_owned())
+        }
+        let v: view str = tok[rest_start..tok.len()]
+        idx += 1
+        return .Some(v.to_owned())
+    }
+    .None
+}
+
+priv fn parse_inline_req_opts(
+    opts_str: str,
+    raw_line: str,
+    mut hashes: Vec<(str, str)>,
+    mut file_opts: ReqFileOptions,
+) fails { RequirementParseError } {
+    if opts_str.is_empty() {
+        return
+    }
+    let tokens = split_shell_tokens(opts_str)
+    let tv = tokens.view_of()
+    let i: u64 = 0
+    while i < tv.len() {
+        let hv_opt = consume_opt_value(tv, mut i, "--hash=", "", raw_line)?
+        if hv_opt is .Some(hv) {
+            hashes.push(parse_hash_value(hv, raw_line)?)
+            continue
+        }
+        let nb_opt = consume_opt_value(tv, mut i, "--no-binary=", "", raw_line)?
+        if nb_opt is .Some(bv) {
+            push_binary_spec(bv, mut file_opts.no_binary)
+            continue
+        }
+        let ob_opt = consume_opt_value(tv, mut i, "--only-binary=", "", raw_line)?
+        if ob_opt is .Some(bv) {
+            push_binary_spec(bv, mut file_opts.only_binary)
+            continue
+        }
+        if tv[i] == "--prefer-binary" {
+            file_opts.prefer_binary = true
+            i += 1
+            continue
+        }
+        if tv[i] == "--pre" {
+            file_opts.pre = true
+            i += 1
+            continue
+        }
+        if tv[i] == "--require-hashes" {
+            file_opts.require_hashes = true
+            i += 1
+            continue
+        }
+        let go_opt = consume_opt_value(tv, mut i, "--global-option=", "", raw_line)?
+        if go_opt.is_some() {
+            continue
+        }
+        let io_opt = consume_opt_value(tv, mut i, "--install-option=", "", raw_line)?
+        if io_opt.is_some() {
+            continue
+        }
+        let cs_opt = consume_opt_value(tv, mut i, "--config-settings=", "-C", raw_line)?
+        if cs_opt.is_some() {
+            continue
+        }
+        i += 1
+    }
+}
+
+priv fn resolve_relative_to_file(current_file: str, target: str) -> str {
+    let low = to_ascii_lower(target)
+    if low.starts_with("http://") || low.starts_with("https://") || low.starts_with("file://") {
+        return target.clone()
+    }
+    if target.starts_with("/") {
+        return target.clone()
+    }
+    match (try std.path.parent(current_file)).ok() {
+        .Some(dir) => {
+            if dir.is_empty() {
+                target.clone()
+            } else {
+                std.path.join(dir, target)
+            }
+        }
+        .None => target.clone()
+    }
+}
+
+priv fn is_editable_line(line: str) -> bool {
+    if line == "-e" || line == "--editable" {
+        return true
+    }
+    if line.starts_with("-e ") || line.starts_with("-e\t") || line.starts_with("-e=") {
+        return true
+    }
+    if line.starts_with("--editable ") || line.starts_with("--editable\t") || line.starts_with("--editable=") {
+        return true
+    }
+    if line.starts_with("-e") && line.len() > 2 && line.byte(2) != '-' {
+        return true
+    }
+    false
+}
+
+priv fn parse_editable_line(
+    line: str,
+    current_file: str,
+    is_constraint: bool,
+    mut opts: ReqFileOptions,
+) fails { RequirementParseError } {
+    if is_constraint {
+        fail RequirementParseError {
+            input: line.clone()
+            message: "editable requirements are not allowed in constraints files"
+        }
+    }
+    let tokens = split_shell_tokens(line)
+    if tokens.len() == 0 {
+        fail RequirementParseError { input: line.clone(), message: "empty editable requirement" }
+    }
+    let tv = tokens.view_of()
+    let idx: u64 = 0
+    let target_opt = consume_opt_value(tv, mut idx, "--editable=", "-e", line)?
+    let .Some(target) = target_opt else {
+        fail RequirementParseError { input: line.clone(), message: "missing target for -e/--editable" }
+    }
+    if target.is_empty() {
+        fail RequirementParseError { input: line.clone(), message: "empty target for -e/--editable" }
+    }
+
+    let hashes: Vec<(str, str)> = []
+    if idx < tv.len() {
+        let rem_parts: Vec<str> = []
+        for j in idx..tv.len() {
+            rem_parts.push(tv[j].clone())
+        }
+        let rem_str = std.text.join(rem_parts, " ")
+        parse_inline_req_opts(rem_str, line, mut hashes, mut opts)?
+    }
+
+    opts.items.push(ParsedReqItem {
+        kind: .Editable(target)
+        hashes
+        raw: line.clone()
+        source_file: current_file.clone()
+    })
+}
+
+priv fn parse_global_opt_line(
+    line: str,
+    current_file: str,
+    is_constraint: bool,
+    mut opts: ReqFileOptions,
+    mut visited: Set<str>,
+) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, RequirementParseError } {
+    let tokens = split_shell_tokens(line)
+    let tv = tokens.view_of()
+    let i: u64 = 0
+    while i < tv.len() {
+        let req_opt = consume_opt_value(tv, mut i, "--requirement=", "-r", line)?
+        if req_opt is .Some(req_path) {
+            let resolved = resolve_relative_to_file(current_file, req_path)
+            parse_requirements_file_into(resolved, is_constraint, mut opts, mut visited)?
+            continue
+        }
+        let con_opt = consume_opt_value(tv, mut i, "--constraint=", "-c", line)?
+        if con_opt is .Some(con_path) {
+            let resolved = resolve_relative_to_file(current_file, con_path)
+            parse_requirements_file_into(resolved, true, mut opts, mut visited)?
+            continue
+        }
+        let idx_opt = consume_opt_value(tv, mut i, "--index-url=", "-i", line)?
+        if idx_opt is .Some(url) {
+            opts.index_url = .Some(url.clone())
+            continue
+        }
+        let extra_opt = consume_opt_value(tv, mut i, "--extra-index-url=", "", line)?
+        if extra_opt is .Some(url) {
+            opts.extra_index_urls.push(url.clone())
+            continue
+        }
+        let fl_opt = consume_opt_value(tv, mut i, "--find-links=", "-f", line)?
+        if fl_opt is .Some(fl) {
+            opts.find_links.push(fl.clone())
+            continue
+        }
+        if tv[i] == "--no-index" {
+            opts.no_index = true
+            i += 1
+            continue
+        }
+        let th_opt = consume_opt_value(tv, mut i, "--trusted-host=", "", line)?
+        if th_opt is .Some(host) {
+            opts.trusted_hosts.push(host.clone())
+            continue
+        }
+        if tv[i] == "--pre" {
+            opts.pre = true
+            i += 1
+            continue
+        }
+        if tv[i] == "--require-hashes" {
+            opts.require_hashes = true
+            i += 1
+            continue
+        }
+        let nb_opt = consume_opt_value(tv, mut i, "--no-binary=", "", line)?
+        if nb_opt is .Some(bv) {
+            push_binary_spec(bv, mut opts.no_binary)
+            continue
+        }
+        let ob_opt = consume_opt_value(tv, mut i, "--only-binary=", "", line)?
+        if ob_opt is .Some(bv) {
+            push_binary_spec(bv, mut opts.only_binary)
+            continue
+        }
+        if tv[i] == "--prefer-binary" {
+            opts.prefer_binary = true
+            i += 1
+            continue
+        }
+        let uf_opt = consume_opt_value(tv, mut i, "--use-feature=", "", line)?
+        if uf_opt.is_some() {
+            continue
+        }
+        let ud_opt = consume_opt_value(tv, mut i, "--use-deprecated=", "", line)?
+        if ud_opt.is_some() {
+            continue
+        }
+        // Skip unrecognized option token cleanly
+        i += 1
+    }
+}
+
+priv fn parse_requirements_file_into(
+    path: str,
+    is_constraint: bool,
+    mut opts: ReqFileOptions,
+    mut visited: Set<str>,
+) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, RequirementParseError } {
+    let norm = std.path.normalize(path)
+    let visit_key = if is_constraint { "c:$norm" } else { "r:$norm" }
+    if visited.contains(visit_key) {
+        return
+    }
+    let _ = visited.insert(visit_key)
+
+    let text = read_req_file_text(path)?
+    let raw_lines = join_continued_lines(text)
+
+    for raw_line in raw_lines {
+        let uncommented = strip_inline_comment(raw_line)
+        let expanded = expand_env_vars(uncommented)
+        let line = expanded.trim()
+        if line.is_empty() {
+            continue
+        }
+
+        if is_editable_line(line) {
+            parse_editable_line(line, path, is_constraint, mut opts)?
+            continue
+        }
+
+        if line.starts_with("-") {
+            parse_global_opt_line(line, path, is_constraint, mut opts, mut visited)?
+            continue
+        }
+
+        let (spec_str, inline_opts) = split_spec_and_inline_opts(line)
+        let hashes: Vec<(str, str)> = []
+        parse_inline_req_opts(inline_opts, line, mut hashes, mut opts)?
+
+        if spec_str.is_empty() {
+            continue
+        }
+
+        if is_constraint {
+            let req = parse_requirement(spec_str)?
+            opts.constraints.push(req)
+        } else {
+            let item = parse_req_spec_arg(spec_str)?
+            opts.items.push(ParsedReqItem {
+                kind: item.kind
+                hashes
+                raw: line
+                source_file: path.clone()
+            })
+        }
+    }
+}
+
+/// Parse a pip requirements or constraints file (recursively resolving `-r`/`-c` includes).
+pub fn parse_requirements_file(
+    path: str,
+    is_constraint: bool,
+) -> ReqFileOptions needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, RequirementParseError } {
+    let opts = ReqFileOptions {}
+    let visited: Set<str> = Set.new()
+    parse_requirements_file_into(path, is_constraint, mut opts, mut visited)?
+    opts
+}

@@ -1,0 +1,855 @@
+namespace bpip
+
+priv fn print_uninstall_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = """
+Usage:   
+  pip uninstall [options] <package> ...
+  pip uninstall [options] -r <requirements file> ...
+
+Description:
+  Uninstall packages.
+
+  pip is able to uninstall most installed packages. Known exceptions are:
+
+  - Pure distutils packages installed with ``python setup.py install``, which
+    leave behind no metadata to determine what files were installed.
+  - Script wrappers installed by ``python setup.py develop``.
+
+Uninstall Options:
+  -r, --requirement <file>    Uninstall all the packages listed in the given requirements file.  This option can be used multiple times.
+  -y, --yes                   Don't ask for confirmation of uninstall deletions.
+  --root-user-action <action> Action if pip is run as a root user [warn, ignore] (default: warn)
+  --break-system-packages     Allow pip to modify an EXTERNALLY-MANAGED Python installation
+"""
+    write_out_str(text)?
+}
+
+priv fn print_uninstall_externally_managed_error() needs { std.sys.Stdio } {
+    let msg = """
+error: externally-managed-environment
+
+× This environment is externally managed
+╰─> To install Python packages system-wide, try installing them via your
+    system package manager.
+
+    If you wish to install a non-Debian-packaged Python package,
+    create a virtual environment using python3 -m venv path/to/venv.
+    Then use path/to/venv/bin/python and path/to/venv/bin/pip.
+
+note: If you believe this is a mistake, please contact your Python installation or OS distribution provider. You can override this, at the risk of breaking your Python installation or OS, by passing --break-system-packages.
+hint: See PEP 668 for the detailed specification.
+"""
+    write_err_str(msg)
+}
+
+priv fn uninstall_env_truthy(val: str) -> bool {
+    let low = to_ascii_lower(val.trim())
+    low == "1" || low == "true" || low == "yes" || low == "on"
+}
+
+priv fn uninstall_split_flag_eq(arg: str) -> Option<(str, str)> {
+    let eq = (try arg.find("=")).ok()
+    let .Some(idx) = eq else { return .None }
+    let k: view str = arg[0..idx]
+    let v: view str = arg[idx + 1..arg.len()]
+    .Some((k.to_owned(), v.to_owned()))
+}
+
+priv fn uninstall_path_basename(p: str) -> str {
+    let norm = std.path.normalize(p)
+    if norm.is_empty() || norm == "/" {
+        return norm
+    }
+    let last_slash: Option<u64> = .None
+    for i in 0..norm.len() {
+        if norm.byte(i) == '/' {
+            last_slash = .Some(i)
+        }
+    }
+    match last_slash {
+        .Some(idx) => {
+            let tail: view str = norm[idx + 1..norm.len()]
+            tail.to_owned()
+        }
+        .None => norm
+    }
+}
+
+priv fn is_strictly_under(path: str, root: str) -> bool {
+    let p = std.path.normalize(path)
+    let r = std.path.normalize(root)
+    if r.is_empty() || p.is_empty() || p == r {
+        return false
+    }
+    if r == "/" {
+        return p.starts_with("/") && p.len() > 1
+    }
+    let prefix = "$r/"
+    p.starts_with(prefix)
+}
+
+priv fn is_protected_dir(path: str) -> bool {
+    let norm = std.path.normalize(path)
+    if norm.is_empty() || norm == "/" || norm == "." {
+        return true
+    }
+    let base = uninstall_path_basename(norm)
+    base == "site-packages"
+        || base == "dist-packages"
+        || base == "bin"
+        || base == "Scripts"
+}
+
+priv fn is_protected_env_dir(path: str, env: PythonEnv) -> bool {
+    let norm = std.path.normalize(path)
+    if is_protected_dir(norm) {
+        return true
+    }
+    if !env.purelib.is_empty() && norm == std.path.normalize(env.purelib) { return true }
+    if !env.platlib.is_empty() && norm == std.path.normalize(env.platlib) { return true }
+    if !env.scripts.is_empty() && norm == std.path.normalize(env.scripts) { return true }
+    if !env.user_site.is_empty() && norm == std.path.normalize(env.user_site) { return true }
+    if !env.user_scripts.is_empty() && norm == std.path.normalize(env.user_scripts) { return true }
+    if !env.prefix.is_empty() && norm == std.path.normalize(env.prefix) { return true }
+    if !env.base_prefix.is_empty() && norm == std.path.normalize(env.base_prefix) { return true }
+    for sd in env.site_dirs {
+        if !sd.is_empty() && norm == std.path.normalize(sd) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn sort_dirs_deepest_first(mut xs: Vec<str>) {
+    let n = xs.len()
+    if n <= 1 {
+        return
+    }
+    let gap = n / 2
+    while gap > 0 {
+        for i in gap..n {
+            let j = i
+            while j >= gap {
+                let a = xs[j - gap]
+                let b = xs[j]
+                let swap = if a.len() < b.len() {
+                    true
+                } else if a.len() == b.len() {
+                    cmp_ascii_lex(a, b) is .Greater
+                } else {
+                    false
+                }
+                if swap {
+                    let tmp = xs[j].clone()
+                    xs[j] = xs[j - gap].clone()
+                    xs[j - gap] = tmp
+                    j -= gap
+                } else {
+                    break
+                }
+            }
+        }
+        gap /= 2
+    }
+}
+
+priv fn collect_files_recursive(dir: str, mut out: Vec<str>, mut seen: Set<str>) needs { std.sys.Fs } {
+    let entries_res = try std.sys.Fs.list(dir)
+    let .Ok(entries) = entries_res else { return }
+    for entry in entries {
+        let child = std.path.normalize(std.path.join(dir, entry.name))
+        if entry.kind is .Dir {
+            collect_files_recursive(child, mut out, mut seen)
+        } else {
+            if seen.insert(child.clone()) {
+                out.push(child)
+            }
+        }
+    }
+}
+
+priv fn collect_pycache_for_py(py_path: str, mut out: Vec<str>, mut seen: Set<str>) needs { std.sys.Fs } {
+    let parent_opt = (try std.path.parent(py_path)).ok()
+    let .Some(parent_dir) = parent_opt else { return }
+    let fname = uninstall_path_basename(py_path)
+    if fname.len() <= 3 || !fname.ends_with(".py") {
+        return
+    }
+    let stem_view: view str = fname[0..fname.len() - 3]
+    let stem = stem_view.to_owned()
+
+    let legacy_pyc = std.path.normalize(std.path.join(parent_dir, "$stem.pyc"))
+    if ((try std.sys.Fs.exists(legacy_pyc)).ok() ?? false) && seen.insert(legacy_pyc.clone()) {
+        out.push(legacy_pyc)
+    }
+    let legacy_pyo = std.path.normalize(std.path.join(parent_dir, "$stem.pyo"))
+    if ((try std.sys.Fs.exists(legacy_pyo)).ok() ?? false) && seen.insert(legacy_pyo.clone()) {
+        out.push(legacy_pyo)
+    }
+
+    let pycache_dir = std.path.normalize(std.path.join(parent_dir, "__pycache__"))
+    let list_res = try std.sys.Fs.list(pycache_dir)
+    let .Ok(entries) = list_res else { return }
+    let prefix = "$stem."
+    for entry in entries {
+        if !(entry.kind is .Dir)
+            && entry.name.starts_with(prefix)
+            && (entry.name.ends_with(".pyc") || entry.name.ends_with(".pyo"))
+        {
+            let pyc_path = std.path.normalize(std.path.join(pycache_dir, entry.name))
+            if seen.insert(pyc_path.clone()) {
+                out.push(pyc_path)
+            }
+        }
+    }
+}
+
+priv fn remove_pycache_for_py(
+    py_path: str,
+    mut removed: Vec<str>,
+    mut seen: Set<str>,
+    mut candidate_dirs: Vec<str>,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent_opt = (try std.path.parent(py_path)).ok()
+    let .Some(parent_dir) = parent_opt else { return }
+    let fname = uninstall_path_basename(py_path)
+    if fname.len() <= 3 || !fname.ends_with(".py") {
+        return
+    }
+    let stem_view: view str = fname[0..fname.len() - 3]
+    let stem = stem_view.to_owned()
+
+    let legacy_pyc = std.path.normalize(std.path.join(parent_dir, "$stem.pyc"))
+    if std.sys.Fs.exists(legacy_pyc)? {
+        let st_res = try std.sys.Fs.stat(legacy_pyc)
+        let is_dir = if st_res is .Ok(st) { st.kind is .Dir } else { false }
+        if !is_dir {
+            std.sys.Fs.remove(legacy_pyc)?
+            if seen.insert(legacy_pyc.clone()) {
+                removed.push(legacy_pyc)
+            }
+        }
+    }
+
+    let legacy_pyo = std.path.normalize(std.path.join(parent_dir, "$stem.pyo"))
+    if std.sys.Fs.exists(legacy_pyo)? {
+        let st_res = try std.sys.Fs.stat(legacy_pyo)
+        let is_dir = if st_res is .Ok(st) { st.kind is .Dir } else { false }
+        if !is_dir {
+            std.sys.Fs.remove(legacy_pyo)?
+            if seen.insert(legacy_pyo.clone()) {
+                removed.push(legacy_pyo)
+            }
+        }
+    }
+
+    let pycache_dir = std.path.normalize(std.path.join(parent_dir, "__pycache__"))
+    if !std.sys.Fs.exists(pycache_dir)? {
+        return
+    }
+    let list_res = try std.sys.Fs.list(pycache_dir)
+    let .Ok(entries) = list_res else { return }
+    let prefix = "$stem."
+    let touched = false
+    for entry in entries {
+        if !(entry.kind is .Dir)
+            && entry.name.starts_with(prefix)
+            && (entry.name.ends_with(".pyc") || entry.name.ends_with(".pyo"))
+        {
+            let pyc_path = std.path.normalize(std.path.join(pycache_dir, entry.name))
+            if std.sys.Fs.exists(pyc_path)? {
+                std.sys.Fs.remove(pyc_path)?
+                if seen.insert(pyc_path.clone()) {
+                    removed.push(pyc_path)
+                }
+                touched = true
+            }
+        }
+    }
+    if touched || entries.len() == 0 {
+        candidate_dirs.push(pycache_dir)
+    }
+}
+
+priv fn collect_planned_paths(dist: InstalledDist, env: PythonEnv) -> Vec<str> needs { std.sys.Fs } {
+    let planned: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let loc_norm = if dist.location.is_empty() { "" } else { std.path.normalize(dist.location) }
+
+    for entry in dist.record_entries {
+        let raw_p = entry.path.trim().replace("\\", "/")
+        if raw_p.is_empty() {
+            continue
+        }
+        let full = if loc_norm.is_empty() {
+            std.path.normalize(raw_p)
+        } else {
+            std.path.normalize(std.path.join(loc_norm, raw_p))
+        }
+        if full.is_empty() || full == "/" || full == loc_norm || is_protected_env_dir(full, env) {
+            continue
+        }
+        if (try std.sys.Fs.exists(full)).ok() ?? false {
+            let st_res = try std.sys.Fs.stat(full)
+            let is_dir = if st_res is .Ok(st) { st.kind is .Dir } else { false }
+            if !is_dir {
+                if seen.insert(full.clone()) {
+                    planned.push(full.clone())
+                }
+            }
+        }
+        if full.ends_with(".py") {
+            collect_pycache_for_py(full, mut planned, mut seen)
+        }
+    }
+
+    if !dist.dist_info_dir.is_empty() {
+        let di_norm = if loc_norm.is_empty() {
+            std.path.normalize(dist.dist_info_dir)
+        } else {
+            std.path.normalize(std.path.join(loc_norm, dist.dist_info_dir))
+        }
+        if !di_norm.is_empty()
+            && di_norm != "/"
+            && di_norm != loc_norm
+            && !is_protected_env_dir(di_norm, env)
+            && ((try std.sys.Fs.exists(di_norm)).ok() ?? false)
+        {
+            let st_res = try std.sys.Fs.stat(di_norm)
+            if st_res is .Ok(st) && st.kind is .Dir {
+                collect_files_recursive(di_norm, mut planned, mut seen)
+            } else if seen.insert(di_norm.clone()) {
+                planned.push(di_norm)
+            }
+        }
+    }
+
+    sort_strs(mut planned)
+    planned
+}
+
+/// Remove an installed distribution from disk using its PEP 376 RECORD entries,
+/// removing corresponding `__pycache__/*.pyc` bytecode files, cleaning any remaining
+/// files in `dist.dist_info_dir`, and pruning empty parent directories inside `dist.location`.
+pub fn uninstall_dist(dist: InstalledDist, env: PythonEnv, quiet: bool) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let removed: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let candidate_dirs: Vec<str> = []
+    let loc_norm = if dist.location.is_empty() { "" } else { std.path.normalize(dist.location) }
+
+    if dist.record_entries.len() == 0 && dist.dist_info_dir.is_empty() {
+        if !quiet {
+            write_err_str("WARNING: Cannot uninstall ${dist.name} ${dist.version}: no RECORD or dist-info directory found.")
+        }
+        return removed
+    }
+
+    // 1. Remove every file listed in dist.record_entries + associated __pycache__ files
+    for entry in dist.record_entries {
+        let raw_p = entry.path.trim().replace("\\", "/")
+        if raw_p.is_empty() {
+            continue
+        }
+        let full = if loc_norm.is_empty() {
+            std.path.normalize(raw_p)
+        } else {
+            std.path.normalize(std.path.join(loc_norm, raw_p))
+        }
+        if full.is_empty() || full == "/" || full == loc_norm || is_protected_env_dir(full, env) {
+            continue
+        }
+
+        if std.sys.Fs.exists(full)? {
+            let st_res = try std.sys.Fs.stat(full)
+            if st_res is .Ok(st) && st.kind is .Dir {
+                candidate_dirs.push(full.clone())
+            } else {
+                std.sys.Fs.remove(full)?
+                if seen.insert(full.clone()) {
+                    removed.push(full.clone())
+                }
+                if (try std.path.parent(full)).ok() is .Some(pdir) {
+                    candidate_dirs.push(pdir.clone())
+                }
+            }
+        }
+
+        if full.ends_with(".py") {
+            remove_pycache_for_py(full, mut removed, mut seen, mut candidate_dirs)?
+        }
+    }
+
+    // 2. Remove dist.dist_info_dir tree cleanly if anything remains in it
+    if !dist.dist_info_dir.is_empty() {
+        let di_norm = if loc_norm.is_empty() {
+            std.path.normalize(dist.dist_info_dir)
+        } else {
+            std.path.normalize(std.path.join(loc_norm, dist.dist_info_dir))
+        }
+        if !di_norm.is_empty()
+            && di_norm != "/"
+            && di_norm != loc_norm
+            && !is_protected_env_dir(di_norm, env)
+        {
+            if std.sys.Fs.exists(di_norm)? {
+                let st_res = try std.sys.Fs.stat(di_norm)
+                if st_res is .Ok(st) && st.kind is .Dir {
+                    collect_files_recursive(di_norm, mut removed, mut seen)
+                } else if seen.insert(di_norm.clone()) {
+                    removed.push(di_norm.clone())
+                }
+                std.sys.Fs.remove_tree(di_norm)?
+                if (try std.path.parent(di_norm)).ok() is .Some(pdir) {
+                    candidate_dirs.push(pdir.clone())
+                }
+            }
+        }
+    }
+
+    // 3. Prune empty parent directories strictly inside dist.location
+    //    (stopping before dist.location itself and never removing site-packages or bin)
+    if !loc_norm.is_empty() && candidate_dirs.len() > 0 {
+        let unique_dirs: Vec<str> = []
+        let seen_dirs: Set<str> = Set.new()
+        for d in candidate_dirs {
+            let dn = std.path.normalize(d)
+            if !dn.is_empty() && seen_dirs.insert(dn.clone()) {
+                unique_dirs.push(dn)
+            }
+        }
+        sort_dirs_deepest_first(mut unique_dirs)
+
+        for start_dir in unique_dirs {
+            let cur = start_dir.clone()
+            loop {
+                if cur.is_empty() || cur == "/" || cur == "." {
+                    break
+                }
+                if cur == loc_norm || !is_strictly_under(cur, loc_norm) {
+                    break
+                }
+                if is_protected_env_dir(cur, env) {
+                    break
+                }
+                let st_res = try std.sys.Fs.stat(cur)
+                let .Ok(st) = st_res else { break }
+                if !(st.kind is .Dir) {
+                    break
+                }
+                let list_res = try std.sys.Fs.list(cur)
+                let .Ok(entries) = list_res else { break }
+                if entries.len() > 0 {
+                    break
+                }
+                let rm_res = try std.sys.Fs.remove(cur)
+                if rm_res.is_err() {
+                    break
+                }
+                let p_res = try std.path.parent(cur)
+                let .Ok(next_dir) = p_res else { break }
+                let next_norm = std.path.normalize(next_dir)
+                if next_norm == cur {
+                    break
+                }
+                cur = next_norm
+            }
+        }
+    }
+
+    removed
+}
+
+priv struct StdinLineReader {
+    pub buf: std.bytes.Bytes
+    pub pos: u64 = 0
+}
+
+priv fn StdinLineReader.new() -> StdinLineReader {
+    StdinLineReader {
+        buf: std.bytes.Bytes.new()
+        pos: 0
+    }
+}
+
+priv fn StdinLineReader.read_line(mut r: StdinLineReader) -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    loop {
+        let maybe_line: Option<str> = .None
+        let next_pos = r.pos
+        {
+            let data: [u8] = r.buf.view_of()
+            let len = data.len()
+            let nl: Option<u64> = .None
+            for i in r.pos..len {
+                if data[i] == '\n' {
+                    nl = .Some(i)
+                    break
+                }
+            }
+            if nl is .Some(end_idx) {
+                let trim_end = if end_idx > r.pos && data[end_idx - 1] == '\r' {
+                    end_idx - 1
+                } else {
+                    end_idx
+                }
+                let out = std.bytes.Bytes.with_capacity(trim_end - r.pos)
+                for i in r.pos..trim_end {
+                    out.push_byte(data[i])
+                }
+                next_pos = end_idx + 1
+                maybe_line = .Some(out.to_str() ?? "")
+            }
+        }
+        if maybe_line is .Some(line) {
+            r.pos = next_pos
+            return .Some(line.clone())
+        }
+
+        let n = std.sys.Stdio.read_in(mut r.buf)?
+        if n == 0 {
+            let eof_line: Option<str> = .None
+            let eof_pos = r.pos
+            {
+                let rem_data: [u8] = r.buf.view_of()
+                let rem_len = rem_data.len()
+                if r.pos < rem_len {
+                    let trim_end = if rem_data[rem_len - 1] == '\r' {
+                        rem_len - 1
+                    } else {
+                        rem_len
+                    }
+                    let out = std.bytes.Bytes.with_capacity(trim_end - r.pos)
+                    for i in r.pos..trim_end {
+                        out.push_byte(rem_data[i])
+                    }
+                    eof_pos = rem_len
+                    eof_line = .Some(out.to_str() ?? "")
+                }
+            }
+            r.pos = eof_pos
+            return eof_line
+        }
+    }
+}
+
+priv fn confirm_uninstall(mut reader: StdinLineReader) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    loop {
+        write_out_str("Proceed (Y/n)? ")?
+        let line_opt = reader.read_line()?
+        let .Some(line) = line_opt else {
+            return false
+        }
+        let ans = to_ascii_lower(line.trim())
+        if ans.is_empty() || ans == "y" || ans == "yes" {
+            return true
+        }
+        if ans == "n" || ans == "no" {
+            return false
+        }
+        write_out_str("Your response ('${line.trim()}') was not one of the expected responses: y, n, \n")?
+    }
+}
+
+priv fn is_valid_pep508_name(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    if !is_ascii_alnum(name.byte(0)) || !is_ascii_alnum(name.byte(name.len() - 1)) {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(is_ascii_alnum(b) || b == '-' || b == '_' || b == '.') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn extract_egg_fragment_name(spec: str) -> Option<str> {
+    let egg_idx = (try spec.find("egg=")).ok()
+    let .Some(idx) = egg_idx else { return .None }
+    let start = idx + 4
+    let end = start
+    while end < spec.len() {
+        let b = spec.byte(end)
+        if b == '&' || b == '[' || b == '#' || is_ascii_space(b) {
+            break
+        }
+        end += 1
+    }
+    if end == start {
+        return .None
+    }
+    let v: view str = spec[start..end]
+    .Some(v.to_owned())
+}
+
+priv fn extract_name_from_req_item(item: ParsedReqItem, env: PythonEnv) -> Option<str> {
+    match item.kind {
+        .Req(req) => {
+            if req.marker is .Some(m) {
+                if !eval_marker(m, env.marker_env, "") {
+                    return .None
+                }
+            }
+            .Some(req.name.clone())
+        }
+        .Editable(spec) => {
+            if extract_egg_fragment_name(spec) is .Some(n) {
+                return .Some(n.clone())
+            }
+            let base = uninstall_path_basename(spec)
+            if !base.is_empty() && base != "." && base != ".." {
+                return .Some(base)
+            }
+            .None
+        }
+        .DirectUrl(spec) => {
+            if extract_egg_fragment_name(spec) is .Some(n) {
+                return .Some(n.clone())
+            }
+            let fname = url_filename(spec)
+            if fname.ends_with(".whl") {
+                if (try fname.find("-")).ok() is .Some(dash) && dash > 0 {
+                    let v: view str = fname[0..dash]
+                    return .Some(v.to_owned())
+                }
+            }
+            .None
+        }
+        .LocalPath(spec) => {
+            let fname = uninstall_path_basename(spec)
+            if fname.ends_with(".whl") {
+                if (try fname.find("-")).ok() is .Some(dash) && dash > 0 {
+                    let v: view str = fname[0..dash]
+                    return .Some(v.to_owned())
+                }
+            }
+            if !fname.is_empty() && fname != "." && fname != ".." {
+                return .Some(fname)
+            }
+            .None
+        }
+    }
+}
+
+pub fn cmd_uninstall(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let yes = false
+    let break_system_packages = false
+    let root_user_action = "warn"
+    let req_files: Vec<str> = []
+    let pos_args: Vec<str> = []
+    let stop_flags = false
+
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if stop_flags {
+            pos_args.push(arg.clone())
+            i += 1
+            continue
+        }
+        if arg == "--" {
+            stop_flags = true
+            i += 1
+            continue
+        }
+        if arg == "-h" || arg == "--help" {
+            print_uninstall_help()?
+            return 0
+        }
+        if arg == "-y" || arg == "--yes" {
+            yes = true
+            i += 1
+            continue
+        }
+        if arg == "--break-system-packages" {
+            break_system_packages = true
+            i += 1
+            continue
+        }
+        if arg == "-r" || arg == "--requirement" {
+            if i + 1 >= args.len() {
+                write_err_str("ERROR: $arg option requires 1 argument")
+                return 2
+            }
+            req_files.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if arg.starts_with("-r") && arg.len() > 2 {
+            let val: view str = arg[2..arg.len()]
+            req_files.push(val.to_owned())
+            i += 1
+            continue
+        }
+        if arg == "--root-user-action" {
+            if i + 1 >= args.len() {
+                write_err_str("ERROR: --root-user-action option requires 1 argument")
+                return 2
+            }
+            root_user_action = args[i + 1].clone()
+            if root_user_action != "warn" && root_user_action != "ignore" {
+                write_err_str("ERROR: option --root-user-action: invalid choice: '$root_user_action' (choose from 'warn', 'ignore')")
+                return 2
+            }
+            i += 2
+            continue
+        }
+        if uninstall_split_flag_eq(arg) is .Some((k, v)) {
+            if k == "--requirement" {
+                req_files.push(v.clone())
+                i += 1
+                continue
+            }
+            if k == "--root-user-action" {
+                root_user_action = v.clone()
+                if root_user_action != "warn" && root_user_action != "ignore" {
+                    write_err_str("ERROR: option --root-user-action: invalid choice: '$root_user_action' (choose from 'warn', 'ignore')")
+                    return 2
+                }
+                i += 1
+                continue
+            }
+        }
+        if arg.starts_with("-") && arg != "-" {
+            write_err_str("ERROR: no such option: $arg")
+            return 2
+        }
+        pos_args.push(arg.clone())
+        i += 1
+    }
+
+    if !g.isolated {
+        if std.sys.Env.var("PIP_YES") is .Some(v) && uninstall_env_truthy(v) {
+            yes = true
+        }
+        if std.sys.Env.var("PIP_BREAK_SYSTEM_PACKAGES") is .Some(v) && uninstall_env_truthy(v) {
+            break_system_packages = true
+        }
+        if std.sys.Env.var("PIP_ROOT_USER_ACTION") is .Some(v) && !v.is_empty() {
+            let trimmed = v.trim()
+            if trimmed == "warn" || trimmed == "ignore" {
+                root_user_action = trimmed
+            }
+        }
+    }
+    let _ = root_user_action
+
+    if pos_args.len() == 0 && req_files.len() == 0 {
+        write_err_str("ERROR: You must give at least one requirement to uninstall (see \"pip help uninstall\")")
+        return 1
+    }
+
+    // PEP 668 EXTERNALLY-MANAGED guard
+    if env.externally_managed && !break_system_packages && !env.is_venv {
+        print_uninstall_externally_managed_error()
+        return 1
+    }
+
+    let targets: Vec<str> = []
+    let seen_targets: Set<str> = Set.new()
+
+    // Parse positional requirement / package name arguments
+    for raw_arg in pos_args {
+        let req_res = try parse_requirement(raw_arg)
+        match req_res {
+            .Ok(req) => {
+                if !is_valid_pep508_name(req.name) {
+                    write_err_str("ERROR: Invalid requirement: '$raw_arg'")
+                    return 1
+                }
+                let norm = normalize_name(req.name)
+                if seen_targets.insert(norm) {
+                    targets.push(req.name.clone())
+                }
+            }
+            .Err(_) => {
+                write_err_str("ERROR: Invalid requirement: '$raw_arg'")
+                return 1
+            }
+        }
+    }
+
+    // Parse -r / --requirement files
+    for rf in req_files {
+        let file_opts = try {
+            parse_requirements_file(rf, false)?
+        } catch {
+            std.sys.IoError { .. } => {
+                write_err_str("ERROR: Could not open requirements file: [Errno 2] No such file or directory: '$rf'")
+                return 1
+            }
+            RequirementParseError { input, message } => {
+                write_err_str("ERROR: Invalid requirement: '$input' ($message)")
+                return 1
+            }
+        }
+        for item in file_opts.items {
+            if extract_name_from_req_item(item, env) is .Some(pkg_name) {
+                let norm = normalize_name(pkg_name)
+                if seen_targets.insert(norm) {
+                    targets.push(pkg_name.clone())
+                }
+            }
+        }
+    }
+
+    if targets.len() == 0 {
+        return 0
+    }
+
+    let empty_extra: Vec<str> = []
+    let installed = scan_installed_dists(env, empty_extra.view_of(), false, false)
+    let reader = StdinLineReader.new()
+    let should_prompt = !yes && !g.no_input
+
+    for target_name in targets {
+        let target_norm = normalize_name(target_name)
+        let matched_indices: Vec<u64> = []
+        for idx in 0..installed.len() {
+            if normalize_name(installed[idx].name) == target_norm {
+                matched_indices.push(idx)
+            }
+        }
+
+        if matched_indices.len() == 0 {
+            if g.quiet < 2 {
+                write_err_str("WARNING: Skipping $target_name as it is not installed.")
+            }
+            continue
+        }
+
+        for m_idx in matched_indices {
+            let dist = installed[m_idx]
+            if g.quiet == 0 {
+                write_out_str("Found existing installation: ${dist.name} ${dist.version}\n")?
+                write_out_str("Uninstalling ${dist.name}-${dist.version}:\n")?
+            }
+
+            if g.verbose > 0 || should_prompt {
+                let planned = collect_planned_paths(dist, env)
+                if g.quiet == 0 || should_prompt {
+                    write_out_str("  Would remove:\n")?
+                    for p in planned {
+                        write_out_str("    $p\n")?
+                    }
+                }
+            }
+
+            if should_prompt {
+                let ok = confirm_uninstall(mut reader)?
+                if !ok {
+                    continue
+                }
+            }
+
+            let _removed = uninstall_dist(dist, env, g.quiet > 0)?
+            if g.quiet == 0 {
+                write_out_str("  Successfully uninstalled ${dist.name}-${dist.version}\n")?
+            }
+        }
+    }
+
+    0
+}

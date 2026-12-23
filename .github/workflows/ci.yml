@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    name: Build, Test & Smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Clang (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang
+
+      - name: Install Blood v0.0.19
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Verify Blood toolchain
+        run: blood --version
+
+      - name: Typecheck & ownership check
+        run: blood check
+
+      - name: Run unit test suite
+        run: blood test
+
+      - name: Lint
+        run: blood lint
+
+      - name: Build release binary
+        run: blood build bpip.main -o ./bpip
+
+      - name: Smoke test CLI
+        run: |
+          ./bpip --version
+          ./bpip --help > /dev/null
+          ./bpip hash package.blood
+          ./bpip list > /dev/null
+          ./bpip freeze > /dev/null
+          ./bpip check || true

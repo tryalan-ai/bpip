@@ -1,0 +1,699 @@
+namespace bpip
+
+@derive(Eq, Show)
+pub struct DistMetadata {
+    pub metadata_version: str = ""
+    pub name: str = ""
+    pub normalized_name: str = ""
+    pub version: str = ""
+    pub summary: str = ""
+    pub home_page: str = ""
+    pub author: str = ""
+    pub author_email: str = ""
+    pub maintainer: str = ""
+    pub maintainer_email: str = ""
+    pub license: str = ""
+    pub license_expression: str = ""
+    pub requires_python: str = ""
+    pub requires_dist: Vec<str> = []
+    pub provides_extra: Vec<str> = []
+    pub classifiers: Vec<str> = []
+    pub project_urls: Vec<(str, str)> = []
+    pub keywords: str = ""
+    pub description_content_type: str = ""
+    pub description: str = ""
+}
+
+@derive(Eq, Show)
+pub struct WheelMeta {
+    pub wheel_version: str = ""
+    pub generator: str = ""
+    pub root_is_purelib: bool = true
+    pub tags: Vec<str> = []
+    pub build: str = ""
+}
+
+@derive(Eq, Show)
+pub struct EntryPoint {
+    pub group: str
+    pub name: str
+    pub value: str
+}
+
+@derive(Eq, Show)
+pub struct RecordEntry {
+    pub path: str
+    pub hash: str
+    pub size: str
+}
+
+@derive(Eq, Show)
+pub struct DirectUrl {
+    pub url: str
+    pub editable: bool = false
+    pub vcs: str = ""
+    pub commit_id: str = ""
+    pub requested_revision: str = ""
+    pub archive_hash: str = ""
+}
+
+priv fn strip_trailing_cr(s: str) -> str {
+    if s.len() > 0 && s.byte(s.len() - 1) == '\r' {
+        let v: view str = s[0..s.len() - 1]
+        v.to_owned()
+    } else {
+        s.clone()
+    }
+}
+
+/// Strip up to 8 leading spaces (or 7 spaces + '|') used by Metadata 1.x folded Description headers.
+priv fn dedent_description_continuation(line: str) -> str {
+    let i: u64 = 0
+    while i < line.len() && i < 8 && line.byte(i) == ' ' {
+        i += 1
+    }
+    if i == 7 && i < line.len() && line.byte(i) == '|' {
+        i += 1
+    } else if i == 0 && line.len() > 0 && line.byte(0) == '\t' {
+        i = 1
+    }
+    let tail: view str = line[i..line.len()]
+    tail.to_owned()
+}
+
+priv fn apply_metadata_header(mut meta: DistMetadata, key: str, val: str) {
+    let low = to_ascii_lower(key)
+    let v = val.trim()
+    if low == "metadata-version" {
+        meta.metadata_version = v
+    } else if low == "name" {
+        meta.name = v.clone()
+        meta.normalized_name = normalize_name(v)
+    } else if low == "version" {
+        meta.version = v
+    } else if low == "summary" {
+        meta.summary = v
+    } else if low == "home-page" {
+        meta.home_page = v
+    } else if low == "author" {
+        meta.author = v
+    } else if low == "author-email" {
+        meta.author_email = v
+    } else if low == "maintainer" {
+        meta.maintainer = v
+    } else if low == "maintainer-email" {
+        meta.maintainer_email = v
+    } else if low == "license" {
+        meta.license = v
+    } else if low == "license-expression" {
+        meta.license_expression = v
+    } else if low == "requires-python" {
+        meta.requires_python = v
+    } else if low == "requires-dist" {
+        if !v.is_empty() {
+            meta.requires_dist.push(v)
+        }
+    } else if low == "provides-extra" {
+        if !v.is_empty() {
+            meta.provides_extra.push(v)
+        }
+    } else if low == "classifier" {
+        if !v.is_empty() {
+            meta.classifiers.push(v)
+        }
+    } else if low == "project-url" {
+        if !v.is_empty() {
+            match (try v.find(",")).ok() {
+                .Some(comma) => {
+                    let lv: view str = v[0..comma]
+                    let uv: view str = v[comma + 1..v.len()]
+                    meta.project_urls.push((lv.to_owned().trim(), uv.to_owned().trim()))
+                }
+                .None => {
+                    meta.project_urls.push((v, ""))
+                }
+            }
+        }
+    } else if low == "keywords" {
+        if meta.keywords.is_empty() {
+            meta.keywords = v
+        } else if !v.is_empty() {
+            meta.keywords.push(",")
+            meta.keywords.push(v)
+        }
+    } else if low == "description-content-type" {
+        meta.description_content_type = v
+    } else if low == "description" {
+        meta.description = val.clone()
+    }
+}
+
+/// Parse Core Metadata (METADATA / PKG-INFO) in RFC 822 format.
+/// Supports case-insensitive keys, multiline continuation lines starting with space/tab,
+/// and a blank line separating headers from the description body.
+pub fn parse_metadata(text: str) -> DistMetadata {
+    let meta = DistMetadata {}
+    let cur_key = ""
+    let cur_val = ""
+    let has_cur = false
+
+    let pos: u64 = 0
+    let n = text.len()
+    let body_start: Option<u64> = .None
+
+    while pos < n {
+        let line_start = pos
+        while pos < n && text.byte(pos) != '\n' {
+            pos += 1
+        }
+        let line_end = pos
+        if pos < n && text.byte(pos) == '\n' {
+            pos += 1
+        }
+
+        let raw_view: view str = text[line_start..line_end]
+        let line = strip_trailing_cr(raw_view.to_owned())
+
+        if line.is_empty() {
+            if has_cur {
+                apply_metadata_header(mut meta, cur_key, cur_val)
+                has_cur = false
+            }
+            body_start = .Some(pos)
+            break
+        }
+
+        let first = line.byte(0)
+        if first == ' ' || first == '\t' {
+            if has_cur {
+                let low_key = to_ascii_lower(cur_key)
+                if low_key == "description" {
+                    let cont = dedent_description_continuation(line)
+                    if !cur_val.is_empty() {
+                        cur_val.push("\n")
+                    }
+                    cur_val.push(cont)
+                } else if low_key == "license" {
+                    let cont = line.trim()
+                    if !cur_val.is_empty() {
+                        cur_val.push("\n")
+                    }
+                    cur_val.push(cont)
+                } else {
+                    let cont = line.trim()
+                    if !cont.is_empty() {
+                        if !cur_val.is_empty() {
+                            cur_val.push(" ")
+                        }
+                        cur_val.push(cont)
+                    }
+                }
+            }
+            continue
+        }
+
+        if has_cur {
+            apply_metadata_header(mut meta, cur_key, cur_val)
+            has_cur = false
+        }
+
+        if (try line.find(":")).ok() is .Some(colon) {
+            let kv: view str = line[0..colon]
+            let vv: view str = line[colon + 1..line.len()]
+            cur_key = kv.to_owned().trim()
+            cur_val = vv.to_owned().trim()
+            has_cur = !cur_key.is_empty()
+        }
+    }
+
+    if has_cur {
+        apply_metadata_header(mut meta, cur_key, cur_val)
+    }
+
+    if body_start is .Some(bstart) && bstart < n {
+        let bv: view str = text[bstart..n]
+        let body = bv.to_owned()
+        if !body.is_empty() {
+            meta.description = body
+        }
+    }
+
+    if meta.normalized_name.is_empty() && !meta.name.is_empty() {
+        meta.normalized_name = normalize_name(meta.name)
+    }
+
+    meta
+}
+
+priv fn apply_wheel_header(mut wm: WheelMeta, key: str, val: str) {
+    let low = to_ascii_lower(key)
+    let v = val.trim()
+    if low == "wheel-version" {
+        wm.wheel_version = v
+    } else if low == "generator" {
+        wm.generator = v
+    } else if low == "root-is-purelib" {
+        wm.root_is_purelib = eq_ascii_icase(v, "true")
+    } else if low == "tag" {
+        if !v.is_empty() {
+            wm.tags.push(v)
+        }
+    } else if low == "build" {
+        wm.build = v
+    }
+}
+
+/// Parse PEP 427 `WHEEL` metadata file (RFC 822 headers).
+pub fn parse_wheel_meta(text: str) -> WheelMeta {
+    let wm = WheelMeta {}
+    let cur_key = ""
+    let cur_val = ""
+    let has_cur = false
+
+    let pos: u64 = 0
+    let n = text.len()
+    while pos < n {
+        let line_start = pos
+        while pos < n && text.byte(pos) != '\n' {
+            pos += 1
+        }
+        let line_end = pos
+        if pos < n && text.byte(pos) == '\n' {
+            pos += 1
+        }
+
+        let raw_view: view str = text[line_start..line_end]
+        let line = strip_trailing_cr(raw_view.to_owned())
+
+        if line.is_empty() {
+            break
+        }
+
+        let first = line.byte(0)
+        if first == ' ' || first == '\t' {
+            if has_cur {
+                let cont = line.trim()
+                if !cont.is_empty() {
+                    if !cur_val.is_empty() {
+                        cur_val.push(" ")
+                    }
+                    cur_val.push(cont)
+                }
+            }
+            continue
+        }
+
+        if has_cur {
+            apply_wheel_header(mut wm, cur_key, cur_val)
+            has_cur = false
+        }
+
+        if (try line.find(":")).ok() is .Some(colon) {
+            let kv: view str = line[0..colon]
+            let vv: view str = line[colon + 1..line.len()]
+            cur_key = kv.to_owned().trim()
+            cur_val = vv.to_owned().trim()
+            has_cur = !cur_key.is_empty()
+        }
+    }
+
+    if has_cur {
+        apply_wheel_header(mut wm, cur_key, cur_val)
+    }
+
+    wm
+}
+
+/// Parse `entry_points.txt` INI sections (`[console_scripts]`, `[gui_scripts]`, etc.).
+pub fn parse_entry_points(text: str) -> Vec<EntryPoint> {
+    let out: Vec<EntryPoint> = []
+    let current_group = ""
+
+    let pos: u64 = 0
+    let n = text.len()
+    while pos < n {
+        let line_start = pos
+        while pos < n && text.byte(pos) != '\n' {
+            pos += 1
+        }
+        let line_end = pos
+        if pos < n && text.byte(pos) == '\n' {
+            pos += 1
+        }
+
+        let raw_view: view str = text[line_start..line_end]
+        let line = strip_trailing_cr(raw_view.to_owned()).trim()
+        if line.is_empty() {
+            continue
+        }
+        let b0 = line.byte(0)
+        if b0 == '#' || b0 == ';' {
+            continue
+        }
+        if b0 == '[' && line.len() >= 2 && line.byte(line.len() - 1) == ']' {
+            let gv: view str = line[1..line.len() - 1]
+            current_group = gv.to_owned().trim()
+            continue
+        }
+        if current_group.is_empty() {
+            continue
+        }
+        if (try line.find("=")).ok() is .Some(eq) {
+            let nv: view str = line[0..eq]
+            let vv: view str = line[eq + 1..line.len()]
+            let name = nv.to_owned().trim()
+            let value = vv.to_owned().trim()
+            if !name.is_empty() && !value.is_empty() {
+                out.push(EntryPoint {
+                    group: current_group.clone()
+                    name
+                    value
+                })
+            }
+        }
+    }
+
+    out
+}
+
+/// Parse a PEP 376 `RECORD` file (RFC 4180 CSV supporting double-quoted fields and escaped `""`).
+pub fn parse_record(text: str) -> Vec<RecordEntry> {
+    let out: Vec<RecordEntry> = []
+    let pos: u64 = 0
+    let n = text.len()
+
+    while pos < n {
+        // Skip empty lines
+        if text.byte(pos) == '\r' || text.byte(pos) == '\n' {
+            pos += 1
+            continue
+        }
+
+        let fields: Vec<str> = []
+        loop {
+            let field_buf = std.bytes.Bytes.new()
+            if pos < n && text.byte(pos) == '"' {
+                // Quoted RFC 4180 field
+                pos += 1
+                while pos < n {
+                    let b = text.byte(pos)
+                    if b == '"' {
+                        if pos + 1 < n && text.byte(pos + 1) == '"' {
+                            field_buf.push_byte('"')
+                            pos += 2
+                        } else {
+                            pos += 1
+                            break
+                        }
+                    } else {
+                        field_buf.push_byte(b)
+                        pos += 1
+                    }
+                }
+                // Consume any trailing characters up to delimiter or EOL
+                while pos < n {
+                    let b = text.byte(pos)
+                    if b == ',' || b == '\r' || b == '\n' {
+                        break
+                    }
+                    pos += 1
+                }
+            } else {
+                // Unquoted field
+                while pos < n {
+                    let b = text.byte(pos)
+                    if b == ',' || b == '\r' || b == '\n' {
+                        break
+                    }
+                    field_buf.push_byte(b)
+                    pos += 1
+                }
+            }
+
+            fields.push(field_buf.to_str() ?? "")
+
+            if pos < n && text.byte(pos) == ',' {
+                pos += 1
+                // Continue to parse next field (even if empty before EOL/EOF)
+                continue
+            }
+
+            if pos < n && text.byte(pos) == '\r' {
+                pos += 1
+            }
+            if pos < n && text.byte(pos) == '\n' {
+                pos += 1
+            }
+            break
+        }
+
+        if fields.len() > 0 {
+            let p = fields[0].clone()
+            let h = if fields.len() > 1 { fields[1].clone() } else { "" }
+            let sz = if fields.len() > 2 { fields[2].clone() } else { "" }
+            if !p.is_empty() || !h.is_empty() || !sz.is_empty() {
+                out.push(RecordEntry {
+                    path: p
+                    hash: h
+                    size: sz
+                })
+            }
+        }
+    }
+
+    out
+}
+
+priv fn push_csv_field(mut out: std.bytes.Bytes, s: str) {
+    let needs_quote = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == ',' || b == '"' || b == '\n' || b == '\r' {
+            needs_quote = true
+            break
+        }
+    }
+    if !needs_quote {
+        out.push_str(s)
+        return
+    }
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_byte('"')
+            out.push_byte('"')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+/// Format PEP 376 `RECORD` entries as RFC 4180 CSV, quoting paths containing commas or quotes.
+pub fn format_record(entries: [RecordEntry]) -> str {
+    let out = std.bytes.Bytes.new()
+    for e in entries {
+        push_csv_field(mut out, e.path)
+        out.push_byte(',')
+        push_csv_field(mut out, e.hash)
+        out.push_byte(',')
+        push_csv_field(mut out, e.size)
+        out.push_byte('\n')
+    }
+    out.to_str() ?? ""
+}
+
+priv fn parse_direct_url_inner(src: [u8]) -> Option<DirectUrl> fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(src)
+    let url_opt = cur.opt_str("url")?
+    let .Some(url) = url_opt else { return .None }
+
+    let editable = false
+    let dir_opt = cur.opt_field("dir_info")?
+    if dir_opt is .Some(dir_cur) {
+        let dir_kind = dir_cur.kind()?
+        if dir_kind is .Object {
+            let ed_opt = dir_cur.opt_bool("editable")?
+            editable = ed_opt ?? false
+        }
+    }
+
+    let vcs = ""
+    let commit_id = ""
+    let requested_revision = ""
+    let vcs_opt = cur.opt_field("vcs_info")?
+    if vcs_opt is .Some(vcs_cur) {
+        let vcs_kind = vcs_cur.kind()?
+        if vcs_kind is .Object {
+            let v_opt = vcs_cur.opt_str("vcs")?
+            vcs = v_opt ?? ""
+            let c_opt = vcs_cur.opt_str("commit_id")?
+            commit_id = c_opt ?? ""
+            let r_opt = vcs_cur.opt_str("requested_revision")?
+            requested_revision = r_opt ?? ""
+        }
+    }
+
+    let archive_hash = ""
+    let arch_opt = cur.opt_field("archive_info")?
+    if arch_opt is .Some(arch_cur) {
+        let arch_kind = arch_cur.kind()?
+        if arch_kind is .Object {
+            let h_opt = arch_cur.opt_str("hash")?
+            archive_hash = h_opt ?? ""
+            if archive_hash.is_empty() {
+                let hashes_opt = arch_cur.opt_field("hashes")?
+                if hashes_opt is .Some(hashes_cur) {
+                    let hk = hashes_cur.kind()?
+                    if hk is .Object {
+                        let h256 = hashes_cur.opt_str("sha256")?
+                        if h256 is .Some(h) {
+                            archive_hash = "sha256=$h"
+                        } else {
+                            let h384 = hashes_cur.opt_str("sha384")?
+                            if h384 is .Some(h) {
+                                archive_hash = "sha384=$h"
+                            } else {
+                                let h512 = hashes_cur.opt_str("sha512")?
+                                if h512 is .Some(h) {
+                                    archive_hash = "sha512=$h"
+                                } else {
+                                    let hmd5 = hashes_cur.opt_str("md5")?
+                                    if hmd5 is .Some(h) {
+                                        archive_hash = "md5=$h"
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    .Some(DirectUrl {
+        url
+        editable
+        vcs
+        commit_id
+        requested_revision
+        archive_hash
+    })
+}
+
+/// Parse PEP 610 `direct_url.json` into a `DirectUrl`.
+pub fn parse_direct_url(json_text: str) -> Option<DirectUrl> {
+    let bytes = std.bytes.of_str(json_text)
+    let res = try parse_direct_url_inner(bytes.view_of())
+    match res {
+        .Ok(opt) => opt
+        .Err(_) => .None
+    }
+}
+
+priv fn push_json_string(mut out: std.bytes.Bytes, s: str) {
+    let hex = "0123456789abcdef"
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b == 8u8 {
+            out.push_str("\\b")
+        } else if b == 12u8 {
+            out.push_str("\\f")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex.byte((b >> 4).to_u64()))
+            out.push_byte(hex.byte((b & 15u8).to_u64()))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn looks_like_archive_url(url: str) -> bool {
+    let low = to_ascii_lower(strip_url_fragment(url))
+    low.ends_with(".whl")
+        || low.ends_with(".tar.gz")
+        || low.ends_with(".tgz")
+        || low.ends_with(".tar.bz2")
+        || low.ends_with(".tar.xz")
+        || low.ends_with(".zip")
+}
+
+/// Format a `DirectUrl` as PEP 610 `direct_url.json`.
+pub fn format_direct_url(du: DirectUrl) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+
+    if !du.vcs.is_empty() {
+        out.push_str("\"url\": ")
+        push_json_string(mut out, du.url)
+        out.push_str(", \"vcs_info\": {")
+        let first_field = true
+        if !du.commit_id.is_empty() {
+            out.push_str("\"commit_id\": ")
+            push_json_string(mut out, du.commit_id)
+            first_field = false
+        }
+        if !du.requested_revision.is_empty() {
+            if !first_field {
+                out.push_str(", ")
+            }
+            out.push_str("\"requested_revision\": ")
+            push_json_string(mut out, du.requested_revision)
+            first_field = false
+        }
+        if !first_field {
+            out.push_str(", ")
+        }
+        out.push_str("\"vcs\": ")
+        push_json_string(mut out, du.vcs)
+        out.push_byte('}')
+    } else if !du.archive_hash.is_empty() || (!du.editable && looks_like_archive_url(du.url)) {
+        out.push_str("\"archive_info\": {")
+        if !du.archive_hash.is_empty() {
+            out.push_str("\"hash\": ")
+            push_json_string(mut out, du.archive_hash)
+            if (try du.archive_hash.find("=")).ok() is .Some(eq) {
+                let av: view str = du.archive_hash[0..eq]
+                let hv: view str = du.archive_hash[eq + 1..du.archive_hash.len()]
+                let alg = av.to_owned()
+                let val = hv.to_owned()
+                if !alg.is_empty() && !val.is_empty() {
+                    out.push_str(", \"hashes\": {")
+                    push_json_string(mut out, alg)
+                    out.push_str(": ")
+                    push_json_string(mut out, val)
+                    out.push_byte('}')
+                }
+            }
+        }
+        out.push_str("}, \"url\": ")
+        push_json_string(mut out, du.url)
+    } else if du.editable || du.url.starts_with("file://") {
+        if du.editable {
+            out.push_str("\"dir_info\": {\"editable\": true}, \"url\": ")
+        } else {
+            out.push_str("\"dir_info\": {}, \"url\": ")
+        }
+        push_json_string(mut out, du.url)
+    } else {
+        out.push_str("\"archive_info\": {}, \"url\": ")
+        push_json_string(mut out, du.url)
+    }
+
+    out.push_byte('}')
+    out.to_str() ?? ""
+}

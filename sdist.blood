@@ -1,0 +1,933 @@
+namespace bpip
+
+priv fn decompress_gzip(raw: [u8], path: str) -> Vec<u8> fails { WheelError } {
+    let dec = std.compress.gzip.Decoder.with_options(
+        std.compress.gzip.Options { max_out: 536_870_912 }
+    )
+    let cap = if raw.len() < 268_435_456 { raw.len() * 2 } else { raw.len() }
+    let out: Vec<u8> = Vec.with_capacity<u8>(cap)
+    try {
+        let off: u64 = 0
+        let chunk_size: u64 = 65_536
+        while off < raw.len() {
+            let end = if off + chunk_size < raw.len() { off + chunk_size } else { raw.len() }
+            let (taken, _) = dec.push_bounded(raw[off..end], 0, mut out)?
+            off += taken
+            if taken == 0 {
+                break
+            }
+        }
+        let _ = dec.finish(mut out)?
+    } catch {
+        err => fail WheelError {
+            path: path.clone()
+            message: "gzip decompression failed: ${std.text.show(err)}"
+        }
+    }
+    out
+}
+
+priv fn tar_read_options() -> tar.Options {
+    tar.Options {
+        members: .Stream
+        max_entry_bytes: 536_870_912
+        validate_paths: true
+        fold_ascii_case: false
+        skip_root_entry: true
+    }
+}
+
+priv fn sdist_ensure_dir(dir: str, mut created: Set<str>) needs { std.sys.Fs } fails { WheelError } {
+    if dir.is_empty() || created.contains(dir) {
+        return
+    }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        std.sys.IoError { kind, path } => fail WheelError {
+            path: path.clone()
+            message: "failed to create directory '$dir': ${kind.message()}"
+        }
+    }
+    let _ = created.insert(dir.clone())
+}
+
+priv fn sdist_set_executable(path: str) needs { std.sys.Fs } {
+    let opened = try {
+        std.sys.Fs.open(path, .Read)?
+    } catch {
+        std.sys.IoError { .. } => return
+    }
+    try {
+        std.sys.set_file_mode(opened, 493u32)?
+    } catch {
+        std.sys.IoError { .. } => ()
+    }
+    std.sys.Fs.close_quiet(move opened)
+}
+
+priv fn sdist_is_safe_path(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") || path.contains("\\") {
+        return false
+    }
+    for i in 0..path.len() {
+        if path.byte(i) == 0u8 {
+            return false
+        }
+    }
+    let parts = path.split("/")
+    for seg in parts {
+        if seg == ".." {
+            return false
+        }
+    }
+    true
+}
+
+priv fn remove_tree_quiet(dir: str) needs { std.sys.Fs } {
+    if dir.is_empty() {
+        return
+    }
+    try {
+        std.sys.Fs.remove_tree(dir)?
+    } catch {
+        std.sys.IoError { .. } => ()
+    }
+}
+
+priv fn push_header_line(mut out: std.bytes.Bytes, key: str, val: str) {
+    let clean = val.replace("\r", " ").replace("\n", " ").trim()
+    if clean.is_empty() {
+        return
+    }
+    out.push_str(key)
+    out.push_str(": ")
+    out.push_str(clean)
+    out.push_byte('\n')
+}
+
+/// Convert PEP 621 `[project]` in `pyproject.toml` into a `DistMetadata` via Core Metadata headers.
+priv fn parse_pyproject_metadata(text: str) -> Option<DistMetadata> {
+    let .Some(doc) = (try toml.parse(text)).ok() else { return .None }
+    let .Some(project) = doc.get_table("project") else { return .None }
+    let .Some(name) = project.get_str("name") else { return .None }
+    if name.trim().is_empty() {
+        return .None
+    }
+
+    let out = std.bytes.Bytes.with_capacity(512)
+    push_header_line(mut out, "Metadata-Version", "2.1")
+    push_header_line(mut out, "Name", name)
+
+    if project.get_str("version") is .Some(ver) {
+        push_header_line(mut out, "Version", ver)
+    }
+    if project.get_str("description") is .Some(desc) {
+        push_header_line(mut out, "Summary", desc)
+    }
+    if project.get_str("requires-python") is .Some(req_py) {
+        push_header_line(mut out, "Requires-Python", req_py)
+    }
+
+    if project.get_str("license") is .Some(lic) {
+        push_header_line(mut out, "License-Expression", lic)
+    } else if project.get_table("license") is .Some(lic_tbl) {
+        if lic_tbl.get_str("text") is .Some(lic_text) {
+            push_header_line(mut out, "License", lic_text)
+        }
+    }
+
+    if project.get_array("authors") is .Some(authors) {
+        let author_names: Vec<str> = []
+        let author_emails: Vec<str> = []
+        for item in authors {
+            if item.get_str("name") is .Some(an) {
+                if !an.trim().is_empty() {
+                    author_names.push(an.trim())
+                }
+            }
+            if item.get_str("email") is .Some(ae) {
+                if !ae.trim().is_empty() {
+                    author_emails.push(ae.trim())
+                }
+            }
+        }
+        if author_names.len() > 0 {
+            push_header_line(mut out, "Author", std.text.join(author_names, ", "))
+        }
+        if author_emails.len() > 0 {
+            push_header_line(mut out, "Author-email", std.text.join(author_emails, ", "))
+        }
+    }
+
+    if project.get_array("keywords") is .Some(kws) {
+        let kw_list: Vec<str> = []
+        for item in kws {
+            if item is toml.Value.Str { v } {
+                if !v.trim().is_empty() {
+                    kw_list.push(v.trim())
+                }
+            }
+        }
+        if kw_list.len() > 0 {
+            push_header_line(mut out, "Keywords", std.text.join(kw_list, ","))
+        }
+    }
+
+    if project.get_array("classifiers") is .Some(cls) {
+        for item in cls {
+            if item is toml.Value.Str { v } {
+                push_header_line(mut out, "Classifier", v)
+            }
+        }
+    }
+
+    if project.get_table("urls") is .Some(urls_tbl) {
+        if urls_tbl is toml.Value.Table { entries } {
+            for entry in entries {
+                if entry.value is toml.Value.Str { v } {
+                    push_header_line(mut out, "Project-URL", "${entry.key}, $v")
+                }
+            }
+        }
+    }
+
+    if project.get_array("dependencies") is .Some(deps) {
+        for item in deps {
+            if item is toml.Value.Str { v } {
+                push_header_line(mut out, "Requires-Dist", v)
+            }
+        }
+    }
+
+    if project.get_table("optional-dependencies") is .Some(opt_tbl) {
+        if opt_tbl is toml.Value.Table { entries } {
+            for entry in entries {
+                let extra_name = entry.key.trim()
+                if extra_name.is_empty() {
+                    continue
+                }
+                push_header_line(mut out, "Provides-Extra", extra_name)
+                if entry.value is toml.Value.Array { items } {
+                    for dep_val in items {
+                        if dep_val is toml.Value.Str { v: raw_dep } {
+                            let d = raw_dep.trim()
+                            if d.is_empty() {
+                                continue
+                            }
+                            let formatted = match (try d.find(";")).ok() {
+                                .Some(semi) => {
+                                    let req_v: view str = d[0..semi]
+                                    let mark_v: view str = d[semi + 1..d.len()]
+                                    "${req_v.to_owned().trim()} ; (${mark_v.to_owned().trim()}) and extra == \"$extra_name\""
+                                }
+                                .None => "$d ; extra == \"$extra_name\""
+                            }
+                            push_header_line(mut out, "Requires-Dist", formatted)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let rendered = out.to_str() ?? ""
+    .Some(parse_metadata(rendered))
+}
+
+/// Fallback parser for `[metadata]` in `setup.cfg`.
+priv fn parse_setup_cfg_metadata(text: str) -> Option<DistMetadata> {
+    let in_metadata = false
+    let name = ""
+    let version = ""
+    let summary = ""
+    let author = ""
+    let license = ""
+    let url = ""
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with(";") {
+            continue
+        }
+        if line.starts_with("[") && line.ends_with("]") {
+            let sec: view str = line[1..line.len() - 1]
+            in_metadata = (to_ascii_lower(sec.to_owned().trim()) == "metadata")
+            continue
+        }
+        if !in_metadata {
+            continue
+        }
+        if (try line.find("=")).ok() is .Some(eq) {
+            let kv: view str = line[0..eq]
+            let vv: view str = line[eq + 1..line.len()]
+            let k = to_ascii_lower(kv.to_owned().trim())
+            let v = vv.to_owned().trim()
+            if k == "name" { name = v }
+            else if k == "version" && !v.starts_with("attr:") && !v.starts_with("file:") { version = v }
+            else if k == "description" { summary = v }
+            else if k == "author" { author = v }
+            else if k == "license" { license = v }
+            else if k == "url" { url = v }
+        }
+    }
+
+    if name.is_empty() {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    push_header_line(mut out, "Metadata-Version", "2.1")
+    push_header_line(mut out, "Name", name)
+    push_header_line(mut out, "Version", version)
+    push_header_line(mut out, "Summary", summary)
+    push_header_line(mut out, "Author", author)
+    push_header_line(mut out, "License", license)
+    push_header_line(mut out, "Home-page", url)
+    .Some(parse_metadata(out.to_str() ?? ""))
+}
+
+/// Rank an archive entry path for metadata extraction:
+/// 1 = root PKG-INFO, 2 = root pyproject.toml, 3 = *.egg-info/PKG-INFO, 4 = root setup.cfg, 0 = other.
+priv fn classify_sdist_meta_path(raw_path: str) -> u8 {
+    let p = raw_path.clone()
+    while p.starts_with("./") {
+        let rest: view str = p[2..p.len()]
+        p = rest.to_owned()
+    }
+    let parts = p.split("/")
+    if parts.len() == 1 {
+        if parts[0] == "PKG-INFO" { return 1u8 }
+        if parts[0] == "pyproject.toml" { return 2u8 }
+        if parts[0] == "setup.cfg" { return 4u8 }
+    } else if parts.len() == 2 {
+        if parts[1] == "PKG-INFO" {
+            if parts[0].ends_with(".egg-info") { return 3u8 }
+            return 1u8
+        }
+        if parts[1] == "pyproject.toml" { return 2u8 }
+        if parts[1] == "setup.cfg" { return 4u8 }
+    } else if parts.len() == 3 {
+        if parts[1].ends_with(".egg-info") && parts[2] == "PKG-INFO" {
+            return 3u8
+        }
+    }
+    0u8
+}
+
+priv fn extract_metadata_from_dir(dir_path: str) -> Option<DistMetadata> needs { std.sys.Fs } {
+    let pkg_info_path = std.path.join(dir_path, "PKG-INFO")
+    if (try std.sys.Fs.read_text(pkg_info_path)).ok() is .Some(text) {
+        let meta = parse_metadata(text)
+        if !meta.name.is_empty() {
+            return .Some(meta)
+        }
+    }
+    let pyproject_path = std.path.join(dir_path, "pyproject.toml")
+    if (try std.sys.Fs.read_text(pyproject_path)).ok() is .Some(text) {
+        if parse_pyproject_metadata(text) is .Some(meta) {
+            return .Some(meta)
+        }
+    }
+    let setup_cfg_path = std.path.join(dir_path, "setup.cfg")
+    if (try std.sys.Fs.read_text(setup_cfg_path)).ok() is .Some(text) {
+        if parse_setup_cfg_metadata(text) is .Some(meta) {
+            return .Some(meta)
+        }
+    }
+    .None
+}
+
+priv fn extract_metadata_from_zip(zip_path: str) -> Option<DistMetadata> needs { std.sys.Fs } {
+    let .Some(raw) = (try std.sys.Fs.read(zip_path)).ok() else { return .None }
+    let zopts = wheel_zip_options()
+    let .Some(archive) = (try zip.Archive.from_bytes_with(raw.view_of(), zopts)).ok() else { return .None }
+    let entries = archive.entries()
+
+    let idx1: Option<u64> = .None
+    let idx2: Option<u64> = .None
+    let idx3: Option<u64> = .None
+    let idx4: Option<u64> = .None
+
+    for i in 0..entries.len() {
+        let p = entries[i].path.clone()
+        if p.ends_with("/") { continue }
+        let cls = classify_sdist_meta_path(p)
+        if cls == 1u8 && idx1.is_none() { idx1 = .Some(i) }
+        else if cls == 2u8 && idx2.is_none() { idx2 = .Some(i) }
+        else if cls == 3u8 && idx3.is_none() { idx3 = .Some(i) }
+        else if cls == 4u8 && idx4.is_none() { idx4 = .Some(i) }
+    }
+
+    if idx1 is .Some(i) {
+        if (try archive.bytes_at(i, zopts)).ok() is .Some(b) {
+            let meta = parse_metadata(std.text.from_utf8_lossy(b.view_of()))
+            if !meta.name.is_empty() { return .Some(meta) }
+        }
+    }
+    if idx2 is .Some(i) {
+        if (try archive.bytes_at(i, zopts)).ok() is .Some(b) {
+            if parse_pyproject_metadata(std.text.from_utf8_lossy(b.view_of())) is .Some(meta) {
+                return .Some(meta)
+            }
+        }
+    }
+    if idx3 is .Some(i) {
+        if (try archive.bytes_at(i, zopts)).ok() is .Some(b) {
+            let meta = parse_metadata(std.text.from_utf8_lossy(b.view_of()))
+            if !meta.name.is_empty() { return .Some(meta) }
+        }
+    }
+    if idx4 is .Some(i) {
+        if (try archive.bytes_at(i, zopts)).ok() is .Some(b) {
+            if parse_setup_cfg_metadata(std.text.from_utf8_lossy(b.view_of())) is .Some(meta) {
+                return .Some(meta)
+            }
+        }
+    }
+    .None
+}
+
+priv fn extract_metadata_from_tar_bytes(tar_bytes: [u8]) -> Option<DistMetadata> {
+    let reader = tar.Reader.with_options(tar_read_options())
+    reader.push(tar_bytes)
+    reader.finish()
+
+    let text1: Option<str> = .None
+    let text2: Option<str> = .None
+    let text3: Option<str> = .None
+    let text4: Option<str> = .None
+
+    let cur_cls: u8 = 0u8
+    let cur_buf = std.bytes.Bytes.new()
+
+    loop {
+        let step_res = try reader.next()
+        let .Ok(step) = step_res else { break }
+        match step {
+            .Entry { header } => {
+                cur_cls = 0u8
+                cur_buf.clear()
+                if header.kind is .Regular {
+                    let cls = classify_sdist_meta_path(header.path)
+                    if (cls == 1u8 && text1.is_none())
+                        || (cls == 2u8 && text2.is_none())
+                        || (cls == 3u8 && text3.is_none())
+                        || (cls == 4u8 && text4.is_none()) {
+                        cur_cls = cls
+                    }
+                }
+            }
+            .Data { at, len } => {
+                if cur_cls != 0u8 && len > 0 {
+                    cur_buf.push_bytes(reader.buffer()[at..at + len])
+                }
+            }
+            .EntryEnd => {
+                if cur_cls != 0u8 {
+                    let s = std.text.from_utf8_lossy(cur_buf.view_of())
+                    if cur_cls == 1u8 { text1 = .Some(s) }
+                    else if cur_cls == 2u8 { text2 = .Some(s) }
+                    else if cur_cls == 3u8 { text3 = .Some(s) }
+                    else if cur_cls == 4u8 { text4 = .Some(s) }
+                    cur_cls = 0u8
+                    cur_buf.clear()
+                    if text1.is_some() {
+                        break
+                    }
+                }
+            }
+            .End | .NeedMore => break
+        }
+    }
+
+    if text1 is .Some(t) {
+        let meta = parse_metadata(t)
+        if !meta.name.is_empty() { return .Some(meta) }
+    }
+    if text2 is .Some(t) {
+        if parse_pyproject_metadata(t) is .Some(meta) { return .Some(meta) }
+    }
+    if text3 is .Some(t) {
+        let meta = parse_metadata(t)
+        if !meta.name.is_empty() { return .Some(meta) }
+    }
+    if text4 is .Some(t) {
+        if parse_setup_cfg_metadata(t) is .Some(meta) { return .Some(meta) }
+    }
+    .None
+}
+
+/// Extract `DistMetadata` from a source directory, `.zip`, `.tar.gz`, `.tgz`, or `.tar` sdist.
+pub fn extract_sdist_metadata(source_path: str) -> Option<DistMetadata> needs { std.sys.Fs } {
+    let .Some(st) = (try std.sys.Fs.stat(source_path)).ok() else { return .None }
+    if st.kind is .Dir {
+        return extract_metadata_from_dir(source_path)
+    }
+
+    let low = to_ascii_lower(source_path)
+    if low.ends_with(".zip") {
+        return extract_metadata_from_zip(source_path)
+    }
+    if low.ends_with(".tar.gz") || low.ends_with(".tgz") {
+        let .Some(raw) = (try std.sys.Fs.read(source_path)).ok() else { return .None }
+        let .Some(tar_bytes) = (try decompress_gzip(raw.view_of(), source_path)).ok() else { return .None }
+        return extract_metadata_from_tar_bytes(tar_bytes.view_of())
+    }
+    if low.ends_with(".tar") {
+        let .Some(raw) = (try std.sys.Fs.read(source_path)).ok() else { return .None }
+        return extract_metadata_from_tar_bytes(raw.view_of())
+    }
+    .None
+}
+
+priv fn extract_tar_bytes_to_dir(tar_bytes: [u8], dest_dir: str, source_path: str) needs { std.sys.Fs } fails { WheelError } {
+    let reader = tar.Reader.with_options(tar_read_options())
+    reader.push(tar_bytes)
+    reader.finish()
+
+    let created_dirs: Set<str> = Set.new()
+    sdist_ensure_dir(dest_dir, mut created_dirs)?
+
+    let cur_dest: Option<str> = .None
+    let cur_mode: u32 = 420u32
+    let cur_buf = std.bytes.Bytes.new()
+
+    loop {
+        let step = try {
+            reader.next()?
+        } catch {
+            err => fail WheelError {
+                path: source_path.clone()
+                message: "invalid tar archive: ${std.text.show(err)}"
+            }
+        }
+        match step {
+            .Entry { header } => {
+                cur_dest = .None
+                cur_buf.clear()
+                let rel = header.path.clone()
+                if rel.is_empty() {
+                    continue
+                }
+                if !sdist_is_safe_path(rel) {
+                    fail WheelError {
+                        path: source_path.clone()
+                        message: "unsafe path in sdist tar archive: '$rel'"
+                    }
+                }
+                let full_path = std.path.join(dest_dir, rel)
+                match header.kind {
+                    .Directory => {
+                        sdist_ensure_dir(full_path, mut created_dirs)?
+                    }
+                    .Regular => {
+                        cur_dest = .Some(full_path)
+                        cur_mode = header.mode
+                    }
+                    .Symlink => {
+                        if sdist_is_safe_path(header.link) {
+                            if (try std.path.parent(full_path)).ok() is .Some(parent) {
+                                sdist_ensure_dir(parent, mut created_dirs)?
+                            }
+                            try {
+                                std.sys.Fs.symlink(header.link, full_path)?
+                            } catch {
+                                std.sys.IoError { .. } => ()
+                            }
+                        }
+                    }
+                    .Hardlink => ()
+                }
+            }
+            .Data { at, len } => {
+                if cur_dest.is_some() && len > 0 {
+                    cur_buf.push_bytes(reader.buffer()[at..at + len])
+                }
+            }
+            .EntryEnd => {
+                if cur_dest is .Some(fp) {
+                    if (try std.path.parent(fp)).ok() is .Some(parent) {
+                        sdist_ensure_dir(parent, mut created_dirs)?
+                    }
+                    let data = std.bytes.Bytes.into_vec(move cur_buf)
+                    cur_buf = std.bytes.Bytes.new()
+                    try {
+                        std.sys.Fs.write(fp, data)?
+                    } catch {
+                        std.sys.IoError { kind, path } => fail WheelError {
+                            path: path.clone()
+                            message: "failed to extract '$fp': ${kind.message()}"
+                        }
+                    }
+                    if (cur_mode & 73u32) != 0u32 {
+                        sdist_set_executable(fp)
+                    }
+                    cur_dest = .None
+                }
+            }
+            .End | .NeedMore => break
+        }
+    }
+}
+
+priv fn extract_zip_bytes_to_dir(zip_bytes: [u8], dest_dir: str, source_path: str) needs { std.sys.Fs } fails { WheelError } {
+    let zopts = wheel_zip_options()
+    let archive = try {
+        zip.Archive.from_bytes_with(zip_bytes, zopts)?
+    } catch {
+        err => fail WheelError {
+            path: source_path.clone()
+            message: "invalid sdist ZIP archive: ${std.text.show(err)}"
+        }
+    }
+
+    let created_dirs: Set<str> = Set.new()
+    sdist_ensure_dir(dest_dir, mut created_dirs)?
+
+    let entries = archive.entries()
+    let scratch = zip.DecodeScratch.new()
+    let buf: Vec<u8> = Vec.with_capacity<u8>(65_536)
+
+    for i in 0..entries.len() {
+        let p = entries[i].path.clone()
+        let vmb = entries[i].version_made_by
+        let ext_attrs = entries[i].external_attrs
+        if p.ends_with("/") {
+            continue
+        }
+        if !sdist_is_safe_path(p) {
+            fail WheelError {
+                path: source_path.clone()
+                message: "unsafe path in sdist ZIP archive: '$p'"
+            }
+        }
+        let full_path = std.path.join(dest_dir, p)
+        if (try std.path.parent(full_path)).ok() is .Some(parent) {
+            sdist_ensure_dir(parent, mut created_dirs)?
+        }
+        buf.clear()
+        let _ = try {
+            archive.bytes_at_into(i, zopts, mut scratch, mut buf)?
+        } catch {
+            err => fail WheelError {
+                path: source_path.clone()
+                message: "failed to extract '$p': ${std.text.show(err)}"
+            }
+        }
+        try {
+            std.sys.Fs.write(full_path, buf)?
+        } catch {
+            std.sys.IoError { kind, path } => fail WheelError {
+                path: path.clone()
+                message: "failed to write '$full_path': ${kind.message()}"
+            }
+        }
+        let creator_os = (vmb >> 8) & 0xffu16
+        let mode = (ext_attrs >> 16) & 0xffffu32
+        if creator_os == 3u16 && (mode & 73u32) != 0u32 {
+            sdist_set_executable(full_path)
+        }
+    }
+}
+
+priv fn find_extracted_project_dir(extract_dir: str) -> str needs { std.sys.Fs } {
+    let has_pyproject = (try std.sys.Fs.exists(std.path.join(extract_dir, "pyproject.toml"))).ok() ?? false
+    let has_setup_py = (try std.sys.Fs.exists(std.path.join(extract_dir, "setup.py"))).ok() ?? false
+    let has_setup_cfg = (try std.sys.Fs.exists(std.path.join(extract_dir, "setup.cfg"))).ok() ?? false
+    if has_pyproject || has_setup_py || has_setup_cfg {
+        return extract_dir.clone()
+    }
+    if (try std.sys.Fs.list(extract_dir)).ok() is .Some(entries) {
+        let subdirs: Vec<str> = []
+        for e in entries {
+            if e.kind is .Dir && !e.name.starts_with(".") && e.name != "__MACOSX" {
+                subdirs.push(e.name.clone())
+            }
+        }
+        if subdirs.len() == 1 {
+            return std.path.join(extract_dir, subdirs[0])
+        }
+    }
+    extract_dir.clone()
+}
+
+priv fn prepare_source_dir(source_path: str) -> (str, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { WheelError } {
+    let st = try {
+        std.sys.Fs.stat(source_path)?
+    } catch {
+        std.sys.IoError { kind, path } => fail WheelError {
+            path: path.clone()
+            message: "cannot access source '$source_path': ${kind.message()}"
+        }
+    }
+    if st.kind is .Dir {
+        let resolved = (try std.sys.Fs.resolve(source_path)).ok() ?? source_path.clone()
+        return (resolved, "")
+    }
+
+    let tmp_root = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let (pid, nonce) = std.sys.Fs.temp_seed("bpip-sdist")
+    let tmp_dir = std.path.join(tmp_root, "bpip-sdist-$pid-$nonce")
+    try {
+        std.sys.Fs.make_dir_all(tmp_dir)?
+    } catch {
+        std.sys.IoError { kind, path } => fail WheelError {
+            path: path.clone()
+            message: "failed to create temp build dir '$tmp_dir': ${kind.message()}"
+        }
+    }
+    errdefer remove_tree_quiet(tmp_dir)
+
+    let low = to_ascii_lower(source_path)
+    if low.ends_with(".tar.gz") || low.ends_with(".tgz") {
+        let raw = try {
+            std.sys.Fs.read(source_path)?
+        } catch {
+            std.sys.IoError { kind, path } => fail WheelError {
+                path: path.clone()
+                message: "failed to read sdist '$source_path': ${kind.message()}"
+            }
+        }
+        let tar_bytes = decompress_gzip(raw.view_of(), source_path)?
+        extract_tar_bytes_to_dir(tar_bytes.view_of(), tmp_dir, source_path)?
+    } else if low.ends_with(".tar") {
+        let raw = try {
+            std.sys.Fs.read(source_path)?
+        } catch {
+            std.sys.IoError { kind, path } => fail WheelError {
+                path: path.clone()
+                message: "failed to read sdist '$source_path': ${kind.message()}"
+            }
+        }
+        extract_tar_bytes_to_dir(raw.view_of(), tmp_dir, source_path)?
+    } else if low.ends_with(".zip") {
+        let raw = try {
+            std.sys.Fs.read(source_path)?
+        } catch {
+            std.sys.IoError { kind, path } => fail WheelError {
+                path: path.clone()
+                message: "failed to read sdist '$source_path': ${kind.message()}"
+            }
+        }
+        extract_zip_bytes_to_dir(raw.view_of(), tmp_dir, source_path)?
+    } else if low.ends_with(".tar.bz2") || low.ends_with(".tar.xz") {
+        let cmd = std.sys.command("tar")
+        std.sys.arg(mut cmd, "-xf")
+        std.sys.arg(mut cmd, source_path)
+        std.sys.arg(mut cmd, "-C")
+        std.sys.arg(mut cmd, tmp_dir)
+        let out = try {
+            std.sys.Process.run_status(cmd)?
+        } catch {
+            std.sys.IoError { kind, path } => fail WheelError {
+                path: path.clone()
+                message: "failed to run tar for '$source_path': ${kind.message()}"
+            }
+        }
+        let ok_exit = match out.status {
+            .Code { code } => code == 0u8
+            _ => false
+        }
+        if !ok_exit {
+            fail WheelError {
+                path: source_path.clone()
+                message: "failed to extract archive '$source_path': ${out.stderr.trim()}"
+            }
+        }
+    } else {
+        fail WheelError {
+            path: source_path.clone()
+            message: "unsupported source archive format: '$source_path'"
+        }
+    }
+
+    let proj_dir = find_extracted_project_dir(tmp_dir)
+    (proj_dir, tmp_dir)
+}
+
+priv struct BuildSystemConfig {
+    pub backend: str = "setuptools.build_meta:__legacy__"
+    pub backend_paths: Vec<str> = []
+    pub build_requires: Vec<str> = []
+}
+
+priv fn read_build_system(project_dir: str) -> BuildSystemConfig needs { std.sys.Fs } {
+    let cfg = BuildSystemConfig {}
+    let pyproject_path = std.path.join(project_dir, "pyproject.toml")
+    let .Some(text) = (try std.sys.Fs.read_text(pyproject_path)).ok() else {
+        return cfg
+    }
+    let .Some(doc) = (try toml.parse(text)).ok() else {
+        return cfg
+    }
+    let .Some(bs) = doc.get_table("build-system") else {
+        return cfg
+    }
+    if bs.get_str("build-backend") is .Some(b) {
+        let trimmed = b.trim()
+        if !trimmed.is_empty() {
+            cfg.backend = trimmed
+        }
+    }
+    if bs.get_array("backend-path") is .Some(paths) {
+        for item in paths {
+            if item is toml.Value.Str { v } {
+                if !v.trim().is_empty() {
+                    cfg.backend_paths.push(v.trim())
+                }
+            }
+        }
+    }
+    if bs.get_array("requires") is .Some(reqs) {
+        for item in reqs {
+            if item is toml.Value.Str { v } {
+                if !v.trim().is_empty() {
+                    cfg.build_requires.push(v.trim())
+                }
+            }
+        }
+    }
+    cfg
+}
+
+priv fn list_wheel_names(dir: str) -> Set<str> needs { std.sys.Fs } {
+    let names: Set<str> = Set.new()
+    if (try std.sys.Fs.list(dir)).ok() is .Some(entries) {
+        for e in entries {
+            if e.name.ends_with(".whl") {
+                names.insert(e.name.clone())
+            }
+        }
+    }
+    names
+}
+
+priv fn pep517_runner_script() -> str {
+    let s = std.bytes.Bytes.new()
+    s.push_str("import importlib, os, sys\n")
+    s.push_str("wheel_dir = sys.argv[1]\n")
+    s.push_str("backend_spec = sys.argv[2]\n")
+    s.push_str("editable = sys.argv[3] == '1'\n")
+    s.push_str("for bp in reversed(sys.argv[4:]):\n")
+    s.push_str("    sys.path.insert(0, os.path.abspath(bp))\n")
+    s.push_str("if ':' in backend_spec:\n")
+    s.push_str("    mod_name, obj_path = backend_spec.split(':', 1)\n")
+    s.push_str("else:\n")
+    s.push_str("    mod_name, obj_path = backend_spec, ''\n")
+    s.push_str("backend = importlib.import_module(mod_name)\n")
+    s.push_str("if obj_path:\n")
+    s.push_str("    for attr in obj_path.split('.'):\n")
+    s.push_str("        backend = getattr(backend, attr)\n")
+    s.push_str("if editable:\n")
+    s.push_str("    if hasattr(backend, 'build_editable'):\n")
+    s.push_str("        whl = backend.build_editable(wheel_dir)\n")
+    s.push_str("    else:\n")
+    s.push_str("        raise RuntimeError('Backend ' + backend_spec + ' does not support PEP 660 build_editable')\n")
+    s.push_str("else:\n")
+    s.push_str("    whl = backend.build_wheel(wheel_dir)\n")
+    s.push_str("print('__BPIP_WHEEL__:' + whl)\n")
+    s.to_str() ?? ""
+}
+
+/// Build a wheel from a source directory or sdist archive using PEP 517 (`build_wheel`)
+/// or PEP 660 (`build_editable` when `editable == true`). Returns the path of the built `.whl`.
+pub fn build_wheel_from_source(
+    source_path: str,
+    out_wheel_dir: str,
+    env: PythonEnv,
+    no_build_isolation: bool,
+    editable: bool,
+    quiet: bool,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { WheelError } {
+    try {
+        std.sys.Fs.make_dir_all(out_wheel_dir)?
+    } catch {
+        std.sys.IoError { kind, path } => fail WheelError {
+            path: path.clone()
+            message: "failed to create output wheel directory '$out_wheel_dir': ${kind.message()}"
+        }
+    }
+    let abs_out_dir = (try std.sys.Fs.resolve(out_wheel_dir)).ok() ?? out_wheel_dir.clone()
+
+    let (project_dir, cleanup_dir) = prepare_source_dir(source_path)?
+    defer remove_tree_quiet(cleanup_dir)
+
+    let bs = read_build_system(project_dir)
+    let before_wheels = list_wheel_names(abs_out_dir)
+
+    let cmd = std.sys.command(env.executable)
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, pep517_runner_script())
+    std.sys.arg(mut cmd, abs_out_dir)
+    std.sys.arg(mut cmd, bs.backend)
+    std.sys.arg(mut cmd, if editable { "1" } else { "0" })
+    for bp in bs.backend_paths {
+        std.sys.arg(mut cmd, bp)
+    }
+    std.sys.in_dir(mut cmd, project_dir)
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, path } => fail WheelError {
+            path: path.clone()
+            message: "failed to launch Python build backend '${bs.backend}': ${kind.message()}"
+        }
+    }
+
+    let ok_exit = match out.status {
+        .Code { code } => code == 0u8
+        _ => false
+    }
+    if !ok_exit {
+        let detail = if !out.stderr.trim().is_empty() {
+            out.stderr.trim()
+        } else {
+            out.stdout.trim()
+        }
+        let hint = if !no_build_isolation && bs.build_requires.len() > 0 {
+            " (build-system.requires: ${std.text.join(bs.build_requires, ", ")})"
+        } else {
+            ""
+        }
+        let _ = quiet
+        fail WheelError {
+            path: source_path.clone()
+            message: "PEP 517 build failed using '${bs.backend}'$hint: $detail"
+        }
+    }
+
+    // Parse `__BPIP_WHEEL__:<filename>` marker from stdout
+    let marker = "__BPIP_WHEEL__:"
+    let built_name = ""
+    for line in out.stdout.lines() {
+        let t = line.trim()
+        if t.starts_with(marker) {
+            let tail: view str = t[marker.len()..t.len()]
+            built_name = tail.to_owned().trim()
+        }
+    }
+
+    if !built_name.is_empty() {
+        let full = std.path.join(abs_out_dir, built_name)
+        if (try std.sys.Fs.exists(full)).ok() ?? false {
+            return full
+        }
+    }
+
+    // Fallback: detect newly created `.whl` file in `abs_out_dir`
+    if (try std.sys.Fs.list(abs_out_dir)).ok() is .Some(entries) {
+        for e in entries {
+            if e.name.ends_with(".whl") && !before_wheels.contains(e.name) {
+                return std.path.join(abs_out_dir, e.name)
+            }
+        }
+    }
+
+    fail WheelError {
+        path: source_path.clone()
+        message: "PEP 517 backend '${bs.backend}' succeeded but did not produce a .whl file in '$abs_out_dir'"
+    }
+}

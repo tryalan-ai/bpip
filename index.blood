@@ -1,0 +1,893 @@
+namespace bpip
+
+priv const SIMPLE_API_ACCEPT: str = "application/vnd.pypi.simple.v1+json, application/vnd.pypi.simple.v1+html;q=0.2, text/html;q=0.01"
+
+@derive(Eq)
+pub struct DistCandidate {
+    pub name: str
+    pub filename: str
+    pub url: str
+    pub version: Version
+    pub version_str: str
+    pub is_wheel: bool
+    pub wheel_info: Option<WheelFilename>
+    pub requires_python: Option<SpecifierSet>
+    pub hashes: Vec<(str, str)>
+    pub yanked: bool = false
+    pub yanked_reason: str = ""
+    pub has_core_metadata: bool = false
+    pub metadata_url: Option<str> = .None
+    pub local_path: Option<str> = .None
+}
+
+@derive(Eq)
+pub struct IndexConfig {
+    pub index_url: str = "https://pypi.org/simple"
+    pub extra_index_urls: Vec<str> = []
+    pub find_links: Vec<str> = []
+    pub no_index: bool = false
+    pub http: HttpOptions = HttpOptions {}
+}
+
+priv fn bytes_to_utf8_lossy(data: [u8]) -> str {
+    if (try std.text.from_utf8_slice(data)).ok() is .Some(s) {
+        return s
+    }
+    // Fallback: decode ISO-8859-1 / Latin-1 bytes into valid UTF-8
+    let out = std.bytes.Bytes.with_capacity(data.len() + data.len() / 8)
+    for i in 0..data.len() {
+        let b = data[i]
+        if b < 0x80u8 {
+            out.push_byte(b)
+        } else {
+            out.push_byte(0xc0u8 | (b >> 6))
+            out.push_byte(0x80u8 | (b & 0x3fu8))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn strip_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let v: view str = s[0..end]
+    v.to_owned()
+}
+
+priv fn resolve_href(base_url: str, href: str) -> str {
+    let trimmed = href.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") || trimmed.starts_with("file://") {
+        return trimmed
+    }
+    if !base_url.is_empty() {
+        if (try std.url.resolve(base_url, trimmed)).ok() is .Some(u) {
+            return u.text
+        }
+    }
+    if trimmed.starts_with("/") {
+        return trimmed
+    }
+    if !base_url.is_empty() {
+        let b = strip_trailing_slashes(base_url)
+        return "$b/$trimmed"
+    }
+    trimmed
+}
+
+priv fn has_hash_pair(hashes: [(str, str)], alg: str, hex: str) -> bool {
+    for i in 0..hashes.len() {
+        if eq_ascii_icase(hashes[i].0, alg) && eq_ascii_icase(hashes[i].1, hex) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn build_candidate(
+    norm_name: str,
+    filename: str,
+    raw_url: str,
+    requires_python_str: Option<str>,
+    move hashes: Vec<(str, str)>,
+    yanked: bool,
+    yanked_reason: str,
+    has_core_metadata: bool,
+    move local_path: Option<str>,
+) -> Option<DistCandidate> {
+    let is_wheel = false
+    let wheel_info: Option<WheelFilename> = .None
+    let version = Version {}
+    let version_str = ""
+    let cand_norm = ""
+
+    if parse_wheel_filename(filename) is .Some(wf) {
+        cand_norm = wf.normalized_name.clone()
+        version = wf.version.clone()
+        version_str = wf.version_str.clone()
+        is_wheel = true
+        wheel_info = .Some(wf)
+    } else if parse_sdist_filename(filename) is .Some(sf) {
+        cand_norm = sf.normalized_name.clone()
+        version = sf.version.clone()
+        version_str = sf.version_str.clone()
+        is_wheel = false
+    } else {
+        return .None
+    }
+
+    if !norm_name.is_empty() && cand_norm != norm_name {
+        return .None
+    }
+
+    let req_py: Option<SpecifierSet> = match requires_python_str {
+        .Some(rp) => {
+            let t = rp.trim()
+            if t.is_empty() {
+                .None
+            } else {
+                (try parse_specifier_set(t)).ok()
+            }
+        }
+        .None => .None
+    }
+
+    let hs = move hashes
+    if url_fragment_hash(raw_url) is .Some((alg, hex)) {
+        if !has_hash_pair(hs.view_of(), alg, hex) {
+            hs.push((alg, hex))
+        }
+    }
+
+    let metadata_url: Option<str> = if has_core_metadata && is_wheel {
+        let clean = strip_url_fragment(raw_url)
+        .Some("$clean.metadata")
+    } else {
+        .None
+    }
+
+    .Some(DistCandidate {
+        name: cand_norm
+        filename: filename.clone()
+        url: raw_url.clone()
+        version
+        version_str
+        is_wheel
+        wheel_info
+        requires_python: req_py
+        hashes: hs
+        yanked
+        yanked_reason: yanked_reason.clone()
+        has_core_metadata
+        metadata_url
+        local_path: move local_path
+    })
+}
+
+/// Parse PEP 691 Simple Repository JSON response into distribution candidates.
+pub fn parse_simple_json(norm_name: str, base_url: str, body: [u8]) -> Vec<DistCandidate> {
+    let target_norm = if norm_name.is_empty() { "" } else { normalize_name(norm_name) }
+    let root_opt = (try std.json.Value.parse_bytes(body)).ok()
+    let .Some(root) = root_opt else { return [] }
+    let .Some(files_val) = root.get_view("files") else { return [] }
+
+    let out: Vec<DistCandidate> = []
+    let count = files_val.len()
+    for i in 0..count {
+        let .Some(item) = files_val.at_view(i) else { continue }
+        let url_raw = match item.get_view("url") {
+            .Some(v) => v.as_str() ?? ""
+            .None => ""
+        }
+        if url_raw.is_empty() {
+            continue
+        }
+        let resolved_url = resolve_href(base_url, url_raw)
+        let filename = match item.get_view("filename") {
+            .Some(v) => v.as_str() ?? url_filename(resolved_url)
+            .None => url_filename(resolved_url)
+        }
+        if filename.is_empty() {
+            continue
+        }
+
+        // Hashes map: { "sha256": "...", ... }
+        let hashes: Vec<(str, str)> = []
+        if item.get_view("hashes") is .Some(hval) {
+            match hval {
+                .Object { keys, values } => {
+                    let hlen = std.num.min<u64>(keys.len(), values.len())
+                    for j in 0..hlen {
+                        let alg = to_ascii_lower(keys.get(j))
+                        if values.get(j).as_str() is .Some(hex) {
+                            if !alg.is_empty() && !hex.is_empty() {
+                                hashes.push((alg, to_ascii_lower(hex)))
+                            }
+                        }
+                    }
+                }
+                _ => ()
+            }
+        }
+
+        let requires_python_str: Option<str> = match item.get_view("requires-python") {
+            .Some(v) => v.as_str()
+            .None => .None
+        }
+
+        // PEP 691 yanked: bool OR string reason
+        let yanked = false
+        let yanked_reason = ""
+        if item.get_view("yanked") is .Some(yv) {
+            if yv.as_bool() is .Some(b) {
+                yanked = b
+            } else if yv.as_str() is .Some(reason) {
+                yanked = true
+                yanked_reason = reason
+            }
+        }
+
+        // PEP 658 / 691 core-metadata (or legacy data-dist-info-metadata): bool OR hash dict
+        let has_core_metadata = false
+        if item.get_view("core-metadata") is .Some(mv) {
+            if mv.as_bool() is .Some(b) {
+                has_core_metadata = b
+            } else if mv.is_object() {
+                has_core_metadata = true
+            }
+        } else if item.get_view("data-dist-info-metadata") is .Some(mv) {
+            if mv.as_bool() is .Some(b) {
+                has_core_metadata = b
+            } else if mv.is_object() {
+                has_core_metadata = true
+            }
+        }
+
+        if build_candidate(
+            target_norm,
+            filename,
+            resolved_url,
+            requires_python_str,
+            move hashes,
+            yanked,
+            yanked_reason,
+            has_core_metadata,
+            .None,
+        ) is .Some(cand) {
+            out.push(cand)
+        }
+    }
+    out
+}
+
+priv fn push_utf8_codepoint(mut out: std.bytes.Bytes, cp: u64) {
+    if cp < 0x80u64 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u64 {
+        out.push_byte((0xc0u64 | (cp >> 6)).to_u8())
+        out.push_byte((0x80u64 | (cp & 0x3fu64)).to_u8())
+    } else if cp < 0x10000u64 {
+        out.push_byte((0xe0u64 | (cp >> 12)).to_u8())
+        out.push_byte((0x80u64 | ((cp >> 6) & 0x3fu64)).to_u8())
+        out.push_byte((0x80u64 | (cp & 0x3fu64)).to_u8())
+    } else if cp <= 0x10ffffu64 {
+        out.push_byte((0xf0u64 | (cp >> 18)).to_u8())
+        out.push_byte((0x80u64 | ((cp >> 12) & 0x3fu64)).to_u8())
+        out.push_byte((0x80u64 | ((cp >> 6) & 0x3fu64)).to_u8())
+        out.push_byte((0x80u64 | (cp & 0x3fu64)).to_u8())
+    }
+}
+
+priv fn parse_hex_u64(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    let val: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let d: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10).to_u64()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10).to_u64()
+        } else {
+            return .None
+        }
+        if val > 0x10ffffu64 {
+            return .None
+        }
+        val = (val << 4) | d
+    }
+    .Some(val)
+}
+
+priv fn decode_html_entities(s: str) -> str {
+    if !s.contains("&") {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '&' {
+            // Find ';' within next 12 bytes
+            let semi: Option<u64> = .None
+            let lim = std.num.min<u64>(s.len(), i + 12)
+            for j in i + 1..lim {
+                if s.byte(j) == ';' {
+                    semi = .Some(j)
+                    break
+                }
+                if s.byte(j) == '&' || is_ascii_space(s.byte(j)) {
+                    break
+                }
+            }
+            if semi is .Some(end_idx) {
+                let ent_view: view str = s[i + 1..end_idx]
+                let ent = ent_view.to_owned()
+                if ent == "gt" || ent == "GT" {
+                    out.push_byte('>')
+                    i = end_idx + 1
+                    continue
+                } else if ent == "lt" || ent == "LT" {
+                    out.push_byte('<')
+                    i = end_idx + 1
+                    continue
+                } else if ent == "amp" || ent == "AMP" {
+                    out.push_byte('&')
+                    i = end_idx + 1
+                    continue
+                } else if ent == "quot" || ent == "QUOT" {
+                    out.push_byte('"')
+                    i = end_idx + 1
+                    continue
+                } else if ent == "apos" {
+                    out.push_byte('\'')
+                    i = end_idx + 1
+                    continue
+                } else if ent.starts_with("#x") || ent.starts_with("#X") {
+                    let hv: view str = ent[2..ent.len()]
+                    if parse_hex_u64(hv.to_owned()) is .Some(cp) {
+                        push_utf8_codepoint(mut out, cp)
+                        i = end_idx + 1
+                        continue
+                    }
+                } else if ent.starts_with("#") {
+                    let dv: view str = ent[1..ent.len()]
+                    if (try std.num.parse_u64(dv.to_owned())).ok() is .Some(cp) {
+                        push_utf8_codepoint(mut out, cp)
+                        i = end_idx + 1
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_byte(s.byte(i))
+        i += 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn is_tag_delim(b: u8) -> bool {
+    is_ascii_space(b) || b == '>' || b == '/'
+}
+
+priv fn match_tag_name_icase(html: str, pos: u64, name: str) -> bool {
+    if pos + name.len() > html.len() {
+        return false
+    }
+    for i in 0..name.len() {
+        let ca = html.byte(pos + i)
+        let cb = name.byte(i)
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32 } else { cb }
+        if la != lb {
+            return false
+        }
+    }
+    if pos + name.len() < html.len() {
+        is_tag_delim(html.byte(pos + name.len()))
+    } else {
+        true
+    }
+}
+
+priv fn parse_tag_attrs(html: str, start: u64) -> (Vec<(str, str)>, u64) {
+    let attrs: Vec<(str, str)> = []
+    let pos = start
+    let n = html.len()
+    while pos < n {
+        while pos < n && is_ascii_space(html.byte(pos)) {
+            pos += 1
+        }
+        if pos >= n {
+            break
+        }
+        let b = html.byte(pos)
+        if b == '>' {
+            pos += 1
+            break
+        }
+        if b == '/' {
+            pos += 1
+            if pos < n && html.byte(pos) == '>' {
+                pos += 1
+                break
+            }
+            continue
+        }
+        // Attribute name
+        let name_start = pos
+        while pos < n {
+            let c = html.byte(pos)
+            if is_ascii_space(c) || c == '=' || c == '>' || c == '/' {
+                break
+            }
+            pos += 1
+        }
+        let name_view: view str = html[name_start..pos]
+        let attr_name = to_ascii_lower(name_view.to_owned())
+
+        while pos < n && is_ascii_space(html.byte(pos)) {
+            pos += 1
+        }
+
+        let attr_val = ""
+        if pos < n && html.byte(pos) == '=' {
+            pos += 1
+            while pos < n && is_ascii_space(html.byte(pos)) {
+                pos += 1
+            }
+            if pos < n && (html.byte(pos) == '"' || html.byte(pos) == '\'') {
+                let quote = html.byte(pos)
+                pos += 1
+                let val_start = pos
+                while pos < n && html.byte(pos) != quote {
+                    pos += 1
+                }
+                let val_view: view str = html[val_start..pos]
+                attr_val = decode_html_entities(val_view.to_owned())
+                if pos < n && html.byte(pos) == quote {
+                    pos += 1
+                }
+            } else {
+                let val_start = pos
+                while pos < n {
+                    let c = html.byte(pos)
+                    if is_ascii_space(c) || c == '>' {
+                        break
+                    }
+                    pos += 1
+                }
+                let val_view: view str = html[val_start..pos]
+                attr_val = decode_html_entities(val_view.to_owned())
+            }
+        }
+        if !attr_name.is_empty() {
+            attrs.push((attr_name, attr_val))
+        }
+    }
+    (attrs, pos)
+}
+
+priv fn find_attr(attrs: [(str, str)], name: str) -> Option<str> {
+    for i in 0..attrs.len() {
+        if attrs[i].0 == name {
+            return .Some(attrs[i].1.clone())
+        }
+    }
+    .None
+}
+
+/// Parse PEP 503 Simple Repository HTML `<a href=...>` links into distribution candidates.
+pub fn parse_simple_html(norm_name: str, base_url: str, html_text: str) -> Vec<DistCandidate> {
+    let target_norm = if norm_name.is_empty() { "" } else { normalize_name(norm_name) }
+    let effective_base = base_url.clone()
+    let out: Vec<DistCandidate> = []
+    let n = html_text.len()
+    let pos: u64 = 0
+
+    while pos < n {
+        if html_text.byte(pos) != '<' {
+            pos += 1
+            continue
+        }
+        // Skip HTML comments <!-- ... -->
+        if pos + 4 <= n && html_text.byte(pos + 1) == '!' && html_text.byte(pos + 2) == '-' && html_text.byte(pos + 3) == '-' {
+            let end_comment = (try html_text.find_from("-->", pos + 4)).ok()
+            match end_comment {
+                .Some(ec) => { pos = ec + 3 }
+                .None => { break }
+            }
+            continue
+        }
+        // Handle <base href="...">
+        if match_tag_name_icase(html_text, pos + 1, "base") {
+            let (attrs, next_pos) = parse_tag_attrs(html_text, pos + 5)
+            if find_attr(attrs.view_of(), "href") is .Some(bh) {
+                let resolved_base = resolve_href(base_url, bh)
+                if !resolved_base.is_empty() {
+                    effective_base = resolved_base
+                }
+            }
+            pos = next_pos
+            continue
+        }
+        // Handle <a ...>
+        if match_tag_name_icase(html_text, pos + 1, "a") {
+            let (attrs, after_open) = parse_tag_attrs(html_text, pos + 2)
+            // Extract inner link text up to next '<'
+            let text_start = after_open
+            let text_end = after_open
+            while text_end < n && html_text.byte(text_end) != '<' {
+                text_end += 1
+            }
+            let inner_view: view str = html_text[text_start..text_end]
+            let inner_text = decode_html_entities(inner_view.to_owned()).trim()
+            pos = text_end
+
+            let .Some(href) = find_attr(attrs.view_of(), "href") else { continue }
+            let resolved_url = resolve_href(effective_base, href)
+            if resolved_url.is_empty() {
+                continue
+            }
+
+            let url_fname = url_filename(resolved_url)
+            let filename = if parse_wheel_filename(url_fname).is_some() || parse_sdist_filename(url_fname).is_some() {
+                url_fname
+            } else if !inner_text.is_empty() && (parse_wheel_filename(inner_text).is_some() || parse_sdist_filename(inner_text).is_some()) {
+                inner_text
+            } else {
+                url_fname
+            }
+            if filename.is_empty() {
+                continue
+            }
+
+            let req_py = find_attr(attrs.view_of(), "data-requires-python")
+
+            let yanked = false
+            let yanked_reason = ""
+            if find_attr(attrs.view_of(), "data-yanked") is .Some(yr) {
+                yanked = true
+                yanked_reason = yr
+            }
+
+            let has_core_metadata = false
+            let meta_attr: Option<str> = match find_attr(attrs.view_of(), "data-core-metadata") {
+                .Some(v) => .Some(v)
+                .None => find_attr(attrs.view_of(), "data-dist-info-metadata")
+            }
+            if meta_attr is .Some(mv) {
+                let low = to_ascii_lower(mv.trim())
+                if low != "false" && low != "0" {
+                    has_core_metadata = true
+                }
+            }
+
+            let hashes: Vec<(str, str)> = []
+            let local_p: Option<str> = if resolved_url.starts_with("file://") {
+                let clean = strip_url_fragment(resolved_url)
+                let tail: view str = clean[7..clean.len()]
+                .Some(url_percent_decode(tail.to_owned()))
+            } else {
+                .None
+            }
+
+            if build_candidate(
+                target_norm,
+                filename,
+                resolved_url,
+                req_py,
+                move hashes,
+                yanked,
+                yanked_reason,
+                has_core_metadata,
+                move local_p,
+            ) is .Some(cand) {
+                out.push(cand)
+            }
+            continue
+        }
+        pos += 1
+    }
+    out
+}
+
+priv fn response_looks_like_json(content_type: str, body: [u8]) -> bool {
+    let ct = to_ascii_lower(content_type)
+    if ct.contains("vnd.pypi.simple.v1+json") || ct.contains("application/json") || ct.contains("+json") {
+        return true
+    }
+    for i in 0..body.len() {
+        let b = body[i]
+        if is_ascii_space(b) {
+            continue
+        }
+        return b == '{'
+    }
+    false
+}
+
+priv fn strip_file_prefix(p: str) -> str {
+    let clean = strip_url_fragment(p)
+    if clean.starts_with("file://localhost/") {
+        let tail: view str = clean[16..clean.len()]
+        url_percent_decode(tail.to_owned())
+    } else if clean.starts_with("file://") {
+        let tail: view str = clean[7..clean.len()]
+        url_percent_decode(tail.to_owned())
+    } else {
+        clean
+    }
+}
+
+priv fn index_path_basename(p: str) -> str {
+    let last_sep: Option<u64> = .None
+    for i in 0..p.len() {
+        if p.byte(i) == '/' {
+            last_sep = .Some(i)
+        }
+    }
+    match last_sep {
+        .Some(idx) => {
+            let v: view str = p[idx + 1..p.len()]
+            v.to_owned()
+        }
+        .None => p.clone()
+    }
+}
+
+priv fn append_unique_candidates(mut dst: Vec<DistCandidate>, move src: Vec<DistCandidate>, mut seen: Set<str>) {
+    for cand in move src {
+        let key = "${cand.filename}\n${cand.url}"
+        if seen.insert(key) {
+            dst.push(cand)
+        }
+    }
+}
+
+priv fn scan_find_links_entry(
+    target_norm: str,
+    fl: str,
+    opts: HttpOptions,
+    mut out: Vec<DistCandidate>,
+    mut seen: Set<str>,
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks } {
+    let trimmed = fl.trim()
+    if trimmed.is_empty() {
+        return
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        if (try http_get(trimmed, "text/html, */*", opts)).ok() is .Some(res) {
+            if res.status >= 200u16 && res.status < 300u16 {
+                let text = bytes_to_utf8_lossy(res.body.view_of())
+                let parsed = parse_simple_html(target_norm, res.final_url, text)
+                append_unique_candidates(mut out, move parsed, mut seen)
+            }
+        }
+        return
+    }
+
+    let local = strip_file_prefix(trimmed)
+    let st_opt = (try std.sys.Fs.stat(local)).ok()
+    let .Some(st) = st_opt else { return }
+
+    match st.kind {
+        .Dir => {
+            let entries_opt = (try std.sys.Fs.list(local)).ok()
+            let .Some(entries) = entries_opt else { return }
+            let dir_cands: Vec<DistCandidate> = []
+            for entry in entries {
+                if entry.kind is .File || entry.kind is .Symlink {
+                    let full_path = std.path.join(local, entry.name)
+                    let file_url = "file://$full_path"
+                    let hashes: Vec<(str, str)> = []
+                    if build_candidate(
+                        target_norm,
+                        entry.name,
+                        file_url,
+                        .None,
+                        move hashes,
+                        false,
+                        "",
+                        false,
+                        .Some(full_path),
+                    ) is .Some(cand) {
+                        dir_cands.push(cand)
+                    }
+                }
+            }
+            append_unique_candidates(mut out, move dir_cands, mut seen)
+        }
+        .File => {
+            let low = to_ascii_lower(local)
+            if low.ends_with(".html") || low.ends_with(".htm") {
+                if (try std.sys.Fs.read(local)).ok() is .Some(raw) {
+                    let html = bytes_to_utf8_lossy(raw.view_of())
+                    let parsed = parse_simple_html(target_norm, "file://$local", html)
+                    append_unique_candidates(mut out, move parsed, mut seen)
+                }
+            } else {
+                let fname = index_path_basename(local)
+                let file_url = "file://$local"
+                let hashes: Vec<(str, str)> = []
+                if build_candidate(
+                    target_norm,
+                    fname,
+                    file_url,
+                    .None,
+                    move hashes,
+                    false,
+                    "",
+                    false,
+                    .Some(local.clone()),
+                ) is .Some(cand) {
+                    let single: Vec<DistCandidate> = [cand]
+                    append_unique_candidates(mut out, move single, mut seen)
+                }
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Fetch all distribution candidates for `norm_name` across `index_url`, `extra_index_urls`
+/// (unless `cfg.no_index`), and `find_links` (local directories, local files, and HTML URLs).
+pub fn fetch_package_candidates(norm_name: str, cfg: IndexConfig) -> Vec<DistCandidate>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks }
+    fails { HttpError }
+{
+    let target_norm = normalize_name(norm_name)
+    let out: Vec<DistCandidate> = []
+    let seen: Set<str> = Set.new()
+    let first_err: Option<HttpError> = .None
+    let any_index_ok = false
+
+    if !cfg.no_index {
+        let index_urls: Vec<str> = []
+        if !cfg.index_url.trim().is_empty() {
+            index_urls.push(cfg.index_url.trim())
+        }
+        for extra in cfg.extra_index_urls {
+            let t = extra.trim()
+            if !t.is_empty() {
+                index_urls.push(t)
+            }
+        }
+
+        for idx_url in index_urls {
+            let base = strip_trailing_slashes(idx_url)
+            let pkg_url = "$base/$target_norm/"
+            let res_try = try http_get(pkg_url, SIMPLE_API_ACCEPT, cfg.http)
+            match move res_try {
+                .Ok(res) => {
+                    if res.status == 404u16 {
+                        any_index_ok = true
+                        continue
+                    }
+                    if res.status >= 200u16 && res.status < 300u16 {
+                        any_index_ok = true
+                        let parsed = if response_looks_like_json(res.content_type, res.body.view_of()) {
+                            parse_simple_json(target_norm, res.final_url, res.body.view_of())
+                        } else {
+                            let html = bytes_to_utf8_lossy(res.body.view_of())
+                            parse_simple_html(target_norm, res.final_url, html)
+                        }
+                        append_unique_candidates(mut out, move parsed, mut seen)
+                    } else if first_err.is_none() {
+                        first_err = .Some(HttpError {
+                            url: pkg_url
+                            message: "HTTP ${res.status} fetching package index for $target_norm"
+                        })
+                    }
+                }
+                .Err(err) => {
+                    if first_err.is_none() {
+                        first_err = .Some(err)
+                    }
+                }
+            }
+        }
+    }
+
+    for fl in cfg.find_links {
+        scan_find_links_entry(target_norm, fl, cfg.http, mut out, mut seen)
+    }
+
+    if out.len() == 0 && !any_index_ok {
+        match move first_err {
+            .Some(err) => fail err
+            .None => ()
+        }
+    }
+    out
+}
+
+priv fn is_top_level_dist_info_metadata(entry_path: str) -> bool {
+    if !entry_path.ends_with(".dist-info/METADATA") {
+        return false
+    }
+    let slash_count: u64 = 0
+    for i in 0..entry_path.len() {
+        if entry_path.byte(i) == '/' {
+            slash_count += 1
+        }
+    }
+    slash_count == 1
+}
+
+priv fn extract_wheel_metadata(wheel_path: str) -> Option<DistMetadata> needs { std.sys.Fs } {
+    let raw_opt = (try std.sys.Fs.read(wheel_path)).ok()
+    let .Some(raw) = raw_opt else { return .None }
+    let arch_opt = (try zip.Archive.from_bytes(raw.view_of())).ok()
+    let .Some(arch) = arch_opt else { return .None }
+    let entries = arch.entries()
+    for i in 0..entries.len() {
+        if is_top_level_dist_info_metadata(entries[i].path) {
+            if (try arch.bytes_at(i, zip.Options.default())).ok() is .Some(meta_bytes) {
+                let text = bytes_to_utf8_lossy(meta_bytes.view_of())
+                return .Some(parse_metadata(text))
+            }
+        }
+    }
+    .None
+}
+
+priv fn copy_http_options_for_metadata(opts: HttpOptions) -> HttpOptions needs { std.sys.Env } {
+    let extra: Vec<(str, str)> = []
+    for i in 0..opts.extra_headers.len() {
+        extra.push((opts.extra_headers[i].0.clone(), opts.extra_headers[i].1.clone()))
+    }
+    let cdir = if !opts.no_cache && opts.cache_dir.is_empty() {
+        default_cache_dir()
+    } else {
+        opts.cache_dir.clone()
+    }
+    HttpOptions {
+        timeout_secs: opts.timeout_secs
+        retries: opts.retries
+        cache_dir: cdir
+        no_cache: opts.no_cache
+        proxy: opts.proxy.clone()
+        cert: opts.cert.clone()
+        client_cert: opts.client_cert.clone()
+        trusted_hosts: opts.trusted_hosts.clone()
+        extra_headers: extra
+    }
+}
+
+/// Fetch package core metadata for a candidate:
+/// 1. PEP 658 `.metadata` fast path (cached on disk via `http_get`)
+/// 2. Fallback: download wheel to cache (or read local wheel) and extract `*.dist-info/METADATA`
+pub fn fetch_candidate_metadata(cand: DistCandidate, cfg: IndexConfig) -> Option<DistMetadata>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks }
+{
+    // 1. PEP 658 fast path
+    if cand.metadata_url is .Some(meta_url) {
+        let meta_http = copy_http_options_for_metadata(cfg.http)
+        if (try http_get(meta_url, "text/plain, */*", meta_http)).ok() is .Some(res) {
+            if res.status >= 200u16 && res.status < 300u16 {
+                let text = bytes_to_utf8_lossy(res.body.view_of())
+                return .Some(parse_metadata(text))
+            }
+        }
+    }
+
+    // 2. Wheel .dist-info/METADATA fallback
+    if cand.is_wheel {
+        let wheel_path_opt: Option<str> = match cand.local_path {
+            .Some(lp) => .Some(lp.clone())
+            .None => (try download_to_cache(cand.url, cand.hashes.view_of(), cfg.http)).ok()
+        }
+        if wheel_path_opt is .Some(wp) {
+            return extract_wheel_metadata(wp)
+        }
+    }
+
+    .None
+}

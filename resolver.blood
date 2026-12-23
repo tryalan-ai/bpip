@@ -1,0 +1,1613 @@
+namespace bpip
+
+/// Options controlling PEP 440/508/592 dependency resolution.
+pub struct ResolveOptions {
+    pub include_prereleases: bool = false
+    pub no_deps: bool = false
+    pub upgrade: bool = false
+    pub eager_upgrade: bool = false
+    pub force_reinstall: bool = false
+    pub ignore_installed: bool = false
+    pub no_binary: Vec<str> = []
+    pub only_binary: Vec<str> = []
+    pub prefer_binary: bool = false
+    pub require_hashes: bool = false
+    pub constraints: Vec<Requirement> = []
+    pub required_hashes: Map<str, Vec<(str, str)>> = Map.new()
+}
+
+/// A single package chosen by the resolver, ready for download/build/install.
+pub struct ResolvedPackage {
+    pub name: str
+    pub normalized_name: str
+    pub version: Version
+    pub version_str: str
+    pub candidate: Option<DistCandidate> = .None
+    pub extras: Vec<str> = []
+    pub requested: bool = false
+    pub already_installed: bool = false
+    pub direct_url: Option<DirectUrl> = .None
+    pub editable_path: Option<str> = .None
+    pub local_path: Option<str> = .None
+    pub requires_dist: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct ResolveError {
+    pub message: str
+}
+
+priv const MAX_BACKTRACK_STEPS: u64 = 20_000u64
+
+priv struct RankedCandidate {
+    pub cand: DistCandidate
+    pub tag_rank: u64
+    pub build_tag: str
+}
+
+priv struct ResolverCache {
+    pub candidates: Map<str, Vec<DistCandidate>> = Map.new()
+    pub metadata: Map<str, DistMetadata> = Map.new()
+    pub backtrack_steps: u64 = 0
+    pub last_conflict: str = ""
+}
+
+priv struct Choice {
+    pub name: str
+    pub normalized_name: str
+    pub version: Version
+    pub version_str: str
+    pub candidate: Option<DistCandidate> = .None
+    pub extras: Vec<str> = []
+    pub requested: bool = false
+    pub already_installed: bool = false
+    pub direct_url: Option<DirectUrl> = .None
+    pub editable_path: Option<str> = .None
+    pub local_path: Option<str> = .None
+    pub requires_dist: Vec<str> = []
+    pub deps: Vec<str> = []
+}
+
+priv struct ReqConstraint {
+    pub name: str
+    pub normalized_name: str
+    pub spec: SpecifierSet
+    pub extras: Vec<str> = []
+    pub requested: bool = false
+    pub pinned: Option<Choice> = .None
+}
+
+priv struct SearchState {
+    pub reqs: Map<str, ReqConstraint>
+    pub chosen: Map<str, Choice>
+    pub order: Vec<str>
+}
+
+// ============================================================================
+// Format Control (--no-binary / --only-binary) & Candidate Filtering / Ranking
+// ============================================================================
+
+/// Evaluate pip `--no-binary` and `--only-binary` format controls (including `:all:` and `:none:`).
+pub fn candidate_is_allowed_format(cand: DistCandidate, opts: ResolveOptions) -> bool {
+    let pkg_norm = normalize_name(cand.name)
+
+    let no_bin_all = false
+    let no_bin_pkg = false
+    for raw in opts.no_binary {
+        for part in raw.split(",") {
+            let tok = part.trim()
+            if tok == ":all:" {
+                no_bin_all = true
+            } else if tok == ":none:" {
+                no_bin_all = false
+                no_bin_pkg = false
+            } else if !tok.is_empty() && normalize_name(tok) == pkg_norm {
+                no_bin_pkg = true
+            }
+        }
+    }
+
+    let only_bin_all = false
+    let only_bin_pkg = false
+    for raw in opts.only_binary {
+        for part in raw.split(",") {
+            let tok = part.trim()
+            if tok == ":all:" {
+                only_bin_all = true
+            } else if tok == ":none:" {
+                only_bin_all = false
+                only_bin_pkg = false
+            } else if !tok.is_empty() && normalize_name(tok) == pkg_norm {
+                only_bin_pkg = true
+            }
+        }
+    }
+
+    if only_bin_pkg && no_bin_pkg {
+        return false
+    }
+    if only_bin_pkg {
+        return cand.is_wheel
+    }
+    if no_bin_pkg {
+        return !cand.is_wheel
+    }
+    if cand.is_wheel {
+        !no_bin_all
+    } else {
+        !only_bin_all
+    }
+}
+
+priv fn env_python_version(env: PythonEnv) -> Option<Version> {
+    if !env.version.is_empty() {
+        if (try parse_version(env.version)).ok() is .Some(v) {
+            return .Some(v)
+        }
+    }
+    if !env.marker_env.python_full_version.is_empty() {
+        if (try parse_version(env.marker_env.python_full_version)).ok() is .Some(v) {
+            return .Some(v)
+        }
+    }
+    if !env.marker_env.python_version.is_empty() {
+        if (try parse_version(env.marker_env.python_version)).ok() is .Some(v) {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+/// PEP 592: a yanked release is only eligible if an exact `==` (non-wildcard) or `===` specifier pins it.
+priv fn spec_pins_exact_version(spec: SpecifierSet, v: Version) -> bool {
+    for sp in spec.specs {
+        if (sp.op is .Equal && !sp.wildcard) || sp.op is .Arbitrary {
+            if sp.contains(v) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Parse PEP 427 wheel build tag into (leading_number, rest) for ranking comparison.
+priv fn parse_build_tag_key(tag: str) -> (u64, str) {
+    if tag.is_empty() {
+        return (0u64, "")
+    }
+    let pos: u64 = 0
+    let val: u64 = 0
+    while pos < tag.len() && is_ascii_digit(tag.byte(pos)) {
+        let d = (tag.byte(pos) - '0').to_u64()
+        if val <= (std.u64.MAX - d) / 10 {
+            val = val * 10 + d
+        }
+        pos += 1
+    }
+    let rest: view str = tag[pos..tag.len()]
+    (val, rest.to_owned())
+}
+
+/// Compare two ranked candidates; `.Less` means `a` is preferred over `b` (sorts earlier).
+priv fn cmp_ranked_candidate(a: RankedCandidate, b: RankedCandidate, prefer_binary: bool) -> Ordering {
+    // Non-yanked always preferred over yanked
+    if a.cand.yanked != b.cand.yanked {
+        return if !a.cand.yanked { .Less } else { .Greater }
+    }
+
+    if prefer_binary {
+        // `--prefer-binary`: wheel preferred over sdist even if older
+        if a.cand.is_wheel != b.cand.is_wheel {
+            return if a.cand.is_wheel { .Less } else { .Greater }
+        }
+        // Then version descending
+        let vo = cmp_version(b.cand.version, a.cand.version)
+        if !(vo is .Equal) {
+            return vo
+        }
+    } else {
+        // Default: version descending first
+        let vo = cmp_version(b.cand.version, a.cand.version)
+        if !(vo is .Equal) {
+            return vo
+        }
+        // Then wheel preferred over sdist for the same version
+        if a.cand.is_wheel != b.cand.is_wheel {
+            return if a.cand.is_wheel { .Less } else { .Greater }
+        }
+    }
+
+    // For wheels: lowest wheel tag rank in `env.tag_ranks` is best
+    if a.cand.is_wheel && b.cand.is_wheel {
+        if a.tag_rank < b.tag_rank {
+            return .Less
+        }
+        if a.tag_rank > b.tag_rank {
+            return .Greater
+        }
+        // Higher build tag preferred (PEP 427)
+        if a.build_tag != b.build_tag {
+            if a.build_tag.is_empty() {
+                return .Greater
+            }
+            if b.build_tag.is_empty() {
+                return .Less
+            }
+            let (na, sa) = parse_build_tag_key(a.build_tag)
+            let (nb, sb) = parse_build_tag_key(b.build_tag)
+            if na != nb {
+                return if na > nb { .Less } else { .Greater }
+            }
+            let so = cmp_ascii_lex(sb, sa)
+            if !(so is .Equal) {
+                return so
+            }
+        }
+    }
+
+    // Deterministic tie-breaker by filename
+    cmp_ascii_lex(a.cand.filename, b.cand.filename)
+}
+
+priv fn clone_ranked_candidate(r: RankedCandidate) -> RankedCandidate {
+    RankedCandidate {
+        cand: r.cand.clone()
+        tag_rank: r.tag_rank
+        build_tag: r.build_tag.clone()
+    }
+}
+
+priv fn sort_ranked_candidates(mut xs: Vec<RankedCandidate>, prefer_binary: bool) {
+    let n = xs.len()
+    if n <= 1 {
+        return
+    }
+    let gap = n / 2
+    while gap > 0 {
+        for i in gap..n {
+            let j = i
+            while j >= gap {
+                let cmp = cmp_ranked_candidate(xs[j - gap], xs[j], prefer_binary)
+                if cmp is .Greater {
+                    let tmp = clone_ranked_candidate(xs[j])
+                    xs[j] = clone_ranked_candidate(xs[j - gap])
+                    xs[j - gap] = tmp
+                    j -= gap
+                } else {
+                    break
+                }
+            }
+        }
+        gap /= 2
+    }
+}
+
+priv fn candidate_passes_hash_filter(cand: DistCandidate, opts: ResolveOptions) -> bool {
+    let pkg_norm = normalize_name(cand.name)
+    let .Some(req_hashes_view) = opts.required_hashes.get_view(pkg_norm) else {
+        return true
+    }
+    if req_hashes_view.len() == 0 {
+        return true
+    }
+
+    // Collect known candidate hashes from `cand.hashes` and URL fragment
+    let cand_hashes: Vec<(str, str)> = []
+    for i in 0..cand.hashes.len() {
+        cand_hashes.push((to_ascii_lower(cand.hashes[i].0), to_ascii_lower(cand.hashes[i].1)))
+    }
+    if url_fragment_hash(cand.url) is .Some((frag_alg, frag_hex)) {
+        cand_hashes.push((frag_alg, frag_hex))
+    }
+    if cand_hashes.len() == 0 {
+        return true
+    }
+
+    let saw_same_alg = false
+    for ci in 0..cand_hashes.len() {
+        let calg = cand_hashes[ci].0
+        let chex = cand_hashes[ci].1
+        for ri in 0..req_hashes_view.len() {
+            let ralg = to_ascii_lower(req_hashes_view[ri].0)
+            let rhex = to_ascii_lower(req_hashes_view[ri].1)
+            if calg == ralg {
+                saw_same_alg = true
+                if chex == rhex {
+                    return true
+                }
+            }
+        }
+    }
+    !saw_same_alg
+}
+
+/// Filter distribution candidates by Requires-Python, PEP 440 specifier + prereleases,
+/// PEP 592 yanked rules, binary format rules, wheel tag compatibility, and sort best-first.
+pub fn filter_and_rank_candidates(
+    cands: [DistCandidate],
+    spec: SpecifierSet,
+    env: PythonEnv,
+    opts: ResolveOptions
+) -> Vec<DistCandidate> {
+    let py_ver = env_python_version(env)
+    let ranked: Vec<RankedCandidate> = []
+
+    for cand in cands {
+        // 1. Requires-Python check
+        if cand.requires_python is .Some(req_py) {
+            if py_ver is .Some(pv) {
+                if !req_py.contains(pv, true) {
+                    continue
+                }
+            }
+        }
+
+        // 2. Specifier + prerelease check
+        if !spec.contains(cand.version, opts.include_prereleases) {
+            continue
+        }
+
+        // 3. PEP 592 yanked check (ignored unless exact `==` / `===` pins it)
+        if cand.yanked && !spec_pins_exact_version(spec, cand.version) {
+            continue
+        }
+
+        // 4. Format control (--no-binary / --only-binary)
+        if !candidate_is_allowed_format(cand, opts) {
+            continue
+        }
+
+        // 5. Required hash pre-filtering if candidate hashes are known
+        if !candidate_passes_hash_filter(cand, opts) {
+            continue
+        }
+
+        // 6. Wheel tag compatibility against `env.tag_ranks`
+        let tag_rank: u64 = std.u64.MAX
+        let build_tag = ""
+        if cand.is_wheel {
+            let wf_opt: Option<WheelFilename> = match cand.wheel_info {
+                .Some(w) => .Some(w.clone())
+                .None => parse_wheel_filename(cand.filename)
+            }
+            let .Some(wf) = wf_opt else { continue }
+            let rank_opt = wheel_rank_in_map(wf, env.tag_ranks)
+            let .Some(r) = rank_opt else { continue }
+            tag_rank = r
+            build_tag = wf.build_tag.clone()
+        }
+
+        ranked.push(RankedCandidate {
+            cand: cand.clone()
+            tag_rank
+            build_tag
+        })
+    }
+
+    sort_ranked_candidates(mut ranked, opts.prefer_binary)
+
+    let out: Vec<DistCandidate> = Vec.with_capacity<DistCandidate>(ranked.len())
+    for item in ranked {
+        out.push(item.cand.clone())
+    }
+    out
+}
+
+// ============================================================================
+// Resolver Helpers (Cloning, Extras, Paths, Caching, Metadata Extraction)
+// ============================================================================
+
+priv fn vec_push_unique_str(mut dst: Vec<str>, s: str) -> bool {
+    for existing in dst {
+        if existing == s {
+            return false
+        }
+    }
+    dst.push(s.clone())
+    true
+}
+
+priv fn merge_extras_into(mut dst: Vec<str>, more: [str]) -> bool {
+    let added = false
+    for ex in more {
+        let norm = normalize_name(ex)
+        if !norm.is_empty() {
+            if vec_push_unique_str(mut dst, norm) {
+                added = true
+            }
+        }
+    }
+    added
+}
+
+priv fn clone_choice(c: Choice) -> Choice {
+    let extras: Vec<str> = []
+    for e in c.extras { extras.push(e.clone()) }
+    let reqs: Vec<str> = []
+    for r in c.requires_dist { reqs.push(r.clone()) }
+    let deps: Vec<str> = []
+    for d in c.deps { deps.push(d.clone()) }
+    Choice {
+        name: c.name.clone()
+        normalized_name: c.normalized_name.clone()
+        version: c.version.clone()
+        version_str: c.version_str.clone()
+        candidate: match c.candidate { .Some(v) => .Some(v.clone()), .None => .None }
+        extras
+        requested: c.requested
+        already_installed: c.already_installed
+        direct_url: match c.direct_url { .Some(v) => .Some(v.clone()), .None => .None }
+        editable_path: match c.editable_path { .Some(v) => .Some(v.clone()), .None => .None }
+        local_path: match c.local_path { .Some(v) => .Some(v.clone()), .None => .None }
+        requires_dist: reqs
+        deps
+    }
+}
+
+priv fn clone_req_constraint(rc: ReqConstraint) -> ReqConstraint {
+    let extras: Vec<str> = []
+    for e in rc.extras { extras.push(e.clone()) }
+    let pinned: Option<Choice> = match rc.pinned {
+        .Some(p) => .Some(clone_choice(p))
+        .None => .None
+    }
+    ReqConstraint {
+        name: rc.name.clone()
+        normalized_name: rc.normalized_name.clone()
+        spec: rc.spec.clone()
+        extras
+        requested: rc.requested
+        pinned
+    }
+}
+
+priv fn clone_search_state(st: SearchState) -> SearchState {
+    let reqs: Map<str, ReqConstraint> = Map.new()
+    let req_keys = st.reqs.keys_view()
+    for i in 0..req_keys.len() {
+        let k = req_keys[i].clone()
+        if st.reqs.get_view(k) is .Some(v) {
+            reqs.insert(k, clone_req_constraint(v))
+        }
+    }
+
+    let chosen: Map<str, Choice> = Map.new()
+    let ch_keys = st.chosen.keys_view()
+    for i in 0..ch_keys.len() {
+        let k = ch_keys[i].clone()
+        if st.chosen.get_view(k) is .Some(v) {
+            chosen.insert(k, clone_choice(v))
+        }
+    }
+
+    let order: Vec<str> = Vec.with_capacity<str>(st.order.len())
+    for k in st.order {
+        order.push(k.clone())
+    }
+
+    SearchState { reqs, chosen, order }
+}
+
+priv fn installed_dist_version(d: InstalledDist) -> Option<Version> {
+    match d.parsed_version {
+        .Some(v) => .Some(v.clone())
+        .None => (try parse_version(d.version)).ok()
+    }
+}
+
+priv fn strip_file_url_prefix(url: str) -> str {
+    let clean = strip_url_fragment(url)
+    if clean.starts_with("file://localhost/") {
+        let tail: view str = clean[16..clean.len()]
+        url_percent_decode(tail.to_owned())
+    } else if clean.starts_with("file://") {
+        let tail: view str = clean[7..clean.len()]
+        url_percent_decode(tail.to_owned())
+    } else {
+        clean
+    }
+}
+
+/// Split an optional trailing `[extra1,extra2]` suffix from a local/editable path (e.g. `.[dev,test]`).
+priv fn split_local_path_extras(raw: str) -> (str, Vec<str>) needs { std.sys.Fs } {
+    let trimmed = raw.trim()
+    if !trimmed.ends_with("]") {
+        return (trimmed, [])
+    }
+    let exists_exact = (try std.sys.Fs.exists(trimmed)).ok() ?? false
+    if exists_exact {
+        return (trimmed, [])
+    }
+    let open_idx: Option<u64> = .None
+    let i = trimmed.len()
+    while i > 0 {
+        i -= 1
+        if trimmed.byte(i) == '[' {
+            open_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(lb) = open_idx else { return (trimmed, []) }
+    if lb == 0 {
+        return (trimmed, [])
+    }
+    let path_v: view str = trimmed[0..lb]
+    let ex_v: view str = trimmed[lb + 1..trimmed.len() - 1]
+    let extras: Vec<str> = []
+    for part in ex_v.to_owned().split(",") {
+        let norm = normalize_name(part.trim())
+        if !norm.is_empty() {
+            vec_push_unique_str(mut extras, norm)
+        }
+    }
+    (path_v.to_owned().trim(), extras)
+}
+
+priv fn make_file_url(path: str) -> str {
+    let norm = std.path.normalize(path)
+    if norm.starts_with("file://") {
+        norm
+    } else {
+        "file://$norm"
+    }
+}
+
+priv fn parse_version_or_zero(ver_str: str) -> Version {
+    if (try parse_version(ver_str)).ok() is .Some(v) {
+        return v
+    }
+    Version {
+        epoch: 0
+        release: [0u64]
+        raw: ver_str.clone()
+    }
+}
+
+/// Extract `DistMetadata` from a local wheel, sdist archive, or source project directory.
+priv fn inspect_local_metadata(
+    path: str
+) -> DistMetadata needs { std.sys.Fs } fails { ResolveError } {
+    if to_ascii_lower(path).ends_with(".whl") {
+        let res: Result<DistMetadata, str> = try {
+            let (meta, _) = read_wheel_metadata(path)?
+            Result.Ok(meta)
+        } catch {
+            WheelError { path: _, message } => Result.Err("failed reading wheel metadata from '$path': $message")
+        }
+        match move res {
+            .Ok(m) => return m
+            .Err(msg) => fail ResolveError { message: msg }
+        }
+    }
+
+    match extract_sdist_metadata(path) {
+        .Some(meta) => meta
+        .None => fail ResolveError { message: "failed extracting metadata from '$path'" }
+    }
+}
+
+/// Build a pinned `Choice` from a local wheel/sdist/directory path (editable or non-editable).
+priv fn build_local_choice(
+    raw_path: str,
+    editable: bool,
+    extra_hints: [str]
+) -> Choice needs { std.sys.Fs } fails { ResolveError } {
+    let (clean_path, path_extras) = split_local_path_extras(raw_path)
+    let meta = inspect_local_metadata(clean_path)?
+
+    let name = if !meta.name.is_empty() {
+        meta.name.clone()
+    } else if parse_wheel_filename(url_filename(clean_path)) is .Some(wf) {
+        wf.distribution
+    } else if parse_sdist_filename(url_filename(clean_path)) is .Some(sf) {
+        sf.distribution
+    } else {
+        url_filename(clean_path)
+    }
+    let norm = normalize_name(name)
+    let ver_str = if !meta.version.is_empty() { meta.version.clone() } else { "0.0.0" }
+    let ver = parse_version_or_zero(ver_str)
+
+    let extras: Vec<str> = []
+    merge_extras_into(mut extras, path_extras.view_of())
+    merge_extras_into(mut extras, extra_hints)
+
+    let reqs: Vec<str> = []
+    for r in meta.requires_dist {
+        reqs.push(r.clone())
+    }
+
+    let durl = DirectUrl {
+        url: make_file_url(clean_path)
+        editable
+    }
+
+    Choice {
+        name
+        normalized_name: norm
+        version: ver
+        version_str: ver_str
+        candidate: .None
+        extras
+        requested: true
+        already_installed: false
+        direct_url: .Some(durl)
+        editable_path: if editable { .Some(clean_path.clone()) } else { .None }
+        local_path: if editable { .None } else { .Some(clean_path) }
+        requires_dist: reqs
+        deps: []
+    }
+}
+
+/// Build a pinned `Choice` from a direct URL (PEP 508 `pkg @ url` or bare URL item).
+priv fn build_direct_url_choice(
+    url: str,
+    name_hint: str,
+    extra_hints: [str],
+    expected_hashes: [(str, str)],
+    index_cfg: IndexConfig
+) -> Choice needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock,
+    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+} fails { ResolveError } {
+    let local_file = if url.starts_with("file://") {
+        strip_file_url_prefix(url)
+    } else {
+        let dl_res: Result<str, str> = try {
+            let p = download_to_cache(url, expected_hashes, index_cfg.http)?
+            Result.Ok(p)
+        } catch {
+            HttpError { url: _, message } => Result.Err("failed downloading '$url': $message")
+        }
+        match move dl_res {
+            .Ok(p) => p
+            .Err(msg) => fail ResolveError { message: msg }
+        }
+    }
+
+    let meta = inspect_local_metadata(local_file)?
+    let fname = url_filename(url)
+    let name = if !meta.name.is_empty() {
+        meta.name.clone()
+    } else if !name_hint.is_empty() {
+        name_hint.clone()
+    } else if parse_wheel_filename(fname) is .Some(wf) {
+        wf.distribution
+    } else if parse_sdist_filename(fname) is .Some(sf) {
+        sf.distribution
+    } else {
+        fname
+    }
+    let norm = normalize_name(name)
+    let ver_str = if !meta.version.is_empty() { meta.version.clone() } else { "0.0.0" }
+    let ver = parse_version_or_zero(ver_str)
+
+    let extras: Vec<str> = []
+    merge_extras_into(mut extras, extra_hints)
+
+    let reqs: Vec<str> = []
+    for r in meta.requires_dist {
+        reqs.push(r.clone())
+    }
+
+    let frag_hash_str = match url_fragment_hash(url) {
+        .Some((alg, hex)) => "$alg=$hex"
+        .None => ""
+    }
+    let durl = DirectUrl {
+        url: strip_url_fragment(url)
+        editable: false
+        archive_hash: frag_hash_str
+    }
+
+    Choice {
+        name
+        normalized_name: norm
+        version: ver
+        version_str: ver_str
+        candidate: .None
+        extras
+        requested: true
+        already_installed: false
+        direct_url: .Some(durl)
+        editable_path: .None
+        local_path: .Some(local_file)
+        requires_dist: reqs
+        deps: []
+    }
+}
+
+/// Cached Simple API / find-links candidate lookup.
+priv fn get_candidates_cached(
+    pkg_norm: str,
+    index_cfg: IndexConfig,
+    mut cache: ResolverCache
+) -> Vec<DistCandidate> needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock,
+    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+} {
+    if cache.candidates.get_view(pkg_norm) is .Some(existing) {
+        let copy: Vec<DistCandidate> = Vec.with_capacity<DistCandidate>(existing.len())
+        for i in 0..existing.len() {
+            copy.push(existing[i].clone())
+        }
+        return copy
+    }
+
+    let fetched: Result<Vec<DistCandidate>, str> = try {
+        let cs = fetch_package_candidates(pkg_norm, index_cfg)?
+        Result.Ok(cs)
+    } catch {
+        HttpError { url: _, message } => Result.Err("failed fetching index candidates for '$pkg_norm': $message")
+    }
+
+    match move fetched {
+        .Ok(cs) => {
+            let copy: Vec<DistCandidate> = Vec.with_capacity<DistCandidate>(cs.len())
+            for c in cs {
+                copy.push(c.clone())
+            }
+            cache.candidates.insert(pkg_norm.clone(), cs)
+            copy
+        }
+        .Err(msg) => {
+            if cache.last_conflict.is_empty() {
+                cache.last_conflict = msg
+            }
+            let empty: Vec<DistCandidate> = []
+            cache.candidates.insert(pkg_norm.clone(), empty)
+            []
+        }
+    }
+}
+
+/// Cached distribution metadata fetch: tries PEP 658 + wheel `fetch_candidate_metadata` first,
+/// then falls back to local file or `download_to_cache` + `read_wheel_metadata` / `extract_sdist_metadata`.
+priv fn get_candidate_metadata_cached(
+    cand: DistCandidate,
+    expected_hashes: [(str, str)],
+    index_cfg: IndexConfig,
+    mut cache: ResolverCache
+) -> Option<DistMetadata> needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock,
+    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+} {
+    let key = strip_url_fragment(cand.url)
+    if cache.metadata.get_view(key) is .Some(existing) {
+        return .Some(existing.to_owned())
+    }
+
+    // Fast path: PEP 658 core metadata (and wheel METADATA) via index.blood
+    if fetch_candidate_metadata(cand, index_cfg) is .Some(meta) {
+        cache.metadata.insert(key, meta.clone())
+        return .Some(meta)
+    }
+
+    // Fallback (sdist or local archive): use local_path or download to cache and extract metadata
+    let local_path = match cand.local_path {
+        .Some(lp) => lp.clone()
+        .None => {
+            let eff_hashes: Vec<(str, str)> = []
+            for i in 0..expected_hashes.len() {
+                eff_hashes.push((expected_hashes[i].0.clone(), expected_hashes[i].1.clone()))
+            }
+            if eff_hashes.len() == 0 {
+                for i in 0..cand.hashes.len() {
+                    eff_hashes.push((cand.hashes[i].0.clone(), cand.hashes[i].1.clone()))
+                }
+            }
+            let dl_res: Result<str, str> = try {
+                let p = download_to_cache(cand.url, eff_hashes.view_of(), index_cfg.http)?
+                Result.Ok(p)
+            } catch {
+                HttpError { url: _, message } => Result.Err("failed downloading '${cand.filename}': $message")
+            }
+            match move dl_res {
+                .Ok(p) => p
+                .Err(msg) => {
+                    cache.last_conflict = msg
+                    return .None
+                }
+            }
+        }
+    }
+
+    let meta_res = try inspect_local_metadata(local_path)
+    match move meta_res {
+        .Ok(meta) => {
+            cache.metadata.insert(key, meta.clone())
+            .Some(meta)
+        }
+        .Err(e) => {
+            cache.last_conflict = e.message
+            .None
+        }
+    }
+}
+
+priv fn lookup_hashes_for(pkg_norm: str, hash_map: Map<str, Vec<(str, str)>>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if hash_map.get_view(pkg_norm) is .Some(hs) {
+        for i in 0..hs.len() {
+            out.push((hs[i].0.clone(), hs[i].1.clone()))
+        }
+    }
+    out
+}
+
+priv fn effective_spec_for(
+    pkg_norm: str,
+    base_spec: SpecifierSet,
+    constraint_map: Map<str, SpecifierSet>
+) -> SpecifierSet {
+    if constraint_map.get_view(pkg_norm) is .Some(c_spec) {
+        SpecifierSet.merge(base_spec, c_spec)
+    } else {
+        base_spec.clone()
+    }
+}
+
+/// Add or merge a `Requirement` into `state.reqs` (and `state.order`).
+priv fn add_req_to_state(
+    mut state: SearchState,
+    req: Requirement,
+    requested: bool,
+    pinned: Option<Choice>
+) {
+    let norm = req.normalized_name.clone()
+    let pinned_copy: Option<Choice> = match pinned {
+        .Some(p) => .Some(clone_choice(p))
+        .None => .None
+    }
+    if state.reqs.get_view(norm) is .Some(existing) {
+        let updated = clone_req_constraint(existing)
+        updated.spec = SpecifierSet.merge(updated.spec, req.specifiers)
+        merge_extras_into(mut updated.extras, req.extras.view_of())
+        if requested {
+            updated.requested = true
+        }
+        if updated.pinned.is_none() {
+            updated.pinned = pinned_copy
+        }
+        state.reqs.insert(norm, updated)
+    } else {
+        let extras: Vec<str> = []
+        merge_extras_into(mut extras, req.extras.view_of())
+        state.reqs.insert(norm.clone(), ReqConstraint {
+            name: req.name.clone()
+            normalized_name: norm.clone()
+            spec: req.specifiers.clone()
+            extras
+            requested
+            pinned: pinned_copy
+        })
+        state.order.push(norm)
+    }
+}
+
+/// Evaluate `Requires-Dist` entries of a chosen package against `env.marker_env` and active `extras`,
+/// adding matching dependencies into `state.reqs` and recording their normalized names in `deps_out`.
+priv fn expand_choice_requires_dist(
+    mut state: SearchState,
+    pkg_norm: str,
+    requires_dist: [str],
+    active_extras: [str],
+    mut deps_out: Vec<str>,
+    env: PythonEnv,
+    index_cfg: IndexConfig,
+    hash_map: Map<str, Vec<(str, str)>>,
+    opts: ResolveOptions
+) needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock,
+    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+} {
+    if opts.no_deps {
+        return
+    }
+    for raw_req in requires_dist {
+        let parsed = (try parse_requirement(raw_req)).ok()
+        let .Some(req) = parsed else { continue }
+
+        if req.marker is .Some(m) {
+            if !eval_marker_with_extras(m, env.marker_env, active_extras) {
+                continue
+            }
+        }
+
+        let dep_norm = req.normalized_name.clone()
+        if dep_norm != pkg_norm {
+            vec_push_unique_str(mut deps_out, dep_norm.clone())
+        }
+
+        let pinned: Option<Choice> = match req.url {
+            .Some(u) => {
+                let hs = lookup_hashes_for(dep_norm, hash_map)
+                let built = try build_direct_url_choice(u, req.name, req.extras.view_of(), hs.view_of(), index_cfg)
+                match move built {
+                    .Ok(ch) => .Some(ch)
+                    .Err(_) => .None
+                }
+            }
+            .None => .None
+        }
+
+        add_req_to_state(mut state, req, false, pinned)
+    }
+}
+
+/// Verify all currently chosen packages still satisfy all accumulated requirements and constraints,
+/// and propagate newly requested extras on already-chosen packages.
+priv fn check_and_propagate_state(
+    mut state: SearchState,
+    constraint_map: Map<str, SpecifierSet>,
+    env: PythonEnv,
+    index_cfg: IndexConfig,
+    hash_map: Map<str, Vec<(str, str)>>,
+    opts: ResolveOptions,
+    mut cache: ResolverCache
+) -> bool needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock,
+    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+} {
+    loop {
+        let changed = false
+        let keys_snapshot: Vec<str> = Vec.with_capacity<str>(state.order.len())
+        for k in state.order {
+            keys_snapshot.push(k.clone())
+        }
+
+        for pkg in keys_snapshot {
+            let has_chosen = state.chosen.contains(pkg)
+            let has_req = state.reqs.contains(pkg)
+            if !has_chosen || !has_req {
+                continue
+            }
+
+            let ch = match state.chosen.get_view(pkg) {
+                .Some(v) => clone_choice(v)
+                .None => continue
+            }
+            let rc = match state.reqs.get_view(pkg) {
+                .Some(v) => clone_req_constraint(v)
+                .None => continue
+            }
+
+            // Check specifier + global constraints against the chosen version
+            let eff_spec = effective_spec_for(pkg, rc.spec, constraint_map)
+            if !eff_spec.contains(ch.version, opts.include_prereleases) {
+                cache.last_conflict = "Conflict for ${rc.name}: chosen version ${ch.version_str} does not satisfy ${eff_spec.to_str()}"
+                return false
+            }
+
+            // Propagate requested flag and newly activated extras
+            let updated_ch = clone_choice(ch)
+            let ch_changed = false
+            if rc.requested && !updated_ch.requested {
+                updated_ch.requested = true
+                ch_changed = true
+            }
+            if merge_extras_into(mut updated_ch.extras, rc.extras.view_of()) {
+                ch_changed = true
+                expand_choice_requires_dist(
+                    mut state,
+                    pkg,
+                    updated_ch.requires_dist.view_of(),
+                    updated_ch.extras.view_of(),
+                    mut updated_ch.deps,
+                    env,
+                    index_cfg,
+                    hash_map,
+                    opts
+                )
+            }
+            if ch_changed {
+                state.chosen.insert(pkg.clone(), updated_ch)
+                changed = true
+            }
+        }
+
+        if !changed {
+            return true
+        }
+    }
+}
+
+/// Choose the next unresolved package using a most-constrained-first heuristic:
+/// 1. Pinned packages (local/editable/direct URL) first
+/// 2. Packages with exact `==` pins
+/// 3. Packages with non-empty specifiers
+/// 4. Remaining unresolved packages in deterministic discovery order
+priv fn pick_next_unresolved(
+    state: SearchState,
+    constraint_map: Map<str, SpecifierSet>
+) -> Option<str> {
+    let best_pkg: Option<str> = .None
+    let best_score: u64 = 100u64
+
+    for pkg in state.order {
+        if state.chosen.contains(pkg) {
+            continue
+        }
+        let .Some(rc) = state.reqs.get_view(pkg) else { continue }
+        let score: u64 = 30u64
+        if rc.pinned.is_some() {
+            score = 0u64
+        } else {
+            let eff = effective_spec_for(pkg, rc.spec, constraint_map)
+            let has_exact = false
+            for sp in eff.specs {
+                if (sp.op is .Equal && !sp.wildcard) || sp.op is .Arbitrary {
+                    has_exact = true
+                    break
+                }
+            }
+            if has_exact {
+                score = 10u64
+            } else if !eff.is_empty() {
+                score = 20u64
+            }
+        }
+        if score < best_score {
+            best_score = score
+            best_pkg = .Some(pkg.clone())
+            if score == 0u64 {
+                break
+            }
+        }
+    }
+    best_pkg
+}
+
+/// Apply `choice` for `pkg_norm` onto a cloned copy of `base_state` and recurse.
+priv fn try_assign_and_solve(
+    base_state: SearchState,
+    pkg_norm: str,
+    choice_in: Choice,
+    installed_map: Map<str, InstalledDist>,
+    constraint_map: Map<str, SpecifierSet>,
+    hash_map: Map<str, Vec<(str, str)>>,
+    env: PythonEnv,
+    index_cfg: IndexConfig,
+    opts: ResolveOptions,
+    mut cache: ResolverCache
+) -> Option<SearchState> needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock,
+    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+} {
+    let next_state = clone_search_state(base_state)
+    let ch = clone_choice(choice_in)
+
+    if next_state.reqs.get_view(pkg_norm) is .Some(rc) {
+        merge_extras_into(mut ch.extras, rc.extras.view_of())
+        if rc.requested {
+            ch.requested = true
+        }
+    }
+
+    expand_choice_requires_dist(
+        mut next_state,
+        pkg_norm,
+        ch.requires_dist.view_of(),
+        ch.extras.view_of(),
+        mut ch.deps,
+        env,
+        index_cfg,
+        hash_map,
+        opts
+    )
+
+    next_state.chosen.insert(pkg_norm.clone(), ch)
+
+    solve_backtrack(
+        move next_state,
+        installed_map,
+        constraint_map,
+        hash_map,
+        env,
+        index_cfg,
+        opts,
+        mut cache
+    )
+}
+
+priv fn make_installed_choice(inst: InstalledDist, ver: Version, requested: bool) -> Choice {
+    let reqs: Vec<str> = []
+    for r in inst.metadata.requires_dist {
+        reqs.push(r.clone())
+    }
+    Choice {
+        name: inst.name.clone()
+        normalized_name: inst.normalized_name.clone()
+        version: ver.clone()
+        version_str: inst.version.clone()
+        candidate: .None
+        extras: []
+        requested
+        already_installed: true
+        direct_url: match inst.direct_url { .Some(d) => .Some(d.clone()), .None => .None }
+        editable_path: match inst.editable_location { .Some(p) => .Some(p.clone()), .None => .None }
+        local_path: .None
+        requires_dist: reqs
+        deps: []
+    }
+}
+
+/// Core backtracking dependency solver with in-memory candidate & metadata caching.
+priv fn solve_backtrack(
+    move state_in: SearchState,
+    installed_map: Map<str, InstalledDist>,
+    constraint_map: Map<str, SpecifierSet>,
+    hash_map: Map<str, Vec<(str, str)>>,
+    env: PythonEnv,
+    index_cfg: IndexConfig,
+    opts: ResolveOptions,
+    mut cache: ResolverCache
+) -> Option<SearchState> needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock,
+    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+} {
+    let state = state_in
+    // 1. Validate consistency & propagate newly added extras on chosen packages
+    if !check_and_propagate_state(mut state, constraint_map, env, index_cfg, hash_map, opts, mut cache) {
+        return .None
+    }
+
+    // 2. Pick next unresolved package; if none remain, we have a complete valid solution!
+    let .Some(pkg_norm) = pick_next_unresolved(state, constraint_map) else {
+        return .Some(state)
+    }
+
+    cache.backtrack_steps += 1
+    if cache.backtrack_steps > MAX_BACKTRACK_STEPS {
+        cache.last_conflict = "ResolutionTooDeep: exceeded maximum backtracking steps ($MAX_BACKTRACK_STEPS) while resolving '$pkg_norm'"
+        return .None
+    }
+
+    let rc = match state.reqs.get_view(pkg_norm) {
+        .Some(v) => clone_req_constraint(v)
+        .None => return .None
+    }
+    let eff_spec = effective_spec_for(pkg_norm, rc.spec, constraint_map)
+
+    // 3. Pinned requirement (local wheel/sdist/dir, editable, or direct URL)
+    if rc.pinned is .Some(pin_choice) {
+        if !eff_spec.contains(pin_choice.version, opts.include_prereleases) {
+            cache.last_conflict = "Pinned requirement ${pin_choice.name} (${pin_choice.version_str}) does not satisfy ${eff_spec.to_str()}"
+            return .None
+        }
+        return try_assign_and_solve(
+            state,
+            pkg_norm,
+            pin_choice,
+            installed_map,
+            constraint_map,
+            hash_map,
+            env,
+            index_cfg,
+            opts,
+            mut cache
+        )
+    }
+
+    // 4. Check if an already-installed distribution satisfies constraints under the upgrade strategy
+    let installed_opt: Option<(InstalledDist, Version)> = match installed_map.get_view(pkg_norm) {
+        .Some(inst) => match installed_dist_version(inst) {
+            .Some(iv) => .Some((inst.to_owned(), iv))
+            .None => .None
+        }
+        .None => .None
+    }
+
+    let tried_installed_canonical = ""
+    if !opts.ignore_installed && !opts.force_reinstall {
+        if installed_opt is .Some((inst, iv)) {
+            let prefer_installed = if !opts.upgrade {
+                true
+            } else if !opts.eager_upgrade {
+                // `--upgrade-strategy=only-if-needed`: keep already-installed non-root deps if compatible
+                !rc.requested
+            } else {
+                // `--upgrade-strategy=eager`: always query index for latest compatible version
+                false
+            }
+
+            if prefer_installed && eff_spec.contains(iv, opts.include_prereleases) {
+                tried_installed_canonical = iv.canonical()
+                let inst_choice = make_installed_choice(inst, iv, rc.requested)
+                if try_assign_and_solve(
+                    state,
+                    pkg_norm,
+                    inst_choice,
+                    installed_map,
+                    constraint_map,
+                    hash_map,
+                    env,
+                    index_cfg,
+                    opts,
+                    mut cache
+                ) is .Some(solved) {
+                    return .Some(solved)
+                }
+            }
+        }
+    }
+
+    // 5. Fetch & rank index candidates (cached in memory for instant backtracking)
+    let raw_cands = get_candidates_cached(pkg_norm, index_cfg, mut cache)
+    let ranked_cands = filter_and_rank_candidates(raw_cands.view_of(), eff_spec, env, opts)
+
+    if ranked_cands.len() == 0 {
+        let spec_disp = eff_spec.to_str()
+        if spec_disp.is_empty() {
+            cache.last_conflict = "Could not find a version that satisfies the requirement ${rc.name} (no matching distribution found)"
+        } else {
+            cache.last_conflict = "Could not find a version that satisfies the requirement ${rc.name}$spec_disp (no matching distribution found)"
+        }
+        return .None
+    }
+
+    let pkg_hashes = lookup_hashes_for(pkg_norm, hash_map)
+    if opts.require_hashes && pkg_hashes.len() == 0 {
+        // Still allow if already installed and identical version is chosen below
+        let can_match_installed = !opts.ignore_installed && !opts.force_reinstall && installed_opt.is_some()
+        if !can_match_installed {
+            cache.last_conflict = "Hashes are required in --require-hashes mode, but they are missing for '${rc.name}'"
+            return .None
+        }
+    }
+
+    let tried_versions: Set<str> = Set.new()
+    if !tried_installed_canonical.is_empty() {
+        tried_versions.insert(tried_installed_canonical)
+    }
+
+    for cand in ranked_cands {
+        let vkey = cand.version.canonical()
+        if tried_versions.contains(vkey) {
+            continue
+        }
+
+        // If the best ranked index version equals the already-installed version and we are not forcing reinstall,
+        // mark it as already_installed to avoid unnecessary download/reinstall (exact pip `--upgrade` behavior).
+        if !opts.ignore_installed && !opts.force_reinstall {
+            if installed_opt is .Some((inst, iv)) {
+                if cmp_version(cand.version, iv) is .Equal {
+                    tried_versions.insert(vkey)
+                    let inst_choice = make_installed_choice(inst, iv, rc.requested)
+                    if try_assign_and_solve(
+                        state,
+                        pkg_norm,
+                        inst_choice,
+                        installed_map,
+                        constraint_map,
+                        hash_map,
+                        env,
+                        index_cfg,
+                        opts,
+                        mut cache
+                    ) is .Some(solved) {
+                        return .Some(solved)
+                    }
+                    continue
+                }
+            }
+        }
+
+        if opts.require_hashes && pkg_hashes.len() == 0 {
+            cache.last_conflict = "Hashes are required in --require-hashes mode, but they are missing for '${rc.name}'"
+            continue
+        }
+
+        let meta_opt = get_candidate_metadata_cached(cand, pkg_hashes.view_of(), index_cfg, mut cache)
+        let .Some(meta) = meta_opt else {
+            // Do not mark vkey tried yet so another build/sdist for the same version can be tried
+            continue
+        }
+
+        tried_versions.insert(vkey)
+
+        let reqs: Vec<str> = []
+        for r in meta.requires_dist {
+            reqs.push(r.clone())
+        }
+        let disp_name = if !meta.name.is_empty() { meta.name.clone() } else { cand.name.clone() }
+        let choice = Choice {
+            name: disp_name
+            normalized_name: pkg_norm.clone()
+            version: cand.version.clone()
+            version_str: cand.version_str.clone()
+            candidate: .Some(cand.clone())
+            extras: []
+            requested: rc.requested
+            already_installed: false
+            direct_url: .None
+            editable_path: .None
+            local_path: .None
+            requires_dist: reqs
+            deps: []
+        }
+
+        if try_assign_and_solve(
+            state,
+            pkg_norm,
+            choice,
+            installed_map,
+            constraint_map,
+            hash_map,
+            env,
+            index_cfg,
+            opts,
+            mut cache
+        ) is .Some(solved) {
+            return .Some(solved)
+        }
+    }
+
+    .None
+}
+
+// ============================================================================
+// Topological Sort (Dependencies Before Dependents)
+// ============================================================================
+
+priv fn choice_to_resolved(c: Choice) -> ResolvedPackage {
+    let extras: Vec<str> = []
+    for e in c.extras { extras.push(e.clone()) }
+    let reqs: Vec<str> = []
+    for r in c.requires_dist { reqs.push(r.clone()) }
+    ResolvedPackage {
+        name: c.name.clone()
+        normalized_name: c.normalized_name.clone()
+        version: c.version.clone()
+        version_str: c.version_str.clone()
+        candidate: match c.candidate { .Some(v) => .Some(v.clone()), .None => .None }
+        extras
+        requested: c.requested
+        already_installed: c.already_installed
+        direct_url: match c.direct_url { .Some(v) => .Some(v.clone()), .None => .None }
+        editable_path: match c.editable_path { .Some(v) => .Some(v.clone()), .None => .None }
+        local_path: match c.local_path { .Some(v) => .Some(v.clone()), .None => .None }
+        requires_dist: reqs
+    }
+}
+
+priv fn topo_visit(
+    pkg: str,
+    chosen: Map<str, Choice>,
+    mut visited: Set<str>,
+    mut visiting: Set<str>,
+    mut out: Vec<ResolvedPackage>
+) {
+    if visited.contains(pkg) || visiting.contains(pkg) {
+        return
+    }
+    let .Some(ch_view) = chosen.get_view(pkg) else {
+        return
+    }
+    let ch = clone_choice(ch_view)
+    visiting.insert(pkg.clone())
+    for dep in ch.deps {
+        topo_visit(dep, chosen, mut visited, mut visiting, mut out)
+    }
+    visiting.remove(pkg)
+    visited.insert(pkg.clone())
+    out.push(choice_to_resolved(ch))
+}
+
+priv fn topological_sort_choices(state: SearchState) -> Vec<ResolvedPackage> {
+    let visited: Set<str> = Set.new()
+    let visiting: Set<str> = Set.new()
+    let out: Vec<ResolvedPackage> = Vec.with_capacity<ResolvedPackage>(state.chosen.len())
+
+    for pkg in state.order {
+        topo_visit(pkg, state.chosen, mut visited, mut visiting, mut out)
+    }
+    // Emit any remaining chosen packages defensively
+    let all_keys = state.chosen.keys_view()
+    for i in 0..all_keys.len() {
+        topo_visit(all_keys[i], state.chosen, mut visited, mut visiting, mut out)
+    }
+    out
+}
+
+// ============================================================================
+// Public Entry Point: resolve_dependencies
+// ============================================================================
+
+/// Resolve a complete, consistent dependency graph for `root_items` using backtracking,
+/// respecting installed packages, upgrade strategy, environment markers, extras,
+/// PEP 592 yanked rules, `--constraints`, `--no-binary`/`--only-binary`, and `--require-hashes`.
+pub fn resolve_dependencies(
+    root_items: [ParsedReqItem],
+    env: PythonEnv,
+    installed: [InstalledDist],
+    index_cfg: IndexConfig,
+    opts: ResolveOptions
+) -> Vec<ResolvedPackage> needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock,
+    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+} fails { ResolveError } {
+    // Index installed distributions by normalized package name
+    let installed_map: Map<str, InstalledDist> = Map.new()
+    for dist in installed {
+        let norm = normalize_name(dist.normalized_name)
+        if !installed_map.contains(norm) {
+            installed_map.insert(norm, dist.clone())
+        }
+    }
+
+    // Build active constraint map from `--constraints` (`-c`), filtering by environment markers
+    let constraint_map: Map<str, SpecifierSet> = Map.new()
+    for c in opts.constraints {
+        if c.marker is .Some(m) {
+            if !eval_marker(m, env.marker_env, "") {
+                continue
+            }
+        }
+        let norm = c.normalized_name.clone()
+        if constraint_map.get_view(norm) is .Some(prev) {
+            let merged = SpecifierSet.merge(prev, c.specifiers)
+            constraint_map.insert(norm, merged)
+        } else {
+            constraint_map.insert(norm, c.specifiers.clone())
+        }
+    }
+
+    // Build effective required hashes map from opts.required_hashes + per-item `--hash` entries
+    let hash_map: Map<str, Vec<(str, str)>> = Map.new()
+    let opt_hkeys = opts.required_hashes.keys_view()
+    for i in 0..opt_hkeys.len() {
+        let k = normalize_name(opt_hkeys[i])
+        if opts.required_hashes.get_view(opt_hkeys[i]) is .Some(hs) {
+            let copy: Vec<(str, str)> = []
+            for j in 0..hs.len() {
+                copy.push((hs[j].0.clone(), hs[j].1.clone()))
+            }
+            hash_map.insert(k, copy)
+        }
+    }
+
+    // Build effective ResolveOptions carrying merged required_hashes for candidate pre-filtering
+    let init_state = SearchState {
+        reqs: Map.new()
+        chosen: Map.new()
+        order: []
+    }
+
+    for item in root_items {
+        match item.kind {
+            .Req(req) => {
+                if req.marker is .Some(m) {
+                    if !eval_marker(m, env.marker_env, "") {
+                        continue
+                    }
+                }
+                let norm = req.normalized_name.clone()
+                if item.hashes.len() > 0 {
+                    let merged_h = lookup_hashes_for(norm, hash_map)
+                    for h in item.hashes {
+                        merged_h.push((h.0.clone(), h.1.clone()))
+                    }
+                    hash_map.insert(norm.clone(), merged_h)
+                }
+
+                if req.url is .Some(u) {
+                    let hs = lookup_hashes_for(norm, hash_map)
+                    let pin = build_direct_url_choice(u, req.name, req.extras.view_of(), hs.view_of(), index_cfg)?
+                    add_req_to_state(mut init_state, req, true, .Some(pin))
+                } else {
+                    add_req_to_state(mut init_state, req, true, .None)
+                }
+            }
+            .Editable(path) => {
+                let empty_ex: Vec<str> = []
+                let pin = build_local_choice(path, true, empty_ex.view_of())?
+                if item.hashes.len() > 0 {
+                    let merged_h = lookup_hashes_for(pin.normalized_name, hash_map)
+                    for h in item.hashes {
+                        merged_h.push((h.0.clone(), h.1.clone()))
+                    }
+                    hash_map.insert(pin.normalized_name.clone(), merged_h)
+                }
+                let synth_req = Requirement {
+                    name: pin.name.clone()
+                    normalized_name: pin.normalized_name.clone()
+                    extras: pin.extras.clone()
+                    specifiers: SpecifierSet.empty()
+                }
+                add_req_to_state(mut init_state, synth_req, true, .Some(pin))
+            }
+            .LocalPath(path) => {
+                let empty_ex: Vec<str> = []
+                let pin = build_local_choice(path, false, empty_ex.view_of())?
+                if item.hashes.len() > 0 {
+                    let merged_h = lookup_hashes_for(pin.normalized_name, hash_map)
+                    for h in item.hashes {
+                        merged_h.push((h.0.clone(), h.1.clone()))
+                    }
+                    hash_map.insert(pin.normalized_name.clone(), merged_h)
+                }
+                let synth_req = Requirement {
+                    name: pin.name.clone()
+                    normalized_name: pin.normalized_name.clone()
+                    extras: pin.extras.clone()
+                    specifiers: SpecifierSet.empty()
+                }
+                add_req_to_state(mut init_state, synth_req, true, .Some(pin))
+            }
+            .DirectUrl(u) => {
+                let empty_ex: Vec<str> = []
+                let pin = build_direct_url_choice(u, "", empty_ex.view_of(), item.hashes.view_of(), index_cfg)?
+                if item.hashes.len() > 0 {
+                    let merged_h = lookup_hashes_for(pin.normalized_name, hash_map)
+                    for h in item.hashes {
+                        merged_h.push((h.0.clone(), h.1.clone()))
+                    }
+                    hash_map.insert(pin.normalized_name.clone(), merged_h)
+                }
+                let synth_req = Requirement {
+                    name: pin.name.clone()
+                    normalized_name: pin.normalized_name.clone()
+                    extras: pin.extras.clone()
+                    specifiers: SpecifierSet.empty()
+                }
+                add_req_to_state(mut init_state, synth_req, true, .Some(pin))
+            }
+        }
+    }
+
+    if init_state.order.len() == 0 {
+        return []
+    }
+
+    // Build effective ResolveOptions with merged required_hashes for filter_and_rank_candidates
+    let eff_opts_hashes: Map<str, Vec<(str, str)>> = Map.new()
+    let hkeys = hash_map.keys_view()
+    for i in 0..hkeys.len() {
+        let k = hkeys[i].clone()
+        if hash_map.get_view(k) is .Some(hs) {
+            let copy: Vec<(str, str)> = []
+            for j in 0..hs.len() {
+                copy.push((hs[j].0.clone(), hs[j].1.clone()))
+            }
+            eff_opts_hashes.insert(k, copy)
+        }
+    }
+    let eff_opts = ResolveOptions {
+        include_prereleases: opts.include_prereleases
+        no_deps: opts.no_deps
+        upgrade: opts.upgrade
+        eager_upgrade: opts.eager_upgrade
+        force_reinstall: opts.force_reinstall
+        ignore_installed: opts.ignore_installed
+        no_binary: opts.no_binary.clone()
+        only_binary: opts.only_binary.clone()
+        prefer_binary: opts.prefer_binary
+        require_hashes: opts.require_hashes
+        constraints: opts.constraints.clone()
+        required_hashes: eff_opts_hashes
+    }
+
+    let cache = ResolverCache {}
+    let solved_opt = solve_backtrack(
+        move init_state,
+        installed_map,
+        constraint_map,
+        hash_map,
+        env,
+        index_cfg,
+        eff_opts,
+        mut cache
+    )
+
+    let .Some(final_state) = move solved_opt else {
+        let msg = if !cache.last_conflict.is_empty() {
+            cache.last_conflict.clone()
+        } else {
+            "Could not resolve a compatible set of dependencies"
+        }
+        fail ResolveError { message: msg }
+    }
+
+    topological_sort_choices(final_state)
+}

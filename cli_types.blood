@@ -1,0 +1,56 @@
+namespace bpip
+
+pub const BPIP_VERSION: str = "26.1.2"
+
+@derive(Eq, Show)
+pub struct GlobalOpts {
+    pub python: Option<str> = .None
+    pub isolated: bool = false
+    pub require_virtualenv: bool = false
+    pub verbose: u64 = 0
+    pub quiet: u64 = 0
+    pub no_input: bool = false
+    pub no_color: bool = false
+    pub log_path: Option<str> = .None
+    pub proxy: str = ""
+    pub retries: u64 = 5
+    pub timeout_secs: u64 = 15
+    pub trusted_hosts: Vec<str> = []
+    pub cert: str = ""
+    pub client_cert: str = ""
+    pub cache_dir: str = ""
+    pub no_cache_dir: bool = false
+    pub disable_pip_version_check: bool = false
+    pub exists_action: str = ""
+    pub debug: bool = false
+}
+
+pub fn make_http_options(g: GlobalOpts, extra_trusted: [str]) -> HttpOptions needs { std.sys.Env } {
+    let cdir = if g.cache_dir.is_empty() { default_cache_dir() } else { g.cache_dir.clone() }
+    let trusted: Vec<str> = []
+    for h in g.trusted_hosts {
+        trusted.push(h.clone())
+    }
+    for h in extra_trusted {
+        trusted.push(h.clone())
+    }
+    HttpOptions {
+        timeout_secs: g.timeout_secs
+        retries: g.retries
+        cache_dir: cdir
+        no_cache: g.no_cache_dir
+        proxy: g.proxy.clone()
+        cert: g.cert.clone()
+        client_cert: g.client_cert.clone()
+        trusted_hosts: trusted
+        extra_headers: []
+    }
+}
+
+pub fn write_out_str(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(s)?
+}
+
+pub fn write_err_str(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}

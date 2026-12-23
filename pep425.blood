@@ -1,0 +1,181 @@
+namespace bpip
+
+@derive(Eq, Show)
+pub struct WheelTag {
+    pub interpreter: str
+    pub abi: str
+    pub platform: str
+}
+
+@derive(Eq, Show)
+pub struct WheelFilename {
+    pub distribution: str
+    pub normalized_name: str
+    pub version_str: str
+    pub version: Version
+    pub build_tag: str = ""
+    pub py_tags: Vec<str> = []
+    pub abi_tags: Vec<str> = []
+    pub plat_tags: Vec<str> = []
+    pub tags: Vec<WheelTag> = []
+}
+
+@derive(Eq, Show)
+pub struct SdistFilename {
+    pub distribution: str
+    pub normalized_name: str
+    pub version_str: str
+    pub version: Version
+    pub ext: str
+}
+
+pub fn WheelTag.to_str(t: WheelTag) -> str {
+    "${t.interpreter}-${t.abi}-${t.platform}"
+}
+
+pub fn parse_wheel_tag(s: str) -> Option<WheelTag> {
+    let parts = s.trim().split("-")
+    if parts.len() != 3 {
+        return .None
+    }
+    .Some(WheelTag {
+        interpreter: parts[0].clone()
+        abi: parts[1].clone()
+        platform: parts[2].clone()
+    })
+}
+
+/// Parse a PEP 427 wheel filename: `{dist}-{ver}(-{build})?-{py}-{abi}-{plat}.whl`.
+pub fn parse_wheel_filename(filename: str) -> Option<WheelFilename> {
+    if !filename.ends_with(".whl") {
+        return .None
+    }
+    let stem_view: view str = filename[0..filename.len() - 4]
+    let parts = stem_view.to_owned().split("-")
+    if parts.len() != 5 && parts.len() != 6 {
+        return .None
+    }
+    let dist = parts[0].clone()
+    let ver_str = parts[1].clone()
+    let ver = (try parse_version(ver_str)).ok()
+    let .Some(parsed_ver) = ver else { return .None }
+
+    let build_tag = ""
+    let tag_offset: u64 = 2
+    if parts.len() == 6 {
+        build_tag = parts[2].clone()
+        tag_offset = 3
+    }
+    let py_tags = parts[tag_offset].split(".")
+    let abi_tags = parts[tag_offset + 1].split(".")
+    let plat_tags = parts[tag_offset + 2].split(".")
+
+    let tags: Vec<WheelTag> = []
+    for py in py_tags {
+        for abi in abi_tags {
+            for plat in plat_tags {
+                tags.push(WheelTag {
+                    interpreter: py.clone()
+                    abi: abi.clone()
+                    platform: plat.clone()
+                })
+            }
+        }
+    }
+
+    .Some(WheelFilename {
+        distribution: dist.clone()
+        normalized_name: normalize_name(dist)
+        version_str: ver_str
+        version: parsed_ver
+        build_tag
+        py_tags
+        abi_tags
+        plat_tags
+        tags
+    })
+}
+
+/// Parse an sdist filename: `{dist}-{ver}.tar.gz` / `.zip` / `.tar.bz2` / `.tar.xz` / `.tgz`.
+pub fn parse_sdist_filename(filename: str) -> Option<SdistFilename> {
+    let ext = ""
+    if filename.ends_with(".tar.gz") {
+        ext = ".tar.gz"
+    } else if filename.ends_with(".zip") {
+        ext = ".zip"
+    } else if filename.ends_with(".tgz") {
+        ext = ".tgz"
+    } else if filename.ends_with(".tar.bz2") {
+        ext = ".tar.bz2"
+    } else if filename.ends_with(".tar.xz") {
+        ext = ".tar.xz"
+    } else {
+        return .None
+    }
+
+    let stem_view: view str = filename[0..filename.len() - ext.len()]
+    let stem = stem_view.to_owned()
+    // Split at last '-' where the right side parses as a PEP 440 version
+    let i = stem.len()
+    while i > 0 {
+        i -= 1
+        if stem.byte(i) == '-' {
+            let name_view: view str = stem[0..i]
+            let ver_view: view str = stem[i + 1..stem.len()]
+            if !name_view.is_empty() && !ver_view.is_empty() {
+                if (try parse_version(ver_view.to_owned())).ok() is .Some(ver) {
+                    let dist = name_view.to_owned()
+                    return .Some(SdistFilename {
+                        distribution: dist.clone()
+                        normalized_name: normalize_name(dist)
+                        version_str: ver_view.to_owned()
+                        version: ver
+                        ext
+                    })
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Return the best (lowest index) priority of a wheel's tags against the ordered `supported` tag list.
+pub fn best_tag_priority(wheel_tags: [WheelTag], supported: [WheelTag]) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..supported.len() {
+        let sup = supported[i]
+        for wt in wheel_tags {
+            if wt.interpreter == sup.interpreter && wt.abi == sup.abi && wt.platform == sup.platform {
+                return .Some(i)
+            }
+        }
+    }
+    best
+}
+
+/// Build an ordered lookup map from tag string `"py-abi-plat"` -> priority index for fast ranking.
+pub fn build_tag_rank_map(supported: [WheelTag]) -> Map<str, u64> {
+    let m: Map<str, u64> = Map.new()
+    for i in 0..supported.len() {
+        let key = supported[i].to_str()
+        if !m.contains(key) {
+            m.insert(key, i)
+        }
+    }
+    m
+}
+
+pub fn wheel_rank_in_map(wf: WheelFilename, rank_map: Map<str, u64>) -> Option<u64> {
+    let best: Option<u64> = .None
+    for wt in wf.tags {
+        let key = wt.to_str()
+        if rank_map.get_view(key) is .Some(idx) {
+            let rank: u64 = idx.to_owned()
+            match best {
+                .None => best = .Some(rank)
+                .Some(prev) => if rank < prev { best = .Some(rank) }
+            }
+        }
+    }
+    best
+}

@@ -1,0 +1,347 @@
+namespace bpip
+
+/// PEP 503 package name normalization: lowercase and replace runs of [-_.] with "-".
+pub fn normalize_name(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    let prev_dash = false
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '-' || b == '_' || b == '.' {
+            if !prev_dash {
+                out.push_byte('-')
+                prev_dash = true
+            }
+        } else {
+            prev_dash = false
+            if b >= 'A' && b <= 'Z' {
+                out.push_byte(b + 32)
+            } else {
+                out.push_byte(b)
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Normalize a name for wheel/dist-info filenames: lowercase and replace runs of [-_.] with "_".
+pub fn wheel_escaped_name(name: str) -> str {
+    let norm = normalize_name(name)
+    norm.replace("-", "_")
+}
+
+pub fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn to_ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn eq_ascii_icase(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32 } else { cb }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+pub fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+pub fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+pub fn is_ascii_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+pub fn cmp_ascii_lex(a: str, b: str) -> Ordering {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_len {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        if ca < cb {
+            return .Less
+        }
+        if ca > cb {
+            return .Greater
+        }
+    }
+    if a.len() < b.len() {
+        .Less
+    } else if a.len() > b.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+pub fn cmp_ascii_icase(a: str, b: str) -> Ordering {
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_len {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32 } else { cb }
+        if la < lb {
+            return .Less
+        }
+        if la > lb {
+            return .Greater
+        }
+    }
+    if a.len() < b.len() {
+        .Less
+    } else if a.len() > b.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+pub fn hex_encode(bytes: [u8]) -> str {
+    let lut = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        out.push_byte(lut.byte((b >> 4).to_u64()))
+        out.push_byte(lut.byte((b & 15).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    hex_encode(digest)
+}
+
+pub fn sha384_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha384(data)
+    hex_encode(digest)
+}
+
+pub fn sha512_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha512(data)
+    hex_encode(digest)
+}
+
+pub fn hash_hex(alg: str, data: [u8]) -> Option<str> {
+    let low = to_ascii_lower(alg)
+    if low == "sha256" {
+        .Some(sha256_hex(data))
+    } else if low == "sha384" {
+        .Some(sha384_hex(data))
+    } else if low == "sha512" {
+        .Some(sha512_hex(data))
+    } else {
+        .None
+    }
+}
+
+pub fn base64url_nopad(bytes: [u8]) -> str {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    let out = std.bytes.Bytes.with_capacity(((bytes.len() + 2) / 3) * 4)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b0 = bytes[i].to_u64()
+        let rem = bytes.len() - i
+        if rem >= 3 {
+            let b1 = bytes[i + 1].to_u64()
+            let b2 = bytes[i + 2].to_u64()
+            let n = (b0 << 16) | (b1 << 8) | b2
+            out.push_byte(alphabet.byte((n >> 18) & 63))
+            out.push_byte(alphabet.byte((n >> 12) & 63))
+            out.push_byte(alphabet.byte((n >> 6) & 63))
+            out.push_byte(alphabet.byte(n & 63))
+            i += 3
+        } else if rem == 2 {
+            let b1 = bytes[i + 1].to_u64()
+            let n = (b0 << 16) | (b1 << 8)
+            out.push_byte(alphabet.byte((n >> 18) & 63))
+            out.push_byte(alphabet.byte((n >> 12) & 63))
+            out.push_byte(alphabet.byte((n >> 6) & 63))
+            i += 2
+        } else {
+            let n = b0 << 16
+            out.push_byte(alphabet.byte((n >> 18) & 63))
+            out.push_byte(alphabet.byte((n >> 12) & 63))
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// PEP 376 RECORD hash format: `sha256=<urlsafe-base64-nopad>`.
+pub fn record_sha256(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    let b64 = base64url_nopad(digest)
+    "sha256=$b64"
+}
+
+/// Decode percent-encoded bytes in a URL path segment.
+pub fn url_percent_decode(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '%' && i + 2 < s.len() {
+            let h1 = hex_val(s.byte(i + 1))
+            let h2 = hex_val(s.byte(i + 2))
+            if h1 is .Some(v1) && h2 is .Some(v2) {
+                out.push_byte((v1 << 4) | v2)
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+/// Sort a Vec<str> in-place using ASCII lexicographical order (insertion/merge-free quicksort-safe shellsort).
+pub fn sort_strs(mut xs: Vec<str>) {
+    let n = xs.len()
+    if n <= 1 {
+        return
+    }
+    let gap = n / 2
+    while gap > 0 {
+        for i in gap..n {
+            let j = i
+            while j >= gap {
+                let cmp = cmp_ascii_lex(xs[j - gap], xs[j])
+                if cmp is .Greater {
+                    let tmp = xs[j].clone()
+                    xs[j] = xs[j - gap].clone()
+                    xs[j - gap] = tmp
+                    j -= gap
+                } else {
+                    break
+                }
+            }
+        }
+        gap /= 2
+    }
+}
+
+/// Sort a Vec<str> in-place case-insensitively (for pip list / freeze / show).
+pub fn sort_strs_icase(mut xs: Vec<str>) {
+    let n = xs.len()
+    if n <= 1 {
+        return
+    }
+    let gap = n / 2
+    while gap > 0 {
+        for i in gap..n {
+            let j = i
+            while j >= gap {
+                let cmp = cmp_ascii_icase(xs[j - gap], xs[j])
+                if cmp is .Greater {
+                    let tmp = xs[j].clone()
+                    xs[j] = xs[j - gap].clone()
+                    xs[j - gap] = tmp
+                    j -= gap
+                } else {
+                    break
+                }
+            }
+        }
+        gap /= 2
+    }
+}
+
+/// Strip `#fragment` and `?query` from a URL and extract the last path segment.
+pub fn url_filename(url: str) -> str {
+    let end = url.len()
+    if (try url.find("#")).ok() is .Some(idx) && idx < end {
+        end = idx
+    }
+    if (try url.find("?")).ok() is .Some(idx) && idx < end {
+        end = idx
+    }
+    let base: view str = url[0..end]
+    let last_slash: Option<u64> = .None
+    for i in 0..base.len() {
+        if base.byte(i) == '/' {
+            last_slash = .Some(i)
+        }
+    }
+    match last_slash {
+        .Some(pos) => {
+            let seg: view str = base[pos + 1..base.len()]
+            url_percent_decode(seg.to_owned())
+        }
+        .None => url_percent_decode(base.to_owned())
+    }
+}
+
+/// Extract `#alg=hex` fragment hash from a PEP 503 link URL if present.
+pub fn url_fragment_hash(url: str) -> Option<(str, str)> {
+    let hash_pos = (try url.find("#")).ok()
+    let .Some(idx) = hash_pos else { return .None }
+    let frag: view str = url[idx + 1..url.len()]
+    let eq_pos = (try frag.find("=")).ok()
+    let .Some(eq) = eq_pos else { return .None }
+    let alg: view str = frag[0..eq]
+    let val: view str = frag[eq + 1..frag.len()]
+    if alg.is_empty() || val.is_empty() {
+        return .None
+    }
+    .Some((to_ascii_lower(alg.to_owned()), to_ascii_lower(val.to_owned())))
+}
+
+/// Strip `#fragment` from a URL.
+pub fn strip_url_fragment(url: str) -> str {
+    match (try url.find("#")).ok() {
+        .Some(idx) => {
+            let head: view str = url[0..idx]
+            head.to_owned()
+        }
+        .None => url.clone()
+    }
+}

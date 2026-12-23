@@ -1,0 +1,1887 @@
+namespace bpip
+
+/// Parsed command-line options shared across `pip install`, `pip download`, and `pip wheel`.
+@derive(Eq, Show)
+priv struct InstallCmdOpts {
+    pub req_args: Vec<str> = []
+    pub req_files: Vec<str> = []
+    pub constraint_files: Vec<str> = []
+    pub editables: Vec<str> = []
+    pub target: Option<str> = .None
+    pub prefix: Option<str> = .None
+    pub root: Option<str> = .None
+    pub user: bool = false
+    pub upgrade: bool = false
+    pub upgrade_strategy: str = "only-if-needed"
+    pub force_reinstall: bool = false
+    pub ignore_installed: bool = false
+    pub no_deps: bool = false
+    pub pre: bool = false
+    pub dry_run: bool = false
+    pub report_path: Option<str> = .None
+    pub compile_pyc: bool = true
+    pub no_compile: bool = false
+    pub break_system_packages: bool = false
+    pub no_build_isolation: bool = false
+    pub index_url: Option<str> = .None
+    pub extra_index_urls: Vec<str> = []
+    pub no_index: bool = false
+    pub find_links: Vec<str> = []
+    pub no_binary: Vec<str> = []
+    pub only_binary: Vec<str> = []
+    pub prefer_binary: bool = false
+    pub require_hashes: bool = false
+    pub platforms: Vec<str> = []
+    pub python_version: Option<str> = .None
+    pub implementation: Option<str> = .None
+    pub abis: Vec<str> = []
+    pub dest_dir: str = "."
+    pub wheel_dir: str = "."
+    pub no_warn_script_location: bool = false
+    pub no_warn_conflicts: bool = false
+    pub root_user_action: str = "warn"
+    pub check_build_dependencies: bool = false
+    pub ignore_requires_python: bool = false
+    pub no_clean: bool = false
+    pub config_settings: Vec<str> = []
+    pub trusted_hosts: Vec<str> = []
+    pub show_help: bool = false
+}
+
+/// Target installation scheme paths computed from env + `--target` / `--user` / `--prefix` / `--root`.
+priv struct CmdInstallScheme {
+    pub purelib: str
+    pub platlib: str
+    pub scripts: str
+    pub headers: str
+    pub data: str
+    pub scan_dirs: Vec<str>
+}
+
+priv fn install_env_truthy(val: str) -> bool {
+    let low = to_ascii_lower(val.trim())
+    low == "1" || low == "true" || low == "yes" || low == "on"
+}
+
+priv fn split_opt_eq(arg: str) -> Option<(str, str)> {
+    let eq = (try arg.find("=")).ok()
+    let .Some(idx) = eq else { return .None }
+    let k: view str = arg[0..idx]
+    let v: view str = arg[idx + 1..arg.len()]
+    .Some((k.to_owned(), v.to_owned()))
+}
+
+priv fn push_csv_values(mut dst: Vec<str>, raw: str) {
+    for part in raw.split(",") {
+        let t = part.trim()
+        if !t.is_empty() {
+            dst.push(t)
+        }
+    }
+}
+
+priv fn push_ws_values(mut dst: Vec<str>, raw: str) {
+    for tok in raw.split(" ") {
+        let t = tok.trim()
+        if !t.is_empty() {
+            dst.push(t)
+        }
+    }
+}
+
+priv fn print_install_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = """
+Usage:   
+  pip install [options] <requirement specifier> [package-index-options] ...
+  pip install [options] -r <requirements file> [package-index-options] ...
+  pip install [options] [-e] <vcs project url> ...
+  pip install [options] [-e] <local project path> ...
+  pip install [options] <archive url/path> ...
+
+Install Options:
+  -r, --requirement <file>    Install from the given requirements file.
+  -c, --constraint <file>     Constrain versions using the given constraints file.
+  --no-deps                   Don't install package dependencies.
+  --pre                       Include pre-release and development versions.
+  -e, --editable <path/url>   Install a project in editable mode from a local project path or a VCS url.
+  -t, --target <dir>          Install packages into <dir>.
+  --platform <platform>       Only use wheels compatible with <platform>.
+  --python-version <ver>      The Python interpreter version to use for wheel and Requires-Python checks.
+  --implementation <impl>     Only use wheels compatible with Python implementation <impl>.
+  --abi <abi>                 Only use wheels compatible with Python abi <abi>.
+  --user                      Install to the Python user install directory for your platform.
+  --root <dir>                Install everything relative to this alternate root directory.
+  --prefix <dir>              Installation prefix where lib, bin and other top-level folders are placed.
+  -U, --upgrade               Upgrade all specified packages to the newest available version.
+  --upgrade-strategy <strat>  Determines how dependency upgrading should be handled [default: only-if-needed].
+  --force-reinstall           Reinstall all packages even if they are already up-to-date.
+  -I, --ignore-installed      Ignore the installed packages, overwriting them.
+  --ignore-requires-python    Ignore the Requires-Python information.
+  --no-build-isolation        Disable isolation when building a modern source distribution.
+  --check-build-dependencies  Check the build dependencies when PEP517 is used.
+  --break-system-packages     Allow pip to modify an EXTERNALLY-MANAGED Python installation.
+  -C, --config-settings <kv>  Configuration settings to be passed to the PEP 517 build backend.
+  --compile                   Compile Python source files to bytecode.
+  --no-compile                Do not compile Python source files to bytecode.
+  --no-warn-script-location   Do not warn when installing scripts outside PATH.
+  --no-warn-conflicts         Do not warn about broken dependencies.
+  --no-binary <format_ctrl>   Do not use binary packages.
+  --only-binary <format_ctrl> Do not use source packages.
+  --prefer-binary             Prefer binary packages over source packages, even if newer.
+  --require-hashes            Require a hash to check each requirement against, for repeatable installs.
+  --dry-run                   Don't actually install anything, just print what would be.
+  --report <file>             Generate a JSON file describing what pip did to install the provided requirements.
+  --root-user-action <action> Action if pip is run as a root user [default: warn].
+
+Package Index Options:
+  -i, --index-url <url>       Base URL of the Python Package Index (default https://pypi.org/simple).
+  --extra-index-url <url>     Extra URLs of package indexes to use in addition to --index-url.
+  --no-index                  Ignore package index (only looking at --find-links URLs instead).
+  -f, --find-links <url>      If a URL or path to an html file, then parse for links to archives.
+"""
+    write_out_str(text)?
+}
+
+priv fn print_download_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = """
+Usage:   
+  pip download [options] <requirement specifier> [package-index-options] ...
+  pip download [options] -r <requirements file> [package-index-options] ...
+
+Download Options:
+  -c, --constraint <file>     Constrain versions using the given constraints file.
+  -r, --requirement <file>    Install from the given requirements file.
+  --no-deps                   Don't install package dependencies.
+  --no-binary <format_ctrl>   Do not use binary packages.
+  --only-binary <format_ctrl> Do not use source packages.
+  --prefer-binary             Prefer binary packages over source packages, even if newer.
+  --pre                       Include pre-release and development versions.
+  --require-hashes            Require a hash to check each requirement against.
+  -d, --dest <dir>            Download packages into <dir>.
+  --platform <platform>       Only use wheels compatible with <platform>.
+  --python-version <ver>      The Python interpreter version to use for wheel and Requires-Python checks.
+  --implementation <impl>     Only use wheels compatible with Python implementation <impl>.
+  --abi <abi>                 Only use wheels compatible with Python abi <abi>.
+  --no-build-isolation        Disable isolation when building a modern source distribution.
+  --ignore-requires-python    Ignore the Requires-Python information.
+
+Package Index Options:
+  -i, --index-url <url>       Base URL of the Python Package Index (default https://pypi.org/simple).
+  --extra-index-url <url>     Extra URLs of package indexes to use in addition to --index-url.
+  --no-index                  Ignore package index (only looking at --find-links URLs instead).
+  -f, --find-links <url>      If a URL or path to an html file, then parse for links to archives.
+"""
+    write_out_str(text)?
+}
+
+priv fn print_wheel_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let text = """
+Usage:   
+  pip wheel [options] <requirement specifier> ...
+  pip wheel [options] -r <requirements file> ...
+  pip wheel [options] [-e] <vcs project url> ...
+  pip wheel [options] [-e] <local project path> ...
+
+Wheel Options:
+  -w, --wheel-dir <dir>       Build wheels into <dir>, where the default is the current working directory.
+  --no-binary <format_ctrl>   Do not use binary packages.
+  --only-binary <format_ctrl> Do not use source packages.
+  --prefer-binary             Prefer binary packages over source packages, even if newer.
+  --no-build-isolation        Disable isolation when building a modern source distribution.
+  --check-build-dependencies  Check the build dependencies when PEP517 is used.
+  -c, --constraint <file>     Constrain versions using the given constraints file.
+  -e, --editable <path/url>   Install a project in editable mode from a local project path or a VCS url.
+  -r, --requirement <file>    Install from the given requirements file.
+  --no-deps                   Don't install package dependencies.
+  --pre                       Include pre-release and development versions.
+  --require-hashes            Require a hash to check each requirement against.
+  --ignore-requires-python    Ignore the Requires-Python information.
+  -C, --config-settings <kv>  Configuration settings to be passed to the PEP 517 build backend.
+
+Package Index Options:
+  -i, --index-url <url>       Base URL of the Python Package Index (default https://pypi.org/simple).
+  --extra-index-url <url>     Extra URLs of package indexes to use in addition to --index-url.
+  --no-index                  Ignore package index (only looking at --find-links URLs instead).
+  -f, --find-links <url>      If a URL or path to an html file, then parse for links to archives.
+"""
+    write_out_str(text)?
+}
+
+priv fn parse_install_like_args(args: [str], mode: str, mut g: GlobalOpts) -> Option<InstallCmdOpts> needs { std.sys.Stdio } {
+    let opts = InstallCmdOpts {}
+    let end_of_flags = false
+    let i: u64 = 0
+
+    while i < args.len() {
+        let arg = args[i]
+
+        if end_of_flags {
+            opts.req_args.push(arg.clone())
+            i += 1
+            continue
+        }
+
+        if arg == "--" {
+            end_of_flags = true
+            i += 1
+            continue
+        }
+
+        if arg == "-h" || arg == "--help" {
+            opts.show_help = true
+            return .Some(opts)
+        }
+
+        // Boolean flags
+        if arg == "-U" || arg == "--upgrade" {
+            opts.upgrade = true
+            i += 1
+            continue
+        }
+        if arg == "--force-reinstall" {
+            opts.force_reinstall = true
+            i += 1
+            continue
+        }
+        if arg == "-I" || arg == "--ignore-installed" {
+            opts.ignore_installed = true
+            i += 1
+            continue
+        }
+        if arg == "--no-deps" || arg == "--no-dependencies" {
+            opts.no_deps = true
+            i += 1
+            continue
+        }
+        if arg == "--pre" {
+            opts.pre = true
+            i += 1
+            continue
+        }
+        if arg == "--dry-run" {
+            opts.dry_run = true
+            i += 1
+            continue
+        }
+        if arg == "--user" {
+            opts.user = true
+            i += 1
+            continue
+        }
+        if arg == "--compile" {
+            opts.compile_pyc = true
+            opts.no_compile = false
+            i += 1
+            continue
+        }
+        if arg == "--no-compile" {
+            opts.compile_pyc = false
+            opts.no_compile = true
+            i += 1
+            continue
+        }
+        if arg == "--break-system-packages" {
+            opts.break_system_packages = true
+            i += 1
+            continue
+        }
+        if arg == "--no-build-isolation" {
+            opts.no_build_isolation = true
+            i += 1
+            continue
+        }
+        if arg == "--build-isolation" {
+            opts.no_build_isolation = false
+            i += 1
+            continue
+        }
+        if arg == "--no-index" {
+            opts.no_index = true
+            i += 1
+            continue
+        }
+        if arg == "--prefer-binary" {
+            opts.prefer_binary = true
+            i += 1
+            continue
+        }
+        if arg == "--require-hashes" {
+            opts.require_hashes = true
+            i += 1
+            continue
+        }
+        if arg == "--no-warn-script-location" {
+            opts.no_warn_script_location = true
+            i += 1
+            continue
+        }
+        if arg == "--no-warn-conflicts" {
+            opts.no_warn_conflicts = true
+            i += 1
+            continue
+        }
+        if arg == "--check-build-dependencies" {
+            opts.check_build_dependencies = true
+            i += 1
+            continue
+        }
+        if arg == "--ignore-requires-python" {
+            opts.ignore_requires_python = true
+            i += 1
+            continue
+        }
+        if arg == "--no-clean" || arg == "--use-pep517" || arg == "--no-use-pep517" || arg == "--no-verify" {
+            if arg == "--no-clean" { opts.no_clean = true }
+            i += 1
+            continue
+        }
+
+        // Subcommand-level global flags (if invoked directly without cli.blood pre-stripping)
+        if arg == "-q" || arg == "--quiet" {
+            g.quiet += 1
+            i += 1
+            continue
+        }
+        if arg == "-v" || arg == "--verbose" {
+            g.verbose += 1
+            i += 1
+            continue
+        }
+        if arg == "--no-cache-dir" {
+            g.no_cache_dir = true
+            i += 1
+            continue
+        }
+        if arg == "--no-input" {
+            g.no_input = true
+            i += 1
+            continue
+        }
+        if arg == "--no-color" {
+            g.no_color = true
+            i += 1
+            continue
+        }
+        if arg == "--disable-pip-version-check" {
+            g.disable_pip_version_check = true
+            i += 1
+            continue
+        }
+
+        // `--flag=value` forms
+        if arg.starts_with("--") && split_opt_eq(arg) is .Some((k, v)) {
+            if k == "--requirement" { opts.req_files.push(v); i += 1; continue }
+            if k == "--constraint" { opts.constraint_files.push(v); i += 1; continue }
+            if k == "--editable" { opts.editables.push(v); i += 1; continue }
+            if k == "--target" { opts.target = .Some(v); i += 1; continue }
+            if k == "--prefix" { opts.prefix = .Some(v); i += 1; continue }
+            if k == "--root" { opts.root = .Some(v); i += 1; continue }
+            if k == "--upgrade-strategy" {
+                if v != "only-if-needed" && v != "eager" {
+                    write_err_str("ERROR: invalid choice '$v' for --upgrade-strategy (choose from 'eager', 'only-if-needed')")
+                    return .None
+                }
+                opts.upgrade_strategy = v
+                i += 1
+                continue
+            }
+            if k == "--report" { opts.report_path = .Some(v); i += 1; continue }
+            if k == "--index-url" { opts.index_url = .Some(v); i += 1; continue }
+            if k == "--extra-index-url" { opts.extra_index_urls.push(v); i += 1; continue }
+            if k == "--find-links" { opts.find_links.push(v); i += 1; continue }
+            if k == "--no-binary" { push_csv_values(mut opts.no_binary, v); i += 1; continue }
+            if k == "--only-binary" { push_csv_values(mut opts.only_binary, v); i += 1; continue }
+            if k == "--platform" { opts.platforms.push(v); i += 1; continue }
+            if k == "--python-version" { opts.python_version = .Some(v); i += 1; continue }
+            if k == "--implementation" { opts.implementation = .Some(v); i += 1; continue }
+            if k == "--abi" { opts.abis.push(v); i += 1; continue }
+            if k == "--dest" || k == "--destination-directory" { opts.dest_dir = v; i += 1; continue }
+            if k == "--wheel-dir" { opts.wheel_dir = v; i += 1; continue }
+            if k == "--root-user-action" { opts.root_user_action = v; i += 1; continue }
+            if k == "--config-settings" { opts.config_settings.push(v); i += 1; continue }
+            if k == "--trusted-host" { opts.trusted_hosts.push(v); i += 1; continue }
+            if k == "--cache-dir" { g.cache_dir = v; i += 1; continue }
+            if k == "--progress-bar" || k == "--src" || k == "--global-option" || k == "--build-option" || k == "--install-option" {
+                i += 1
+                continue
+            }
+            write_err_str("ERROR: no such option: $k")
+            return .None
+        }
+
+        // Value-taking options (`-x <val>` / `--flag <val>`)
+        if arg == "-r" || arg == "--requirement" {
+            if i + 1 >= args.len() { write_err_str("ERROR: $arg option requires an argument"); return .None }
+            opts.req_files.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if arg == "-c" || arg == "--constraint" {
+            if i + 1 >= args.len() { write_err_str("ERROR: $arg option requires an argument"); return .None }
+            opts.constraint_files.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if arg == "-e" || arg == "--editable" {
+            if i + 1 >= args.len() { write_err_str("ERROR: $arg option requires an argument"); return .None }
+            opts.editables.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if arg == "-t" || arg == "--target" {
+            if i + 1 >= args.len() { write_err_str("ERROR: $arg option requires an argument"); return .None }
+            opts.target = .Some(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if arg == "--prefix" {
+            if i + 1 >= args.len() { write_err_str("ERROR: --prefix option requires an argument"); return .None }
+            opts.prefix = .Some(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if arg == "--root" {
+            if i + 1 >= args.len() { write_err_str("ERROR: --root option requires an argument"); return .None }
+            opts.root = .Some(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if arg == "--upgrade-strategy" {
+            if i + 1 >= args.len() { write_err_str("ERROR: --upgrade-strategy option requires an argument"); return .None }
+            let v = args[i + 1].clone()
+            if v != "only-if-needed" && v != "eager" {
+                write_err_str("ERROR: invalid choice '$v' for --upgrade-strategy (choose from 'eager', 'only-if-needed')")
+                return .None
+            }
+            opts.upgrade_strategy = v
+            i += 2
+            continue
+        }
+        if arg == "--report" {
+            if i + 1 >= args.len() { write_err_str("ERROR: --report option requires an argument"); return .None }
+            opts.report_path = .Some(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if arg == "-i" || arg == "--index-url" {
+            if i + 1 >= args.len() { write_err_str("ERROR: $arg option requires an argument"); return .None }
+            opts.index_url = .Some(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if arg == "--extra-index-url" {
+            if i + 1 >= args.len() { write_err_str("ERROR: --extra-index-url option requires an argument"); return .None }
+            opts.extra_index_urls.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if arg == "-f" || arg == "--find-links" {
+            if i + 1 >= args.len() { write_err_str("ERROR: $arg option requires an argument"); return .None }
+            opts.find_links.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if arg == "--no-binary" {
+            if i + 1 >= args.len() { write_err_str("ERROR: --no-binary option requires an argument"); return .None }
+            push_csv_values(mut opts.no_binary, args[i + 1])
+            i += 2
+            continue
+        }
+        if arg == "--only-binary" {
+            if i + 1 >= args.len() { write_err_str("ERROR: --only-binary option requires an argument"); return .None }
+            push_csv_values(mut opts.only_binary, args[i + 1])
+            i += 2
+            continue
+        }
+        if arg == "--platform" {
+            if i + 1 >= args.len() { write_err_str("ERROR: --platform option requires an argument"); return .None }
+            opts.platforms.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if arg == "--python-version" {
+            if i + 1 >= args.len() { write_err_str("ERROR: --python-version option requires an argument"); return .None }
+            opts.python_version = .Some(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if arg == "--implementation" {
+            if i + 1 >= args.len() { write_err_str("ERROR: --implementation option requires an argument"); return .None }
+            opts.implementation = .Some(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if arg == "--abi" {
+            if i + 1 >= args.len() { write_err_str("ERROR: --abi option requires an argument"); return .None }
+            opts.abis.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if arg == "-d" || arg == "--dest" || arg == "--destination-directory" {
+            if i + 1 >= args.len() { write_err_str("ERROR: $arg option requires an argument"); return .None }
+            opts.dest_dir = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if arg == "-w" || arg == "--wheel-dir" {
+            if i + 1 >= args.len() { write_err_str("ERROR: $arg option requires an argument"); return .None }
+            opts.wheel_dir = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if arg == "--root-user-action" {
+            if i + 1 >= args.len() { write_err_str("ERROR: --root-user-action option requires an argument"); return .None }
+            opts.root_user_action = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if arg == "-C" || arg == "--config-settings" {
+            if i + 1 >= args.len() { write_err_str("ERROR: $arg option requires an argument"); return .None }
+            opts.config_settings.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if arg == "--trusted-host" {
+            if i + 1 >= args.len() { write_err_str("ERROR: --trusted-host option requires an argument"); return .None }
+            opts.trusted_hosts.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if arg == "--cache-dir" {
+            if i + 1 >= args.len() { write_err_str("ERROR: --cache-dir option requires an argument"); return .None }
+            g.cache_dir = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if arg == "--progress-bar" || arg == "--src" || arg == "--global-option" || arg == "--build-option" || arg == "--install-option" {
+            if i + 1 >= args.len() { write_err_str("ERROR: $arg option requires an argument"); return .None }
+            i += 2
+            continue
+        }
+
+        // Attached short option forms: -rfile, -cfile, -epath, -tdir, -ddir, -wdir, -iurl, -furl
+        if arg.len() > 2 && arg.byte(0) == '-' && arg.byte(1) != '-' {
+            let flag_ch = arg.byte(1)
+            let rest_v: view str = arg[2..arg.len()]
+            let rest = rest_v.to_owned()
+            if flag_ch == 'r' { opts.req_files.push(rest); i += 1; continue }
+            if flag_ch == 'c' { opts.constraint_files.push(rest); i += 1; continue }
+            if flag_ch == 'e' { opts.editables.push(rest); i += 1; continue }
+            if flag_ch == 't' { opts.target = .Some(rest); i += 1; continue }
+            if flag_ch == 'd' { opts.dest_dir = rest; i += 1; continue }
+            if flag_ch == 'w' { opts.wheel_dir = rest; i += 1; continue }
+            if flag_ch == 'i' { opts.index_url = .Some(rest); i += 1; continue }
+            if flag_ch == 'f' { opts.find_links.push(rest); i += 1; continue }
+            if flag_ch == 'C' { opts.config_settings.push(rest); i += 1; continue }
+        }
+
+        if arg.starts_with("-") && arg != "-" {
+            write_err_str("ERROR: no such option: $arg (for pip $mode)")
+            return .None
+        }
+
+        opts.req_args.push(arg.clone())
+        i += 1
+    }
+
+    .Some(opts)
+}
+
+priv fn apply_install_env_and_config(mut opts: InstallCmdOpts, g: GlobalOpts, cmd_name: str, venv_prefix: str) needs { std.sys.Fs, std.sys.Env } {
+    if g.isolated {
+        return
+    }
+
+    let cfg = load_pip_config(false, venv_prefix)
+    if opts.index_url.is_none() {
+        if cfg.get(cmd_name, "index-url") is .Some(v) && !v.trim().is_empty() {
+            opts.index_url = .Some(v.trim())
+        }
+    }
+    if cfg.get(cmd_name, "extra-index-url") is .Some(v) {
+        push_ws_values(mut opts.extra_index_urls, v)
+    }
+    if cfg.get(cmd_name, "find-links") is .Some(v) {
+        push_ws_values(mut opts.find_links, v)
+    }
+    if !opts.no_index {
+        if cfg.get(cmd_name, "no-index") is .Some(v) && install_env_truthy(v) { opts.no_index = true }
+    }
+    if cfg.get(cmd_name, "trusted-host") is .Some(v) {
+        push_ws_values(mut opts.trusted_hosts, v)
+    }
+    if !opts.break_system_packages {
+        if cfg.get(cmd_name, "break-system-packages") is .Some(v) && install_env_truthy(v) {
+            opts.break_system_packages = true
+        }
+    }
+    if !opts.pre {
+        if cfg.get(cmd_name, "pre") is .Some(v) && install_env_truthy(v) { opts.pre = true }
+    }
+    if !opts.prefer_binary {
+        if cfg.get(cmd_name, "prefer-binary") is .Some(v) && install_env_truthy(v) { opts.prefer_binary = true }
+    }
+    if !opts.require_hashes {
+        if cfg.get(cmd_name, "require-hashes") is .Some(v) && install_env_truthy(v) { opts.require_hashes = true }
+    }
+    if cfg.get(cmd_name, "no-binary") is .Some(v) {
+        push_csv_values(mut opts.no_binary, v)
+    }
+    if cfg.get(cmd_name, "only-binary") is .Some(v) {
+        push_csv_values(mut opts.only_binary, v)
+    }
+
+    // Environment variables override config defaults (explicit CLI flags take precedence)
+    if opts.index_url.is_none() {
+        if std.sys.Env.var("PIP_INDEX_URL") is .Some(v) && !v.trim().is_empty() {
+            opts.index_url = .Some(v.trim())
+        }
+    }
+    if std.sys.Env.var("PIP_EXTRA_INDEX_URL") is .Some(v) {
+        push_ws_values(mut opts.extra_index_urls, v)
+    }
+    if std.sys.Env.var("PIP_FIND_LINKS") is .Some(v) {
+        push_ws_values(mut opts.find_links, v)
+    }
+    if std.sys.Env.var("PIP_NO_INDEX") is .Some(v) && install_env_truthy(v) {
+        opts.no_index = true
+    }
+    if std.sys.Env.var("PIP_BREAK_SYSTEM_PACKAGES") is .Some(v) && install_env_truthy(v) {
+        opts.break_system_packages = true
+    }
+    if std.sys.Env.var("PIP_PRE") is .Some(v) && install_env_truthy(v) {
+        opts.pre = true
+    }
+    if std.sys.Env.var("PIP_NO_DEPS") is .Some(v) && install_env_truthy(v) {
+        opts.no_deps = true
+    }
+    if std.sys.Env.var("PIP_NO_BUILD_ISOLATION") is .Some(v) && install_env_truthy(v) {
+        opts.no_build_isolation = true
+    }
+    if std.sys.Env.var("PIP_REQUIRE_HASHES") is .Some(v) && install_env_truthy(v) {
+        opts.require_hashes = true
+    }
+    if std.sys.Env.var("PIP_PREFER_BINARY") is .Some(v) && install_env_truthy(v) {
+        opts.prefer_binary = true
+    }
+    if std.sys.Env.var("PIP_NO_BINARY") is .Some(v) {
+        push_csv_values(mut opts.no_binary, v)
+    }
+    if std.sys.Env.var("PIP_ONLY_BINARY") is .Some(v) {
+        push_csv_values(mut opts.only_binary, v)
+    }
+    if std.sys.Env.var("PIP_USER") is .Some(v) && install_env_truthy(v) {
+        opts.user = true
+    }
+    if opts.target.is_none() {
+        if std.sys.Env.var("PIP_TARGET") is .Some(v) && !v.trim().is_empty() {
+            opts.target = .Some(v.trim())
+        }
+    }
+    if std.sys.Env.var("PIP_NO_COMPILE") is .Some(v) && install_env_truthy(v) {
+        opts.compile_pyc = false
+        opts.no_compile = true
+    }
+    if std.sys.Env.var("PIP_IGNORE_REQUIRES_PYTHON") is .Some(v) && install_env_truthy(v) {
+        opts.ignore_requires_python = true
+    }
+    if std.sys.Env.var("PIP_TRUSTED_HOST") is .Some(v) {
+        push_ws_values(mut opts.trusted_hosts, v)
+    }
+}
+
+priv fn has_cross_platform_flags(opts: InstallCmdOpts) -> bool {
+    opts.platforms.len() > 0
+        || opts.python_version.is_some()
+        || opts.implementation.is_some()
+        || opts.abis.len() > 0
+}
+
+priv fn parse_py_nodot(ver: str) -> (str, str) {
+    let parts = ver.trim().split(".")
+    if parts.len() >= 2 {
+        let short = "${parts[0]}.${parts[1]}"
+        let nodot = "${parts[0]}${parts[1]}"
+        return (short, nodot)
+    }
+    if parts.len() == 1 && !parts[0].is_empty() {
+        let p = parts[0].clone()
+        if p.len() >= 2 {
+            let maj: view str = p[0..1]
+            let min: view str = p[1..p.len()]
+            return ("${maj.to_owned()}.${min.to_owned()}", p)
+        }
+        return ("$p.0", "${p}0")
+    }
+    ("3.12", "312")
+}
+
+/// Build an effective `PythonEnv` honoring `--platform`, `--python-version`, `--implementation`, `--abi`.
+priv fn apply_cross_platform_env(base_env: PythonEnv, opts: InstallCmdOpts) -> PythonEnv {
+    if !has_cross_platform_flags(opts) {
+        return base_env.clone()
+    }
+
+    let eff = base_env.clone()
+    let py_short = eff.version_short.clone()
+    let py_full = eff.version.clone()
+    let py_nodot = py_short.replace(".", "")
+
+    if opts.python_version is .Some(pv) {
+        let (short, nodot) = parse_py_nodot(pv)
+        py_short = short
+        py_nodot = nodot
+        let pv_parts = pv.trim().split(".")
+        if pv_parts.len() >= 3 {
+            py_full = pv.trim()
+        } else {
+            py_full = "$py_short.0"
+        }
+        eff.version_short = py_short.clone()
+        eff.version = py_full.clone()
+        eff.marker_env.python_version = py_short.clone()
+        eff.marker_env.python_full_version = py_full.clone()
+        eff.marker_env.implementation_version = py_full.clone()
+    }
+
+    let impl_tag = "cp"
+    if opts.implementation is .Some(im) {
+        impl_tag = im.clone()
+        if im == "cp" {
+            eff.marker_env.implementation_name = "cpython"
+            eff.marker_env.platform_python_implementation = "CPython"
+        } else if im == "pp" {
+            eff.marker_env.implementation_name = "pypy"
+            eff.marker_env.platform_python_implementation = "PyPy"
+        } else if im == "py" {
+            eff.marker_env.implementation_name = "python"
+        } else {
+            eff.marker_env.implementation_name = im.clone()
+        }
+    }
+
+    let plats: Vec<str> = []
+    if opts.platforms.len() > 0 {
+        for p in opts.platforms {
+            plats.push(p.clone())
+        }
+        let p0 = to_ascii_lower(opts.platforms[0])
+        if p0.contains("win") {
+            eff.marker_env.sys_platform = "win32"
+            eff.marker_env.os_name = "nt"
+            eff.marker_env.platform_system = "Windows"
+            if p0.contains("amd64") || p0.contains("x86_64") {
+                eff.marker_env.platform_machine = "AMD64"
+            } else if p0.contains("arm64") {
+                eff.marker_env.platform_machine = "ARM64"
+            }
+        } else if p0.contains("macosx") || p0.contains("darwin") {
+            eff.marker_env.sys_platform = "darwin"
+            eff.marker_env.os_name = "posix"
+            eff.marker_env.platform_system = "Darwin"
+            if p0.contains("arm64") {
+                eff.marker_env.platform_machine = "arm64"
+            } else if p0.contains("x86_64") {
+                eff.marker_env.platform_machine = "x86_64"
+            }
+        } else if p0.contains("linux") || p0.contains("manylinux") || p0.contains("musllinux") {
+            eff.marker_env.sys_platform = "linux"
+            eff.marker_env.os_name = "posix"
+            eff.marker_env.platform_system = "Linux"
+            if p0.contains("aarch64") || p0.contains("arm64") {
+                eff.marker_env.platform_machine = "aarch64"
+            } else if p0.contains("x86_64") {
+                eff.marker_env.platform_machine = "x86_64"
+            }
+        }
+    } else {
+        let seen_p: Set<str> = Set.new()
+        for t in base_env.supported_tags {
+            if t.platform != "any" && !seen_p.contains(t.platform) {
+                seen_p.insert(t.platform.clone())
+                plats.push(t.platform.clone())
+            }
+        }
+    }
+
+    let abis: Vec<str> = []
+    if opts.abis.len() > 0 {
+        for a in opts.abis {
+            abis.push(a.clone())
+        }
+    } else {
+        abis.push("$impl_tag$py_nodot")
+        if impl_tag == "cp" {
+            abis.push("abi3")
+        }
+        abis.push("none")
+    }
+
+    let tags: Vec<WheelTag> = []
+    let interp_ver = "$impl_tag$py_nodot"
+    let py_ver = "py$py_nodot"
+    let py_maj = if py_short.starts_with("2") { "py2" } else { "py3" }
+
+    for plat in plats {
+        for abi in abis {
+            tags.push(WheelTag { interpreter: interp_ver.clone(), abi: abi.clone(), platform: plat.clone() })
+        }
+        if !abis.contains("none") {
+            tags.push(WheelTag { interpreter: interp_ver.clone(), abi: "none", platform: plat.clone() })
+        }
+        tags.push(WheelTag { interpreter: py_ver.clone(), abi: "none", platform: plat.clone() })
+        tags.push(WheelTag { interpreter: py_maj.clone(), abi: "none", platform: plat.clone() })
+    }
+    tags.push(WheelTag { interpreter: py_ver.clone(), abi: "none", platform: "any" })
+    tags.push(WheelTag { interpreter: py_maj.clone(), abi: "none", platform: "any" })
+    tags.push(WheelTag { interpreter: "py2.py3", abi: "none", platform: "any" })
+
+    eff.tag_ranks = build_tag_rank_map(tags.view_of())
+    eff.supported_tags = tags
+    eff
+}
+
+priv fn join_with_root(root_dir: Option<str>, target_path: str) -> str {
+    let .Some(root) = root_dir else { return target_path.clone() }
+    let rel = target_path.clone()
+    while rel.starts_with("/") {
+        let tail: view str = rel[1..rel.len()]
+        rel = tail.to_owned()
+    }
+    std.path.normalize(std.path.join(root, rel))
+}
+
+priv fn compute_cmd_install_scheme(env: PythonEnv, opts: InstallCmdOpts) -> CmdInstallScheme {
+    if opts.target is .Some(tdir) {
+        let norm_t = std.path.normalize(tdir)
+        let purelib = join_with_root(opts.root, norm_t)
+        let platlib = purelib.clone()
+        let scripts = std.path.join(purelib, "bin")
+        let headers = std.path.join(purelib, "include")
+        let data = purelib.clone()
+        let scan: Vec<str> = [purelib.clone()]
+        return CmdInstallScheme { purelib, platlib, scripts, headers, data, scan_dirs: scan }
+    }
+
+    if opts.user {
+        let purelib = join_with_root(opts.root, env.user_site)
+        let platlib = purelib.clone()
+        let scripts = join_with_root(opts.root, env.user_scripts)
+        let headers = join_with_root(opts.root, env.headers)
+        let data = join_with_root(opts.root, env.data)
+        let scan: Vec<str> = [purelib.clone(), env.purelib.clone()]
+        if env.platlib != env.purelib {
+            scan.push(env.platlib.clone())
+        }
+        return CmdInstallScheme { purelib, platlib, scripts, headers, data, scan_dirs: scan }
+    }
+
+    if opts.prefix is .Some(pdir) {
+        let norm_p = std.path.normalize(pdir)
+        let site = std.path.join(std.path.join(std.path.join(norm_p, "lib"), "python${env.version_short}"), "site-packages")
+        let purelib = join_with_root(opts.root, site)
+        let platlib = purelib.clone()
+        let scripts = join_with_root(opts.root, std.path.join(norm_p, "bin"))
+        let headers = join_with_root(opts.root, std.path.join(std.path.join(norm_p, "include"), "python${env.version_short}"))
+        let data = join_with_root(opts.root, norm_p)
+        let scan: Vec<str> = [purelib.clone()]
+        return CmdInstallScheme { purelib, platlib, scripts, headers, data, scan_dirs: scan }
+    }
+
+    let purelib = join_with_root(opts.root, env.purelib)
+    let platlib = join_with_root(opts.root, env.platlib)
+    let scripts = join_with_root(opts.root, env.scripts)
+    let headers = join_with_root(opts.root, env.headers)
+    let data = join_with_root(opts.root, env.data)
+    let scan: Vec<str> = [purelib.clone()]
+    if platlib != purelib {
+        scan.push(platlib.clone())
+    }
+    CmdInstallScheme { purelib, platlib, scripts, headers, data, scan_dirs: scan }
+}
+
+/// Enforce PEP 668 EXTERNALLY-MANAGED protection for system Python installations.
+priv fn check_pep668(env: PythonEnv, opts: InstallCmdOpts) -> bool needs { std.sys.Env, std.sys.Stdio } {
+    if !env.externally_managed {
+        return true
+    }
+    if env.is_venv || opts.target.is_some() || opts.dry_run || opts.break_system_packages || opts.root.is_some() || opts.prefix.is_some() {
+        return true
+    }
+    if std.sys.Env.var("PIP_BREAK_SYSTEM_PACKAGES") is .Some(v) && install_env_truthy(v) {
+        return true
+    }
+
+    let body = "To install Python packages system-wide, try installing them via your system package manager, or create a virtual environment using `python3 -m venv path/to/venv`."
+    write_err_str("error: externally-managed-environment\n\n× This environment is externally managed\n╰─> $body\n\nnote: If you believe this is a mistake, please contact your Python installation or OS distribution provider. You can override this, at the risk of breaking your Python installation or OS, by passing --break-system-packages.\nhint: See PEP 668 for the detailed specification.")
+    false
+}
+
+/// Merge options discovered inside `-r` requirements files into our effective `InstallCmdOpts`.
+priv fn merge_req_file_options(mut opts: InstallCmdOpts, file_opts: ReqFileOptions) {
+    if opts.index_url.is_none() {
+        if file_opts.index_url is .Some(u) && !u.is_empty() {
+            opts.index_url = .Some(u.clone())
+        }
+    }
+    for u in file_opts.extra_index_urls {
+        opts.extra_index_urls.push(u.clone())
+    }
+    if file_opts.no_index {
+        opts.no_index = true
+    }
+    for fl in file_opts.find_links {
+        opts.find_links.push(fl.clone())
+    }
+    for th in file_opts.trusted_hosts {
+        opts.trusted_hosts.push(th.clone())
+    }
+    for nb in file_opts.no_binary {
+        opts.no_binary.push(nb.clone())
+    }
+    for ob in file_opts.only_binary {
+        opts.only_binary.push(ob.clone())
+    }
+    if file_opts.prefer_binary {
+        opts.prefer_binary = true
+    }
+    if file_opts.pre {
+        opts.pre = true
+    }
+    if file_opts.require_hashes {
+        opts.require_hashes = true
+    }
+}
+
+/// Collect all requirements and constraints from CLI args, `-e`, `-r`, and `-c` files.
+priv fn collect_requirements_and_constraints(
+    mut opts: InstallCmdOpts,
+    cmd_name: str
+) -> Option<(Vec<ParsedReqItem>, Vec<Requirement>)> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let reqs: Vec<ParsedReqItem> = []
+    let constraints: Vec<Requirement> = []
+
+    // Parse -r requirement files
+    for rf in opts.req_files {
+        let parsed_res: Option<ReqFileOptions> = try {
+            Option.Some(parse_requirements_file(rf, false)?)
+        } catch {
+            std.sys.IoError { path, kind } => {
+                write_err_str("ERROR: Could not open requirements file '$path': $kind")
+                Option.None
+            }
+            RequirementParseError { input, message } => {
+                write_err_str("ERROR: Could not parse requirement '$input' in '$rf': $message")
+                Option.None
+            }
+        }
+        let .Some(file_opts) = parsed_res else { return .None }
+        merge_req_file_options(mut opts, file_opts)
+        for item in file_opts.items {
+            reqs.push(item.clone())
+        }
+        for c in file_opts.constraints {
+            constraints.push(c.clone())
+        }
+    }
+
+    // Parse -c constraint files
+    for cf in opts.constraint_files {
+        let parsed_res: Option<ReqFileOptions> = try {
+            Option.Some(parse_requirements_file(cf, true)?)
+        } catch {
+            std.sys.IoError { path, kind } => {
+                write_err_str("ERROR: Could not open constraints file '$path': $kind")
+                Option.None
+            }
+            RequirementParseError { input, message } => {
+                write_err_str("ERROR: Could not parse constraint '$input' in '$cf': $message")
+                Option.None
+            }
+        }
+        let .Some(file_opts) = parsed_res else { return .None }
+        for c in file_opts.constraints {
+            constraints.push(c.clone())
+        }
+    }
+
+    // Parse -e editable requirements
+    for ed in opts.editables {
+        let trimmed = ed.trim()
+        if trimmed.is_empty() {
+            write_err_str("ERROR: Empty editable requirement")
+            return .None
+        }
+        reqs.push(ParsedReqItem {
+            kind: .Editable(trimmed.clone())
+            hashes: []
+            raw: "-e $trimmed"
+            source_file: ""
+        })
+    }
+
+    // Parse positional requirement specifiers
+    for raw_arg in opts.req_args {
+        let item_res: Option<ParsedReqItem> = try {
+            Option.Some(parse_req_spec_arg(raw_arg)?)
+        } catch {
+            RequirementParseError { input, message } => {
+                write_err_str("ERROR: Invalid requirement '$input': $message")
+                Option.None
+            }
+        }
+        let .Some(item) = item_res else { return .None }
+        reqs.push(item)
+    }
+
+    if reqs.len() == 0 {
+        write_err_str("ERROR: You must give at least one requirement to $cmd_name (see \"pip help $cmd_name\")")
+        return .None
+    }
+
+    .Some((reqs, constraints))
+}
+
+priv fn install_build_index_config(opts: InstallCmdOpts, http_opts: HttpOptions) -> IndexConfig {
+    let idx_url = match opts.index_url {
+        .Some(u) => if u.is_empty() { "https://pypi.org/simple" } else { u.clone() }
+        .None => "https://pypi.org/simple"
+    }
+    IndexConfig {
+        index_url: idx_url
+        extra_index_urls: opts.extra_index_urls.clone()
+        find_links: opts.find_links.clone()
+        no_index: opts.no_index
+        http: http_opts.clone()
+    }
+}
+
+priv fn build_required_hashes_map(reqs: [ParsedReqItem]) -> Map<str, Vec<(str, str)>> {
+    let m: Map<str, Vec<(str, str)>> = Map.new()
+    for item in reqs {
+        if item.hashes.len() == 0 {
+            continue
+        }
+        match item.kind {
+            .Req(req) => {
+                let norm = req.normalized_name.clone()
+                let list: Vec<(str, str)> = match m.get_view(norm) {
+                    .Some(prev) => {
+                        let copy: Vec<(str, str)> = []
+                        for i in 0..prev.len() {
+                            copy.push((prev[i].0.clone(), prev[i].1.clone()))
+                        }
+                        copy
+                    }
+                    .None => []
+                }
+                for h in item.hashes {
+                    list.push((h.0.clone(), h.1.clone()))
+                }
+                m.insert(norm, list)
+            }
+            _ => {}
+        }
+    }
+    m
+}
+
+priv fn lookup_pkg_hashes(norm_name: str, hash_map: Map<str, Vec<(str, str)>>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if hash_map.get_view(norm_name) is .Some(hs) {
+        for i in 0..hs.len() {
+            out.push((hs[i].0.clone(), hs[i].1.clone()))
+        }
+    }
+    out
+}
+
+priv fn build_resolve_options(
+    opts: InstallCmdOpts,
+    constraints: Vec<Requirement>,
+    required_hashes: Map<str, Vec<(str, str)>>,
+    force_ignore_installed: bool
+) -> ResolveOptions {
+    ResolveOptions {
+        include_prereleases: opts.pre
+        no_deps: opts.no_deps
+        upgrade: opts.upgrade
+        eager_upgrade: opts.upgrade_strategy == "eager"
+        force_reinstall: opts.force_reinstall
+        ignore_installed: opts.ignore_installed || force_ignore_installed
+        no_binary: opts.no_binary.clone()
+        only_binary: opts.only_binary.clone()
+        prefer_binary: opts.prefer_binary
+        require_hashes: opts.require_hashes
+        constraints: constraints.clone()
+        required_hashes: required_hashes.clone()
+    }
+}
+
+priv fn path_basename(path: str) -> str {
+    let last: Option<u64> = .None
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '/' || b == '\\' {
+            last = .Some(i)
+        }
+    }
+    match last {
+        .Some(idx) => {
+            let tail: view str = path[idx + 1..path.len()]
+            tail.to_owned()
+        }
+        .None => path.clone()
+    }
+}
+
+priv fn copy_file_bytes(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(src)?
+    std.sys.Fs.write(dst, data)?
+}
+
+/// Verify an archive file against required `--hash=alg:hex` digests when `--require-hashes` is active.
+priv fn verify_required_hashes(file_path: str, pkg_name: str, hashes: [(str, str)], require_hashes: bool) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if !require_hashes && hashes.len() == 0 {
+        return true
+    }
+    if require_hashes && hashes.len() == 0 {
+        write_err_str("ERROR: Hashes are required in --require-hashes mode, but they are missing from requirement '$pkg_name'.")
+        return false
+    }
+    let data = std.sys.Fs.read(file_path)?
+    for h in hashes {
+        let alg = to_ascii_lower(h.0)
+        let expected = to_ascii_lower(h.1)
+        if hash_hex(alg, data.view_of()) is .Some(actual) {
+            if actual == expected {
+                return true
+            }
+        }
+    }
+    let actual_sha256 = sha256_hex(data.view_of())
+    write_err_str("ERROR: THESE PACKAGES DO NOT MATCH THE HASHES FROM THE REQUIREMENTS FILE for '$pkg_name'.\n  Got sha256=$actual_sha256")
+    false
+}
+
+/// Build a PEP 610 `DirectUrl` struct for local paths, editables, or direct URL installs.
+priv fn make_direct_url(pkg: ResolvedPackage) -> Option<DirectUrl> {
+    if pkg.direct_url is .Some(du) {
+        return .Some(du.clone())
+    }
+    if pkg.editable_path is .Some(ep) {
+        let abs_p = std.path.normalize(ep)
+        let url_str = if abs_p.starts_with("file://") { abs_p } else { "file://$abs_p" }
+        return .Some(DirectUrl {
+            url: url_str
+            editable: true
+        })
+    }
+    if pkg.local_path is .Some(lp) {
+        let abs_p = std.path.normalize(lp)
+        let url_str = if abs_p.starts_with("file://") { abs_p } else { "file://$abs_p" }
+        return .Some(DirectUrl {
+            url: url_str
+            editable: false
+        })
+    }
+    .None
+}
+
+priv fn json_escape_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    let lut = "0123456789abcdef"
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(lut.byte((b >> 4).to_u64()))
+            out.push_byte(lut.byte((b & 15u8).to_u64()))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Generate a pip 26.x compatible installation JSON report (`--report <file|->`).
+priv fn build_install_report_json(pkgs: [ResolvedPackage], env: PythonEnv) -> str {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_str("{\n")
+    out.push_str("  \"version\": \"1\",\n")
+    out.push_str("  \"pip_version\": \"${json_escape_str(BPIP_VERSION)}\",\n")
+    out.push_str("  \"install\": [\n")
+
+    for i in 0..pkgs.len() {
+        let pkg = pkgs[i]
+        let is_editable = pkg.editable_path.is_some()
+        out.push_str("    {\n")
+        out.push_str("      \"download_info\": {\n")
+        let dl_url = match pkg.direct_url {
+            .Some(du) => du.url.clone()
+            .None => match pkg.candidate {
+                .Some(c) => strip_url_fragment(c.url)
+                .None => match pkg.editable_path {
+                    .Some(ep) => if ep.starts_with("file://") { ep.clone() } else { "file://${std.path.normalize(ep)}" }
+                    .None => match pkg.local_path {
+                        .Some(lp) => if lp.starts_with("file://") { lp.clone() } else { "file://${std.path.normalize(lp)}" }
+                        .None => ""
+                    }
+                }
+            }
+        }
+        out.push_str("        \"url\": \"${json_escape_str(dl_url)}\"")
+        if is_editable {
+            out.push_str(",\n        \"dir_info\": {\n          \"editable\": true\n        }\n")
+        } else if pkg.candidate is .Some(c) {
+            if c.hashes.len() > 0 {
+                let first_alg = json_escape_str(c.hashes[0].0)
+                let first_hex = json_escape_str(c.hashes[0].1)
+                out.push_str(",\n        \"archive_info\": {\n")
+                out.push_str("          \"hash\": \"$first_alg=$first_hex\",\n")
+                out.push_str("          \"hashes\": {\n")
+                for hi in 0..c.hashes.len() {
+                    let alg = json_escape_str(c.hashes[hi].0)
+                    let hex = json_escape_str(c.hashes[hi].1)
+                    if hi + 1 < c.hashes.len() {
+                        out.push_str("            \"$alg\": \"$hex\",\n")
+                    } else {
+                        out.push_str("            \"$alg\": \"$hex\"\n")
+                    }
+                }
+                out.push_str("          }\n")
+                out.push_str("        }\n")
+            } else {
+                out.push_str(",\n        \"archive_info\": {}\n")
+            }
+        } else {
+            out.push_str(",\n        \"dir_info\": {}\n")
+        }
+        out.push_str("      },\n")
+
+        let is_direct = pkg.direct_url.is_some() || pkg.local_path.is_some() || is_editable
+        let is_yanked = match pkg.candidate {
+            .Some(c) => c.yanked
+            .None => false
+        }
+        let dir_str = if is_direct { "true" } else { "false" }
+        let yank_str = if is_yanked { "true" } else { "false" }
+        let req_str = if pkg.requested { "true" } else { "false" }
+
+        out.push_str("      \"is_direct\": $dir_str,\n")
+        out.push_str("      \"is_yanked\": $yank_str,\n")
+        out.push_str("      \"requested\": $req_str,\n")
+        out.push_str("      \"metadata\": {\n")
+        out.push_str("        \"metadata_version\": \"2.1\",\n")
+        out.push_str("        \"name\": \"${json_escape_str(pkg.name)}\",\n")
+        out.push_str("        \"version\": \"${json_escape_str(pkg.version_str)}\"\n")
+        out.push_str("      }\n")
+        if i + 1 < pkgs.len() {
+            out.push_str("    },\n")
+        } else {
+            out.push_str("    }\n")
+        }
+    }
+
+    out.push_str("  ],\n")
+    out.push_str("  \"environment\": {\n")
+    out.push_str("    \"implementation_name\": \"${json_escape_str(env.marker_env.implementation_name)}\",\n")
+    out.push_str("    \"implementation_version\": \"${json_escape_str(env.marker_env.implementation_version)}\",\n")
+    out.push_str("    \"os_name\": \"${json_escape_str(env.marker_env.os_name)}\",\n")
+    out.push_str("    \"platform_machine\": \"${json_escape_str(env.marker_env.platform_machine)}\",\n")
+    out.push_str("    \"platform_python_implementation\": \"${json_escape_str(env.marker_env.platform_python_implementation)}\",\n")
+    out.push_str("    \"platform_release\": \"${json_escape_str(env.marker_env.platform_release)}\",\n")
+    out.push_str("    \"platform_system\": \"${json_escape_str(env.marker_env.platform_system)}\",\n")
+    out.push_str("    \"platform_version\": \"${json_escape_str(env.marker_env.platform_version)}\",\n")
+    out.push_str("    \"python_full_version\": \"${json_escape_str(env.marker_env.python_full_version)}\",\n")
+    out.push_str("    \"python_version\": \"${json_escape_str(env.marker_env.python_version)}\",\n")
+    out.push_str("    \"sys_platform\": \"${json_escape_str(env.marker_env.sys_platform)}\"\n")
+    out.push_str("  }\n")
+    out.push_str("}\n")
+    out.to_str() ?? "{}\n"
+}
+
+priv fn write_install_report(report_path: str, pkgs: [ResolvedPackage], env: PythonEnv) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let json_text = build_install_report_json(pkgs, env)
+    if report_path == "-" {
+        write_out_str(json_text)?
+    } else {
+        if (try std.path.parent(report_path)).ok() is .Some(parent_dir) {
+            if !parent_dir.is_empty() {
+                std.sys.Fs.make_dir_all(parent_dir)?
+            }
+        }
+        std.sys.write_text(report_path, json_text)?
+    }
+}
+
+priv fn path_contains_dir(path_env: str, dir: str) -> bool {
+    let norm_dir = std.path.normalize(dir)
+    for part in path_env.split(":") {
+        if !part.is_empty() && std.path.normalize(part) == norm_dir {
+            return true
+        }
+    }
+    false
+}
+
+/// Download a candidate archive into cache (or resolve local file path), returning the local path.
+priv fn download_candidate_archive(
+    cand: DistCandidate,
+    pkg_hashes: [(str, str)],
+    http_opts: HttpOptions,
+    silent: bool
+) -> Option<str> needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+} fails { std.sys.IoError } {
+    if cand.local_path is .Some(lp) {
+        if !lp.is_empty() {
+            return .Some(lp.clone())
+        }
+    }
+
+    if !cand.url.starts_with("file://") && !silent {
+        write_out_str("Downloading ${cand.filename}\n")?
+    }
+
+    let expected_hashes: Vec<(str, str)> = []
+    for h in pkg_hashes {
+        expected_hashes.push((h.0.clone(), h.1.clone()))
+    }
+    if expected_hashes.len() == 0 {
+        for h in cand.hashes {
+            expected_hashes.push((h.0.clone(), h.1.clone()))
+        }
+    }
+
+    let dl_res = try {
+        Option.Some(download_to_cache(cand.url, expected_hashes.view_of(), http_opts)?)
+    } catch {
+        HttpError { url, message } => {
+            write_err_str("ERROR: Failed downloading $url: $message")
+            Option.None
+        }
+    }
+    dl_res
+}
+
+/// Download or build a `.whl` file for a `ResolvedPackage`, returning `(wheel_path, was_built)`.
+priv fn obtain_wheel_for_package(
+    pkg: ResolvedPackage,
+    pkg_hashes: [(str, str)],
+    build_out_dir: str,
+    env: PythonEnv,
+    opts: InstallCmdOpts,
+    http_opts: HttpOptions,
+    silent: bool
+) -> Option<(str, bool)> needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+} fails { std.sys.IoError } {
+    // Case 1: Editable local project (-e)
+    if pkg.editable_path is .Some(ep) {
+        if !silent {
+            write_out_str("Obtaining file://$ep\n")?
+        }
+        std.sys.Fs.make_dir_all(build_out_dir)?
+        let built_res: Option<str> = try {
+            Option.Some(build_wheel_from_source(ep, build_out_dir, env, opts.no_build_isolation, true, silent)?)
+        } catch {
+            WheelError { path, message } => {
+                write_err_str("ERROR: Failed building editable wheel for '$path': $message")
+                Option.None
+            }
+        }
+        match built_res {
+            .Some(whl) => return .Some((whl, true))
+            .None => return .None
+        }
+    }
+
+    // Case 2: Local wheel, sdist, or source directory
+    if pkg.local_path is .Some(lp) {
+        if lp.ends_with(".whl") {
+            if !verify_required_hashes(lp, pkg.name, pkg_hashes, opts.require_hashes)? {
+                return .None
+            }
+            return .Some((lp.clone(), false))
+        }
+        if !silent {
+            write_out_str("Processing $lp\n")?
+        }
+        std.sys.Fs.make_dir_all(build_out_dir)?
+        let built_res: Option<str> = try {
+            Option.Some(build_wheel_from_source(lp, build_out_dir, env, opts.no_build_isolation, false, silent)?)
+        } catch {
+            WheelError { path, message } => {
+                write_err_str("ERROR: Failed building wheel for '$path': $message")
+                Option.None
+            }
+        }
+        match built_res {
+            .Some(whl) => return .Some((whl, true))
+            .None => return .None
+        }
+    }
+
+    // Case 3: Remote or find-links candidate
+    let .Some(cand) = pkg.candidate else {
+        write_err_str("ERROR: No installable distribution candidate found for '${pkg.name}'")
+        return .None
+    }
+
+    let archive_opt = download_candidate_archive(cand, pkg_hashes, http_opts, silent)?
+    let .Some(archive_path) = archive_opt else { return .None }
+
+    if !verify_required_hashes(archive_path, pkg.name, pkg_hashes, opts.require_hashes)? {
+        return .None
+    }
+
+    if cand.is_wheel {
+        return .Some((archive_path, false))
+    }
+
+    // Build wheel from downloaded sdist
+    if !silent {
+        write_out_str("Building wheel for ${pkg.name} (${cand.filename})\n")?
+    }
+    std.sys.Fs.make_dir_all(build_out_dir)?
+    let built_res: Option<str> = try {
+        Option.Some(build_wheel_from_source(archive_path, build_out_dir, env, opts.no_build_isolation, false, silent)?)
+    } catch {
+        WheelError { path, message } => {
+            write_err_str("ERROR: Failed building wheel for '$path': $message")
+            Option.None
+        }
+    }
+    match built_res {
+        .Some(whl) => .Some((whl, true))
+        .None => .None
+    }
+}
+
+/// `pip install` command implementation (100% pip 26.x compatible).
+pub fn cmd_install(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+} fails { std.sys.IoError } {
+    let eff_g = g.clone()
+    let parsed_opts = parse_install_like_args(args, "install", mut eff_g)
+    let .Some(opts) = parsed_opts else { return 1 }
+
+    if opts.show_help {
+        print_install_help()?
+        return 0
+    }
+
+    let venv_hint = if env.is_venv { env.prefix.clone() } else { "" }
+    apply_install_env_and_config(mut opts, eff_g, "install", venv_hint)
+
+    // PEP 668 externally-managed environment check
+    if !check_pep668(env, opts) {
+        return 1
+    }
+
+    // Validate cross-platform flags for pip install
+    if has_cross_platform_flags(opts) && opts.target.is_none() && !opts.dry_run {
+        write_err_str("ERROR: When restricting platform and interpreter constraints using --python-version, --platform, --abi, or --implementation, either --no-deps must be set, or --only-binary=:all: must be set with --target or --dry-run.")
+        return 1
+    }
+
+    let collected = collect_requirements_and_constraints(mut opts, "install")?
+    let .Some((reqs, constraints)) = collected else { return 1 }
+
+    let report_to_stdout = match opts.report_path {
+        .Some(rp) => rp == "-"
+        .None => false
+    }
+    let silent = eff_g.quiet > 0 || report_to_stdout
+
+    let scheme = compute_cmd_install_scheme(env, opts)
+    let eff_env = apply_cross_platform_env(env, opts)
+    let http_opts = make_http_options(eff_g, opts.trusted_hosts.view_of())
+    let index_cfg = install_build_index_config(opts, http_opts.clone())
+    let hash_map = build_required_hashes_map(reqs.view_of())
+    let res_opts = build_resolve_options(opts, constraints, hash_map.clone(), opts.target.is_some())
+
+    // Scan existing installed distributions in target site-packages
+    let installed: Vec<InstalledDist> = []
+    if !opts.ignore_installed && opts.target.is_none() {
+        let extra_paths: Vec<str> = if opts.prefix.is_some() || opts.root.is_some() {
+            scheme.scan_dirs.clone()
+        } else {
+            []
+        }
+        installed = scan_installed_dists(env, extra_paths.view_of(), opts.user, false)
+    }
+
+    // Index existing installed distributions by normalized name for fast lookup / uninstall
+    let installed_map: Map<str, InstalledDist> = Map.new()
+    for d in installed {
+        if !installed_map.contains(d.normalized_name) {
+            installed_map.insert(d.normalized_name.clone(), d.clone())
+        }
+    }
+
+    // Resolve dependency graph
+    let resolve_res: Option<Vec<ResolvedPackage>> = try {
+        Option.Some(resolve_dependencies(
+            reqs.view_of(),
+            eff_env,
+            installed.view_of(),
+            index_cfg,
+            res_opts
+        )?)
+    } catch {
+        ResolveError { message } => {
+            write_err_str("ERROR: $message")
+            Option.None
+        }
+    }
+    let .Some(resolved) = resolve_res else { return 1 }
+
+    // Partition into already-satisfied vs to-install packages
+    let to_install: Vec<ResolvedPackage> = []
+    for pkg in resolved {
+        if pkg.already_installed && !opts.force_reinstall && !opts.ignore_installed {
+            if !silent {
+                let loc = match installed_map.get_view(pkg.normalized_name) {
+                    .Some(d) => d.location.clone()
+                    .None => scheme.purelib.clone()
+                }
+                let ver = match installed_map.get_view(pkg.normalized_name) {
+                    .Some(d) => d.version.clone()
+                    .None => pkg.version_str.clone()
+                }
+                write_out_str("Requirement already satisfied: ${pkg.name} in $loc ($ver)\n")?
+            }
+        } else {
+            to_install.push(pkg.clone())
+        }
+    }
+
+    // `--dry-run` mode: report what would be installed without modifying site-packages
+    if opts.dry_run {
+        if to_install.len() > 0 && !silent {
+            let labels: Vec<str> = []
+            for pkg in to_install {
+                labels.push("${pkg.name}-${pkg.version_str}")
+            }
+            let joined = std.text.join(labels, " ")
+            write_out_str("Would install $joined\n")?
+        }
+        if opts.report_path is .Some(rp) {
+            write_install_report(rp, to_install.view_of(), eff_env)?
+        }
+        return 0
+    }
+
+    if to_install.len() == 0 {
+        if opts.report_path is .Some(rp) {
+            write_install_report(rp, to_install.view_of(), eff_env)?
+        }
+        return 0
+    }
+
+    // Materialize wheels for every package to install (download + build from sdist/editable)
+    let build_out_dir = std.path.join(http_opts.cache_dir, "wheels-build")
+    let wheel_paths: Vec<str> = []
+    for pkg in to_install {
+        let pkg_hashes = lookup_pkg_hashes(pkg.normalized_name, hash_map)
+        let got = obtain_wheel_for_package(pkg, pkg_hashes.view_of(), build_out_dir, eff_env, opts, http_opts, silent)?
+        let .Some((whl_path, _)) = got else { return 1 }
+        wheel_paths.push(whl_path)
+    }
+
+    // Ensure destination directories exist
+    std.sys.Fs.make_dir_all(scheme.purelib)?
+    if scheme.platlib != scheme.purelib {
+        std.sys.Fs.make_dir_all(scheme.platlib)?
+    }
+
+    if !silent {
+        let pkg_names: Vec<str> = []
+        for pkg in to_install {
+            pkg_names.push(pkg.name.clone())
+        }
+        let joined_names = std.text.join(pkg_names, ", ")
+        write_out_str("Installing collected packages: $joined_names\n")?
+    }
+
+    // Uninstall existing versions and install new wheels
+    let installed_labels: Vec<str> = []
+    let all_py_files: Vec<str> = []
+    let all_scripts: Vec<str> = []
+
+    for idx in 0..to_install.len() {
+        let pkg = to_install[idx]
+        let whl_path = wheel_paths[idx]
+
+        // Uninstall existing distribution when upgrading or reinstalling
+        if !opts.ignore_installed && opts.target.is_none() {
+            if installed_map.get_view(pkg.normalized_name) is .Some(old_dist_v) {
+                let old_dist = old_dist_v.to_owned()
+                if !silent {
+                    write_out_str("  Attempting uninstall: ${old_dist.name}\n")?
+                    write_out_str("    Found existing installation: ${old_dist.name} ${old_dist.version}\n")?
+                    write_out_str("    Uninstalling ${old_dist.name}-${old_dist.version}:\n")?
+                }
+                let _ = uninstall_dist(old_dist, env, true)?
+                if !silent {
+                    write_out_str("      Successfully uninstalled ${old_dist.name}-${old_dist.version}\n")?
+                }
+            }
+        }
+
+        let wopts = WheelInstallOptions {
+            target_dir: opts.target.clone()
+            prefix_dir: opts.prefix.clone()
+            root_dir: opts.root.clone()
+            user_install: opts.user
+            compile_pyc: false
+            requested: pkg.requested
+            direct_url: make_direct_url(pkg)
+            installer_name: "pip"
+        }
+
+        let inst_res: Option<WheelInstallResult> = try {
+            Option.Some(install_wheel(whl_path, eff_env, wopts)?)
+        } catch {
+            WheelError { path, message } => {
+                write_err_str("ERROR: Failed installing wheel '$path': $message")
+                Option.None
+            }
+        }
+        let .Some(res) = inst_res else { return 1 }
+
+        installed_labels.push("${res.name}-${res.version}")
+        for fpath in res.installed_files {
+            if fpath.ends_with(".py") {
+                all_py_files.push(fpath.clone())
+            }
+        }
+        for sc in res.script_files {
+            all_scripts.push(path_basename(sc))
+        }
+    }
+
+    // Batch-compile installed .py files into .pyc bytecode in minimal Python invocations
+    if opts.compile_pyc && !opts.no_compile && all_py_files.len() > 0 {
+        compile_pyc_files(env, all_py_files.view_of())
+    }
+
+    // Warn if scripts were installed outside PATH
+    if all_scripts.len() > 0 && !opts.no_warn_script_location && !silent {
+        let path_env = std.sys.Env.var("PATH") ?? ""
+        if !path_contains_dir(path_env, scheme.scripts) {
+            let script_list = std.text.join(all_scripts, ", ")
+            write_err_str("  WARNING: The scripts $script_list are installed in '${scheme.scripts}' which is not on PATH.\n  Consider adding this directory to PATH or, if you prefer to suppress this warning, use --no-warn-script-location.")
+        }
+    }
+
+    if opts.report_path is .Some(rp) {
+        write_install_report(rp, to_install.view_of(), eff_env)?
+    }
+
+    if !silent && installed_labels.len() > 0 {
+        let summary = std.text.join(installed_labels, " ")
+        write_out_str("Successfully installed $summary\n")?
+    }
+
+    0
+}
+
+/// `pip download` command implementation (100% pip 26.x compatible).
+pub fn cmd_download(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+} fails { std.sys.IoError } {
+    let eff_g = g.clone()
+    let parsed_opts = parse_install_like_args(args, "download", mut eff_g)
+    let .Some(opts) = parsed_opts else { return 1 }
+
+    if opts.show_help {
+        print_download_help()?
+        return 0
+    }
+
+    let venv_hint = if env.is_venv { env.prefix.clone() } else { "" }
+    apply_install_env_and_config(mut opts, eff_g, "download", venv_hint)
+
+    let collected = collect_requirements_and_constraints(mut opts, "download")?
+    let .Some((reqs, constraints)) = collected else { return 1 }
+
+    let silent = eff_g.quiet > 0
+    let eff_env = apply_cross_platform_env(env, opts)
+    let http_opts = make_http_options(eff_g, opts.trusted_hosts.view_of())
+    let index_cfg = install_build_index_config(opts, http_opts.clone())
+    let hash_map = build_required_hashes_map(reqs.view_of())
+    let res_opts = build_resolve_options(opts, constraints, hash_map.clone(), true)
+
+    let empty_installed: Vec<InstalledDist> = []
+    let resolve_res: Option<Vec<ResolvedPackage>> = try {
+        Option.Some(resolve_dependencies(
+            reqs.view_of(),
+            eff_env,
+            empty_installed.view_of(),
+            index_cfg,
+            res_opts
+        )?)
+    } catch {
+        ResolveError { message } => {
+            write_err_str("ERROR: $message")
+            Option.None
+        }
+    }
+    let .Some(resolved) = resolve_res else { return 1 }
+
+    std.sys.Fs.make_dir_all(opts.dest_dir)?
+    let downloaded_names: Vec<str> = []
+
+    for pkg in resolved {
+        let pkg_hashes = lookup_pkg_hashes(pkg.normalized_name, hash_map)
+        if pkg.candidate is .Some(cand) {
+            let src_opt = download_candidate_archive(cand, pkg_hashes.view_of(), http_opts, silent)?
+            let .Some(src_path) = src_opt else { return 1 }
+
+            if !verify_required_hashes(src_path, pkg.name, pkg_hashes.view_of(), opts.require_hashes)? {
+                return 1
+            }
+
+            let dst_path = std.path.join(opts.dest_dir, cand.filename)
+            if std.path.normalize(src_path) != std.path.normalize(dst_path) {
+                copy_file_bytes(src_path, dst_path)?
+            }
+            if !silent {
+                write_out_str("Saved $dst_path\n")?
+            }
+            downloaded_names.push(pkg.name.clone())
+        } else if pkg.local_path is .Some(lp) {
+            if lp.ends_with(".whl") || lp.ends_with(".tar.gz") || lp.ends_with(".zip") || lp.ends_with(".tgz") {
+                let fname = path_basename(lp)
+                let dst_path = std.path.join(opts.dest_dir, fname)
+                if std.path.normalize(lp) != std.path.normalize(dst_path) {
+                    copy_file_bytes(lp, dst_path)?
+                }
+                if !silent {
+                    write_out_str("Saved $dst_path\n")?
+                }
+                downloaded_names.push(pkg.name.clone())
+            } else {
+                let built_res: Option<str> = try {
+                    Option.Some(build_wheel_from_source(lp, opts.dest_dir, eff_env, opts.no_build_isolation, false, silent)?)
+                } catch {
+                    WheelError { path, message } => {
+                        write_err_str("ERROR: Failed packaging '$path': $message")
+                        Option.None
+                    }
+                }
+                let .Some(whl_path) = built_res else { return 1 }
+                if !silent {
+                    write_out_str("Saved $whl_path\n")?
+                }
+                downloaded_names.push(pkg.name.clone())
+            }
+        }
+    }
+
+    if !silent && downloaded_names.len() > 0 {
+        let joined = std.text.join(downloaded_names, " ")
+        write_out_str("Successfully downloaded $joined\n")?
+    }
+
+    0
+}
+
+/// `pip wheel` command implementation (100% pip 26.x compatible).
+pub fn cmd_wheel(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+} fails { std.sys.IoError } {
+    let eff_g = g.clone()
+    let parsed_opts = parse_install_like_args(args, "wheel", mut eff_g)
+    let .Some(opts) = parsed_opts else { return 1 }
+
+    if opts.show_help {
+        print_wheel_help()?
+        return 0
+    }
+
+    let venv_hint = if env.is_venv { env.prefix.clone() } else { "" }
+    apply_install_env_and_config(mut opts, eff_g, "wheel", venv_hint)
+
+    let collected = collect_requirements_and_constraints(mut opts, "wheel")?
+    let .Some((reqs, constraints)) = collected else { return 1 }
+
+    let silent = eff_g.quiet > 0
+    let eff_env = apply_cross_platform_env(env, opts)
+    let http_opts = make_http_options(eff_g, opts.trusted_hosts.view_of())
+    let index_cfg = install_build_index_config(opts, http_opts.clone())
+    let hash_map = build_required_hashes_map(reqs.view_of())
+    let res_opts = build_resolve_options(opts, constraints, hash_map.clone(), true)
+
+    let empty_installed: Vec<InstalledDist> = []
+    let resolve_res: Option<Vec<ResolvedPackage>> = try {
+        Option.Some(resolve_dependencies(
+            reqs.view_of(),
+            eff_env,
+            empty_installed.view_of(),
+            index_cfg,
+            res_opts
+        )?)
+    } catch {
+        ResolveError { message } => {
+            write_err_str("ERROR: $message")
+            Option.None
+        }
+    }
+    let .Some(resolved) = resolve_res else { return 1 }
+
+    std.sys.Fs.make_dir_all(opts.wheel_dir)?
+    let built_names: Vec<str> = []
+
+    for pkg in resolved {
+        let pkg_hashes = lookup_pkg_hashes(pkg.normalized_name, hash_map)
+        let got = obtain_wheel_for_package(pkg, pkg_hashes.view_of(), opts.wheel_dir, eff_env, opts, http_opts, silent)?
+        let .Some((whl_path, was_built)) = got else { return 1 }
+
+        let fname = path_basename(whl_path)
+        let dst_path = std.path.join(opts.wheel_dir, fname)
+        if std.path.normalize(whl_path) != std.path.normalize(dst_path) {
+            copy_file_bytes(whl_path, dst_path)?
+        }
+
+        if was_built {
+            built_names.push(pkg.name.clone())
+            if !silent {
+                write_out_str("  Created wheel for ${pkg.name}: filename=$fname\n")?
+                write_out_str("  Stored in directory: ${std.path.normalize(opts.wheel_dir)}\n")?
+            }
+        } else if !silent {
+            write_out_str("Saved $dst_path\n")?
+        }
+    }
+
+    if !silent && built_names.len() > 0 {
+        let joined = std.text.join(built_names, " ")
+        write_out_str("Successfully built $joined\n")?
+    }
+
+    0
+}

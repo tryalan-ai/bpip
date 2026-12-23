@@ -1,0 +1,638 @@
+namespace bpip
+
+@derive(Eq, Show)
+pub struct ConfigEntry {
+    pub section: str
+    pub key: str
+    pub value: str
+}
+
+@derive(Eq, Show)
+pub struct PipConfig {
+    pub entries: Vec<ConfigEntry> = []
+}
+
+/// Normalize a pip config key: trim, ASCII lowercase, replace '_' with '-'.
+priv fn normalize_cfg_key(k: str) -> str {
+    let t = k.trim()
+    let out = std.bytes.Bytes.with_capacity(t.len())
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b == '_' {
+            out.push_byte('-')
+        } else if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? to_ascii_lower(t)
+}
+
+priv fn normalize_cfg_section(s: str) -> str {
+    to_ascii_lower(s.trim())
+}
+
+/// Parse an INI-style pip.conf file into ConfigEntry items.
+/// Supports `[section]` headers, `key = value` or `key: value`, `#`/`;` full-line comments,
+/// and indented multi-line continuation values (matching Python's RawConfigParser).
+pub fn parse_ini(text: str) -> Vec<ConfigEntry> {
+    let entries: Vec<ConfigEntry> = []
+    let current_section = "global"
+    let lines = text.lines()
+
+    for line in lines {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let first = trimmed.byte(0)
+        if first == '#' || first == ';' {
+            continue
+        }
+
+        // Indented continuation line appends to previous entry value
+        let raw_first = line.byte(0)
+        if (raw_first == ' ' || raw_first == '\t') && entries.len() > 0 {
+            let last_idx = entries.len() - 1
+            let prev = entries[last_idx].clone()
+            let new_val = if prev.value.is_empty() {
+                trimmed.clone()
+            } else {
+                "${prev.value}\n$trimmed"
+            }
+            entries[last_idx] = ConfigEntry {
+                section: prev.section
+                key: prev.key
+                value: new_val
+            }
+            continue
+        }
+
+        // Section header: [name]
+        if first == '[' {
+            let close = (try trimmed.find("]")).ok()
+            if close is .Some(end_idx) {
+                let sec_view: view str = trimmed[1..end_idx]
+                let sec = sec_view.to_owned().trim()
+                if !sec.is_empty() {
+                    current_section = sec
+                }
+            }
+            continue
+        }
+
+        // Key-value pair separated by '=' or ':'
+        let sep_idx: Option<u64> = .None
+        for i in 0..trimmed.len() {
+            let b = trimmed.byte(i)
+            if b == '=' || b == ':' {
+                sep_idx = .Some(i)
+                break
+            }
+        }
+        if sep_idx is .Some(pos) {
+            let k_view: view str = trimmed[0..pos]
+            let v_view: view str = trimmed[pos + 1..trimmed.len()]
+            let key = k_view.to_owned().trim()
+            let value = v_view.to_owned().trim()
+            if !key.is_empty() {
+                entries.push(ConfigEntry {
+                    section: current_section.clone()
+                    key
+                    value
+                })
+            }
+        }
+    }
+
+    entries
+}
+
+/// Format ConfigEntry items back into a clean INI document grouped by section.
+pub fn format_ini(entries: [ConfigEntry]) -> str {
+    if entries.len() == 0 {
+        return ""
+    }
+    let sections: Vec<str> = []
+    let seen_sections: Set<str> = Set.new()
+    for i in 0..entries.len() {
+        let norm_sec = normalize_cfg_section(entries[i].section)
+        if !seen_sections.contains(norm_sec) {
+            seen_sections.insert(norm_sec)
+            sections.push(entries[i].section.trim())
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    for s_idx in 0..sections.len() {
+        let sec = sections[s_idx]
+        let norm_sec = normalize_cfg_section(sec)
+        if s_idx > 0 {
+            out.push_byte('\n')
+        }
+        out.push_byte('[')
+        out.push_str(sec)
+        out.push_str("]\n")
+        for i in 0..entries.len() {
+            if normalize_cfg_section(entries[i].section) == norm_sec {
+                out.push_str(entries[i].key)
+                out.push_str(" = ")
+                let val_lines = entries[i].value.lines()
+                if val_lines.len() <= 1 {
+                    out.push_str(entries[i].value)
+                    out.push_byte('\n')
+                } else {
+                    for li in 0..val_lines.len() {
+                        if li > 0 {
+                            out.push_str("    ")
+                        }
+                        out.push_str(val_lines[li])
+                        out.push_byte('\n')
+                    }
+                }
+            }
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_macos_env() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("__CF_USER_TEXT_ENCODING").is_some() {
+        return true
+    }
+    if std.sys.Env.var("OSTYPE") is .Some(ost) {
+        if to_ascii_lower(ost).starts_with("darwin") {
+            return true
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(h) {
+        if h.starts_with("/Users/") {
+            return true
+        }
+    }
+    false
+}
+
+/// Return `(global_path, user_path, site_path)` honoring `PIP_CONFIG_FILE`,
+/// `XDG_CONFIG_HOME`, `HOME`, macOS Application Support, `~/.config/pip/pip.conf`,
+/// and `<venv_prefix>/pip.conf`.
+pub fn config_file_paths(venv_prefix: str) -> (str, str, str) needs { std.sys.Env } {
+    let macos = is_macos_env()
+    let home = std.sys.Env.var("HOME") ?? ""
+    let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    let env_cfg = std.sys.Env.var("PIP_CONFIG_FILE") ?? ""
+
+    let global_path = if macos {
+        "/Library/Application Support/pip/pip.conf"
+    } else {
+        "/etc/pip.conf"
+    }
+
+    let user_path = if !env_cfg.is_empty() {
+        env_cfg
+    } else if !xdg.is_empty() {
+        std.path.join(xdg, "pip/pip.conf")
+    } else if !home.is_empty() {
+        std.path.join(home, ".config/pip/pip.conf")
+    } else {
+        "pip.conf"
+    }
+
+    let site_path = if !venv_prefix.is_empty() {
+        std.path.join(venv_prefix, "pip.conf")
+    } else {
+        ""
+    }
+
+    (global_path, user_path, site_path)
+}
+
+priv fn path_exists_safe(path: str) -> bool needs { std.sys.Fs } {
+    if path.is_empty() {
+        return false
+    }
+    (try std.sys.Fs.exists(path)).ok() ?? false
+}
+
+priv fn read_ini_file_into(path: str, mut entries: Vec<ConfigEntry>) needs { std.sys.Fs } {
+    if path.is_empty() {
+        return
+    }
+    let text_opt: Option<str> = try std.sys.Fs.read_text(path)
+    if text_opt is .Some(text) {
+        let parsed = parse_ini(text)
+        for e in parsed {
+            entries.push(e.clone())
+        }
+    }
+}
+
+/// Candidate user config files in ascending precedence order (legacy -> App Support -> XDG).
+priv fn user_config_candidates() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let env_cfg = std.sys.Env.var("PIP_CONFIG_FILE") ?? ""
+    if !env_cfg.is_empty() {
+        if env_cfg != "/dev/null" && !eq_ascii_icase(env_cfg, "NUL") {
+            out.push(env_cfg)
+        }
+        return out
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    let macos = is_macos_env()
+
+    if !home.is_empty() {
+        out.push(std.path.join(home, ".pip/pip.conf"))
+        if macos {
+            out.push(std.path.join(home, "Library/Application Support/pip/pip.conf"))
+        }
+    }
+    if !xdg.is_empty() {
+        let p = std.path.join(xdg, "pip/pip.conf")
+        if !out.contains(p) {
+            out.push(p)
+        }
+    } else if !home.is_empty() {
+        let p = std.path.join(home, ".config/pip/pip.conf")
+        if !out.contains(p) {
+            out.push(p)
+        }
+    }
+    out
+}
+
+priv fn global_config_candidates() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    if is_macos_env() {
+        out.push("/Library/Application Support/pip/pip.conf")
+    } else {
+        out.push("/etc/pip.conf")
+    }
+    out
+}
+
+priv fn load_env_config_entries(mut entries: Vec<ConfigEntry>) needs { std.sys.Env } {
+    let vars = std.sys.Env.vars_bytes()
+    for i in 0..vars.len() {
+        let k_res = try vars[i].key.to_str()
+        let v_res = try vars[i].value.to_str()
+        if k_res is .Ok(k) && v_res is .Ok(v) {
+            if k.starts_with("PIP_") && k.len() > 4 {
+                if k == "PIP_CONFIG_FILE" || k == "PIP_IS_CI" || k == "PIP_BUILD_TRACKER" || k == "PIP_REQ_TRACKER" {
+                    continue
+                }
+                let suffix: view str = k[4..k.len()]
+                let norm_key = normalize_cfg_key(suffix.to_owned())
+                if !norm_key.is_empty() {
+                    entries.push(ConfigEntry {
+                        section: ":env:"
+                        key: norm_key
+                        value: v
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// Load merged pip configuration from global, user, site files and `PIP_*` environment variables.
+/// When `isolated` is true, ignores all config files and environment variables.
+pub fn load_pip_config(isolated: bool, venv_prefix: str) -> PipConfig needs { std.sys.Fs, std.sys.Env } {
+    if isolated {
+        return PipConfig { entries: [] }
+    }
+    let entries: Vec<ConfigEntry> = []
+    let (_, _, site_path) = config_file_paths(venv_prefix)
+    let env_cfg = std.sys.Env.var("PIP_CONFIG_FILE") ?? ""
+
+    if !env_cfg.is_empty() {
+        // PIP_CONFIG_FILE overrides global and user config files
+        if env_cfg != "/dev/null" && !eq_ascii_icase(env_cfg, "NUL") {
+            read_ini_file_into(env_cfg, mut entries)
+        }
+    } else {
+        let globals = global_config_candidates()
+        for p in globals {
+            read_ini_file_into(p, mut entries)
+        }
+        let users = user_config_candidates()
+        for p in users {
+            read_ini_file_into(p, mut entries)
+        }
+    }
+
+    if !site_path.is_empty() {
+        read_ini_file_into(site_path, mut entries)
+    }
+
+    load_env_config_entries(mut entries)
+
+    PipConfig { entries }
+}
+
+priv fn find_last_entry(entries: [ConfigEntry], norm_section: str, norm_key: str) -> Option<str> {
+    let i = entries.len()
+    while i > 0 {
+        i -= 1
+        if normalize_cfg_section(entries[i].section) == norm_section && normalize_cfg_key(entries[i].key) == norm_key {
+            return .Some(entries[i].value.clone())
+        }
+    }
+    .None
+}
+
+/// Look up a config value: checks `:env:` (highest precedence), then `section`, then `global`.
+/// Section and key comparison is case-insensitive and normalizes `-` and `_`.
+pub fn PipConfig.get(cfg: PipConfig, section: str, key: str) -> Option<str> {
+    let norm_sec = normalize_cfg_section(section)
+    let norm_key = normalize_cfg_key(key)
+    let view = cfg.entries.view_of()
+
+    if norm_sec != ":env:" {
+        if find_last_entry(view, ":env:", norm_key) is .Some(v) {
+            return .Some(v)
+        }
+    }
+    if find_last_entry(view, norm_sec, norm_key) is .Some(v) {
+        return .Some(v)
+    }
+    if norm_sec != "global" {
+        if find_last_entry(view, "global", norm_key) is .Some(v) {
+            return .Some(v)
+        }
+    }
+    .None
+}
+
+priv fn split_dotted_key(name: str) -> Option<(str, str)> {
+    let dot = (try name.find(".")).ok()
+    let .Some(idx) = dot else { return .None }
+    let sec_view: view str = name[0..idx]
+    let key_view: view str = name[idx + 1..name.len()]
+    let sec = sec_view.to_owned().trim()
+    let key = key_view.to_owned().trim()
+    if sec.is_empty() || key.is_empty() {
+        return .None
+    }
+    .Some((sec, key))
+}
+
+priv fn write_ini_file(path: str, entries: [ConfigEntry]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(path)).ok() is .Some(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+    }
+    let content = format_ini(entries)
+    std.sys.write_text(path, content)?
+}
+
+priv fn print_config_list(entries: [ConfigEntry]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // Deduplicate by normalized (section, key) keeping the last (highest precedence) value
+    let merged: Map<str, str> = Map.new()
+    let keys: Vec<str> = []
+    for i in 0..entries.len() {
+        let sec = normalize_cfg_section(entries[i].section)
+        let key = normalize_cfg_key(entries[i].key)
+        let full = "$sec.$key"
+        if !merged.contains(full) {
+            keys.push(full.clone())
+        }
+        merged.insert(full, entries[i].value.clone())
+    }
+    sort_strs_icase(mut keys)
+    for k in keys {
+        if merged.get_view(k) is .Some(v) {
+            let val = v.to_owned()
+            std.sys.Stdio.write_out("$k='$val'\n")?
+        }
+    }
+}
+
+priv fn print_debug_file(path: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let exists = path_exists_safe(path)
+    let ex_str = if exists { "True" } else { "False" }
+    std.sys.Stdio.write_out("  $path, exists: $ex_str\n")?
+    if exists {
+        let text_opt: Option<str> = try std.sys.Fs.read_text(path)
+        if text_opt is .Some(text) {
+            let parsed = parse_ini(text)
+            for e in parsed {
+                let sec = normalize_cfg_section(e.section)
+                let key = normalize_cfg_key(e.key)
+                std.sys.Stdio.write_out("    $sec.$key: ${e.value}\n")?
+            }
+        }
+    }
+}
+
+/// Implement `pip config [<file-option>] list|get|set|unset|debug`.
+pub fn run_config_command(args: [str], isolated: bool, venv_prefix: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let use_global = false
+    let use_user = false
+    let use_site = false
+    let pos_args: Vec<str> = []
+
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--global" {
+            use_global = true
+        } else if a == "--user" {
+            use_user = true
+        } else if a == "--site" {
+            use_site = true
+        } else if a == "--editor" {
+            i += 1
+        } else if a.starts_with("--editor=") {
+            // ignored
+        } else if a == "-h" || a == "--help" {
+            std.sys.Stdio.write_out("Usage:\n  pip config [<file-option>] list\n  pip config [<file-option>] get name\n  pip config [<file-option>] set name value\n  pip config [<file-option>] unset name\n  pip config [<file-option>] debug\n\nConfig Options:\n  --global    Use the system-wide configuration file only\n  --user      Use the user configuration file only\n  --site      Use the current environment configuration file only\n")?
+            return 0
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("ERROR: no such option: $a")
+            return 2
+        } else {
+            pos_args.push(a.clone())
+        }
+        i += 1
+    }
+
+    let variant_count: u64 = (if use_global { 1 } else { 0 }) + (if use_user { 1 } else { 0 }) + (if use_site { 1 } else { 0 })
+    if variant_count > 1 {
+        std.sys.Stdio.eprintln("ERROR: Need at most one of --global, --user, --site")
+        return 1
+    }
+
+    if pos_args.len() == 0 {
+        std.sys.Stdio.eprintln("ERROR: Need an action (debug, edit, get, list, set, unset) to perform.")
+        return 1
+    }
+
+    let action = pos_args[0]
+    let (global_path, user_path, site_path) = config_file_paths(venv_prefix)
+
+    // Determine single target path when a scope flag is passed or for set/unset
+    let target_path = if use_global {
+        global_path.clone()
+    } else if use_user {
+        user_path.clone()
+    } else if use_site {
+        if site_path.is_empty() {
+            std.sys.Stdio.eprintln("ERROR: Could not determine site configuration file (no virtual environment active)")
+            return 1
+        }
+        site_path.clone()
+    } else {
+        // Default write target: site if active and exists, else user
+        if !site_path.is_empty() && path_exists_safe(site_path) {
+            site_path.clone()
+        } else {
+            user_path.clone()
+        }
+    }
+
+    if action == "list" {
+        if variant_count == 1 {
+            let entries: Vec<ConfigEntry> = []
+            read_ini_file_into(target_path, mut entries)
+            print_config_list(entries.view_of())?
+        } else {
+            let cfg = load_pip_config(isolated, venv_prefix)
+            print_config_list(cfg.entries.view_of())?
+        }
+        return 0
+    }
+
+    if action == "debug" {
+        let env_cfg = std.sys.Env.var("PIP_CONFIG_FILE") ?? ""
+        std.sys.Stdio.write_out("env_var:\n")?
+        if !env_cfg.is_empty() {
+            std.sys.Stdio.write_out("  PIP_CONFIG_FILE='$env_cfg'\n")?
+        }
+        std.sys.Stdio.write_out("env:\n")?
+        if !isolated {
+            let env_entries: Vec<ConfigEntry> = []
+            load_env_config_entries(mut env_entries)
+            for e in env_entries {
+                std.sys.Stdio.write_out("  ${e.key}='${e.value}'\n")?
+            }
+        }
+        std.sys.Stdio.write_out("global:\n")?
+        let globals = global_config_candidates()
+        for p in globals {
+            print_debug_file(p)?
+        }
+        std.sys.Stdio.write_out("site:\n")?
+        if !site_path.is_empty() {
+            print_debug_file(site_path)?
+        }
+        std.sys.Stdio.write_out("user:\n")?
+        let users = user_config_candidates()
+        for p in users {
+            print_debug_file(p)?
+        }
+        return 0
+    }
+
+    if action == "get" {
+        if pos_args.len() < 2 {
+            std.sys.Stdio.eprintln("ERROR: Got unexpected number of arguments, expected 1. (example: \"pip config get global.index-url\")")
+            return 1
+        }
+        let name = pos_args[1]
+        let .Some((sec, key)) = split_dotted_key(name) else {
+            std.sys.Stdio.eprintln("ERROR: Section and key must be separated by a dot: $name")
+            return 1
+        }
+        let norm_sec = normalize_cfg_section(sec)
+        let norm_key = normalize_cfg_key(key)
+        let entries: Vec<ConfigEntry> = if variant_count == 1 {
+            let es: Vec<ConfigEntry> = []
+            read_ini_file_into(target_path, mut es)
+            es
+        } else {
+            load_pip_config(isolated, venv_prefix).entries
+        }
+        if find_last_entry(entries.view_of(), norm_sec, norm_key) is .Some(val) {
+            std.sys.Stdio.write_out("$val\n")?
+            return 0
+        }
+        std.sys.Stdio.eprintln("ERROR: No such key - $name")
+        return 1
+    }
+
+    if action == "set" {
+        if pos_args.len() < 3 {
+            std.sys.Stdio.eprintln("ERROR: Got unexpected number of arguments, expected 2. (example: \"pip config set global.index-url https://example.org/simple\")")
+            return 1
+        }
+        let name = pos_args[1]
+        let value = pos_args[2]
+        let .Some((sec, key)) = split_dotted_key(name) else {
+            std.sys.Stdio.eprintln("ERROR: Section and key must be separated by a dot: $name")
+            return 1
+        }
+        let norm_sec = normalize_cfg_section(sec)
+        let norm_key = normalize_cfg_key(key)
+        let entries: Vec<ConfigEntry> = []
+        read_ini_file_into(target_path, mut entries)
+        let updated = false
+        for idx in 0..entries.len() {
+            if normalize_cfg_section(entries[idx].section) == norm_sec && normalize_cfg_key(entries[idx].key) == norm_key {
+                entries[idx] = ConfigEntry {
+                    section: sec.clone()
+                    key: key.clone()
+                    value: value.clone()
+                }
+                updated = true
+            }
+        }
+        if !updated {
+            entries.push(ConfigEntry {
+                section: sec
+                key
+                value: value.clone()
+            })
+        }
+        std.sys.Stdio.write_out("Writing to $target_path\n")?
+        write_ini_file(target_path, entries.view_of())?
+        return 0
+    }
+
+    if action == "unset" {
+        if pos_args.len() < 2 {
+            std.sys.Stdio.eprintln("ERROR: Got unexpected number of arguments, expected 1. (example: \"pip config unset global.index-url\")")
+            return 1
+        }
+        let name = pos_args[1]
+        let .Some((sec, key)) = split_dotted_key(name) else {
+            std.sys.Stdio.eprintln("ERROR: Section and key must be separated by a dot: $name")
+            return 1
+        }
+        let norm_sec = normalize_cfg_section(sec)
+        let norm_key = normalize_cfg_key(key)
+        let entries: Vec<ConfigEntry> = []
+        read_ini_file_into(target_path, mut entries)
+        let kept: Vec<ConfigEntry> = []
+        let removed = false
+        for e in entries {
+            if normalize_cfg_section(e.section) == norm_sec && normalize_cfg_key(e.key) == norm_key {
+                removed = true
+            } else {
+                kept.push(e.clone())
+            }
+        }
+        if !removed {
+            std.sys.Stdio.eprintln("ERROR: No such key - $name")
+            return 1
+        }
+        std.sys.Stdio.write_out("Writing to $target_path\n")?
+        write_ini_file(target_path, kept.view_of())?
+        return 0
+    }
+
+    std.sys.Stdio.eprintln("ERROR: Need an action (debug, edit, get, list, set, unset) to perform. Got: $action")
+    1
+}

@@ -1,0 +1,660 @@
+namespace bpip
+
+pub struct WheelInstallOptions {
+    pub target_dir: Option<str> = .None
+    pub prefix_dir: Option<str> = .None
+    pub root_dir: Option<str> = .None
+    pub user_install: bool = false
+    pub compile_pyc: bool = true
+    pub requested: bool = true
+    pub direct_url: Option<DirectUrl> = .None
+    pub installer_name: str = "pip"
+}
+
+pub struct WheelInstallResult {
+    pub name: str
+    pub version: str
+    pub dist_info_dir: str
+    pub installed_files: Vec<str>
+    pub script_files: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct WheelError {
+    pub path: str
+    pub message: str
+}
+
+/// Generous ZIP limits so large wheels (e.g. numpy, scipy, torch, llvm) never fail default caps.
+pub fn wheel_zip_options() -> zip.Options {
+    zip.Options {
+        max_entries: 131_072
+        max_archive_bytes: 1_073_741_824
+        max_entry_bytes: 536_870_912
+        max_inflated_bytes: 2_147_483_648
+        max_inflate_bytes: 536_870_912
+    }
+}
+
+priv struct InstallScheme {
+    pub purelib: str
+    pub platlib: str
+    pub headers: str
+    pub scripts: str
+    pub data: str
+}
+
+priv fn python_major_minor(version: str) -> str {
+    let parts = version.trim().split(".")
+    if parts.len() >= 2 {
+        "${parts[0]}.${parts[1]}"
+    } else if parts.len() == 1 && !parts[0].is_empty() {
+        parts[0].clone()
+    } else {
+        "3"
+    }
+}
+
+priv fn apply_root_dir(root: str, path: str) -> str {
+    let stripped = path.clone()
+    while stripped.starts_with("/") {
+        let rest: view str = stripped[1..stripped.len()]
+        stripped = rest.to_owned()
+    }
+    std.path.join(root, stripped)
+}
+
+priv fn compute_scheme(env: PythonEnv, opts: WheelInstallOptions, dist_name: str) -> InstallScheme {
+    let purelib = env.purelib.clone()
+    let platlib = env.platlib.clone()
+    let headers = env.headers.clone()
+    let scripts = env.scripts.clone()
+    let data = env.data.clone()
+
+    if opts.target_dir is .Some(target) {
+        let norm_target = std.path.normalize(target)
+        purelib = norm_target.clone()
+        platlib = norm_target.clone()
+        scripts = std.path.join(norm_target, "bin")
+        headers = std.path.join(norm_target, "include")
+        data = norm_target
+    } else if opts.prefix_dir is .Some(prefix) {
+        let norm_prefix = std.path.normalize(prefix)
+        let mm = python_major_minor(env.version)
+        let site = std.path.join(norm_prefix, "lib/python$mm/site-packages")
+        purelib = site.clone()
+        platlib = site
+        scripts = std.path.join(norm_prefix, "bin")
+        headers = std.path.join(norm_prefix, "include/python$mm")
+        data = norm_prefix
+    } else if opts.user_install {
+        purelib = env.user_site.clone()
+        platlib = env.user_site.clone()
+        scripts = env.user_scripts.clone()
+        let user_base = (try std.path.parent(env.user_scripts)).ok() ?? env.data.clone()
+        headers = std.path.join(user_base, "include")
+        data = user_base
+    }
+
+    if !dist_name.is_empty() && !headers.is_empty() {
+        headers = std.path.join(headers, wheel_escaped_name(dist_name))
+    }
+
+    if opts.root_dir is .Some(root) {
+        let norm_root = std.path.normalize(root)
+        purelib = apply_root_dir(norm_root, purelib)
+        platlib = apply_root_dir(norm_root, platlib)
+        headers = apply_root_dir(norm_root, headers)
+        scripts = apply_root_dir(norm_root, scripts)
+        data = apply_root_dir(norm_root, data)
+    }
+
+    InstallScheme { purelib, platlib, headers, scripts, data }
+}
+
+priv fn ensure_dir(dir: str, mut created: Set<str>) needs { std.sys.Fs } fails { WheelError } {
+    if dir.is_empty() || created.contains(dir) {
+        return
+    }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+    } catch {
+        std.sys.IoError { kind, path } => fail WheelError {
+            path: path.clone()
+            message: "failed to create directory '$dir': ${kind.message()}"
+        }
+    }
+    let _ = created.insert(dir.clone())
+}
+
+priv fn set_executable(path: str) needs { std.sys.Fs } {
+    let opened = try {
+        std.sys.Fs.open(path, .Read)?
+    } catch {
+        std.sys.IoError { .. } => return
+    }
+    try {
+        std.sys.set_file_mode(opened, 493u32)?
+    } catch {
+        std.sys.IoError { .. } => ()
+    }
+    std.sys.Fs.close_quiet(move opened)
+}
+
+priv fn is_safe_archive_path(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") || path.contains("\\") {
+        return false
+    }
+    for i in 0..path.len() {
+        if path.byte(i) == 0u8 {
+            return false
+        }
+    }
+    let parts = path.split("/")
+    for seg in parts {
+        if seg == ".." {
+            return false
+        }
+    }
+    true
+}
+
+priv fn split_first_segment(path: str) -> Option<(str, str)> {
+    let slash = (try path.find("/")).ok()
+    let .Some(idx) = slash else { return .None }
+    let head: view str = path[0..idx]
+    let tail: view str = path[idx + 1..path.len()]
+    .Some((head.to_owned(), tail.to_owned()))
+}
+
+priv fn format_shebang_line(executable: str, args_suffix: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(executable.len() + args_suffix.len() + 64)
+    if executable.contains(" ") || executable.contains("\t") {
+        out.push_str("#!/bin/sh\n'''exec' '")
+        out.push_str(executable.replace("'", "'\"'\"'"))
+        out.push_str("'")
+        if !args_suffix.is_empty() {
+            out.push_str(args_suffix)
+        }
+        out.push_str(" \"")
+        out.push_byte('$')
+        out.push_str("0\" \"")
+        out.push_byte('$')
+        out.push_str("@\"\n' '''\n")
+    } else {
+        out.push_str("#!")
+        out.push_str(executable)
+        out.push_str(args_suffix)
+        out.push_byte('\n')
+    }
+    out.to_str() ?? "#!$executable\n"
+}
+
+/// Per PEP 427, rewrite `#!python` (and optional arguments) at the start of a script to `#!<env.executable>`.
+priv fn rewrite_script_shebang(content: [u8], executable: str) -> Vec<u8> {
+    if content.len() < 8 {
+        let copy: Vec<u8> = Vec.with_capacity<u8>(content.len())
+        for i in 0..content.len() { copy.push(content[i]) }
+        return copy
+    }
+    if content[0] != '#' || content[1] != '!' {
+        let copy: Vec<u8> = Vec.with_capacity<u8>(content.len())
+        for i in 0..content.len() { copy.push(content[i]) }
+        return copy
+    }
+    let nl: u64 = content.len()
+    for i in 2..content.len() {
+        if content[i] == '\n' {
+            nl = i
+            break
+        }
+    }
+    let line_end = if nl > 2 && content[nl - 1] == '\r' { nl - 1 } else { nl }
+    let first_line = std.text.from_utf8_lossy(content[2..line_end])
+    let trimmed = first_line.trim()
+    let matched_prefix_len: Option<u64> = .None
+    if trimmed == "python" || trimmed == "pythonw" || trimmed == "python3" {
+        matched_prefix_len = .Some(trimmed.len())
+    } else if trimmed.starts_with("python ") || trimmed.starts_with("python\t") {
+        matched_prefix_len = .Some(6)
+    } else if trimmed.starts_with("pythonw ") || trimmed.starts_with("pythonw\t") {
+        matched_prefix_len = .Some(7)
+    } else if trimmed.starts_with("python3 ") || trimmed.starts_with("python3\t") {
+        matched_prefix_len = .Some(7)
+    }
+
+    let .Some(plen) = matched_prefix_len else {
+        let copy: Vec<u8> = Vec.with_capacity<u8>(content.len())
+        for i in 0..content.len() { copy.push(content[i]) }
+        return copy
+    }
+
+    let suffix_view: view str = trimmed[plen..trimmed.len()]
+    let shebang = format_shebang_line(executable, suffix_view.to_owned())
+    let body_start = if nl < content.len() { nl + 1 } else { content.len() }
+    let out = std.bytes.Bytes.with_capacity(shebang.len() + (content.len() - body_start))
+    out.push_str(shebang)
+    if body_start < content.len() {
+        out.push_bytes(content[body_start..content.len()])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Generate a pip-compatible Python console_scripts / gui_scripts launcher.
+priv fn build_entry_point_script(executable: str, module_name: str, attr_name: str) -> str {
+    let import_sym = attr_name.clone()
+    let call_expr = attr_name.clone()
+    if (try attr_name.find(".")).ok() is .Some(dot_idx) {
+        let head: view str = attr_name[0..dot_idx]
+        import_sym = head.to_owned()
+    }
+    let out = std.bytes.Bytes.with_capacity(executable.len() + module_name.len() + attr_name.len() + 256)
+    out.push_str(format_shebang_line(executable, ""))
+    out.push_str("# -*- coding: utf-8 -*-\n")
+    out.push_str("import re\n")
+    out.push_str("import sys\n")
+    out.push_str("from ")
+    out.push_str(module_name)
+    out.push_str(" import ")
+    out.push_str(import_sym)
+    out.push_str("\n")
+    out.push_str("if __name__ == '__main__':\n")
+    out.push_str("    sys.argv[0] = re.sub(r'(-script\\.pyw|\\.exe)?")
+    out.push_byte('$')
+    out.push_str("', '', sys.argv[0])\n")
+    out.push_str("    sys.exit(")
+    out.push_str(call_expr)
+    out.push_str("())\n")
+    out.to_str() ?? ""
+}
+
+priv fn entry_has_unix_exec_bit(version_made_by: u16, external_attrs: u32) -> bool {
+    let creator_os = (version_made_by >> 8) & 0xffu16
+    if creator_os != 3u16 {
+        return false
+    }
+    let mode = (external_attrs >> 16) & 0xffffu32
+    (mode & 73u32) != 0u32
+}
+
+priv fn record_rel_path(root_lib: str, dest_path: str) -> str {
+    let rel = std.path.relative(root_lib, dest_path)
+    if rel == "." { "" } else { rel }
+}
+
+priv fn open_wheel_archive(wheel_path: str, zopts: zip.Options) -> zip.Archive needs { std.sys.Fs } fails { WheelError } {
+    let raw = try {
+        std.sys.Fs.read(wheel_path)?
+    } catch {
+        std.sys.IoError { kind, path } => fail WheelError {
+            path: path.clone()
+            message: "failed to read wheel '$wheel_path': ${kind.message()}"
+        }
+    }
+    try {
+        zip.Archive.from_bytes_with(raw.view_of(), zopts)?
+    } catch {
+        err => fail WheelError {
+            path: wheel_path.clone()
+            message: "invalid wheel ZIP archive: ${std.text.show(err)}"
+        }
+    }
+}
+
+priv fn decode_entry_text(archive: zip.Archive, index: u64, wheel_path: str, zopts: zip.Options) -> str fails { WheelError } {
+    let bytes = try {
+        archive.bytes_at(index, zopts)?
+    } catch {
+        err => fail WheelError {
+            path: wheel_path.clone()
+            message: "failed to inflate wheel entry: ${std.text.show(err)}"
+        }
+    }
+    std.text.from_utf8_lossy(bytes.view_of())
+}
+
+/// Read `*.dist-info/METADATA` and `*.dist-info/WHEEL` from a wheel archive in pure Blood.
+pub fn read_wheel_metadata(wheel_path: str) -> (DistMetadata, WheelMeta) needs { std.sys.Fs } fails { WheelError } {
+    let zopts = wheel_zip_options()
+    let archive = open_wheel_archive(wheel_path, zopts)?
+    let entries = archive.entries()
+
+    let meta_idx: Option<u64> = .None
+    let wheel_idx: Option<u64> = .None
+    for i in 0..entries.len() {
+        let p = entries[i].path.clone()
+        if split_first_segment(p) is .Some((first, rest)) {
+            if first.ends_with(".dist-info") {
+                if rest == "METADATA" && meta_idx.is_none() {
+                    meta_idx = .Some(i)
+                } else if rest == "WHEEL" && wheel_idx.is_none() {
+                    wheel_idx = .Some(i)
+                }
+            }
+        }
+    }
+
+    let .Some(mi) = meta_idx else {
+        fail WheelError {
+            path: wheel_path.clone()
+            message: "wheel is missing *.dist-info/METADATA"
+        }
+    }
+    let meta_text = decode_entry_text(archive, mi, wheel_path, zopts)?
+    let meta = parse_metadata(meta_text)
+
+    let wmeta = match wheel_idx {
+        .Some(wi) => {
+            let wheel_text = decode_entry_text(archive, wi, wheel_path, zopts)?
+            parse_wheel_meta(wheel_text)
+        }
+        .None => fail WheelError {
+            path: wheel_path.clone()
+            message: "wheel is missing *.dist-info/WHEEL"
+        }
+    }
+
+    (meta, wmeta)
+}
+
+priv fn make_record_entry(rel_path: str, data: [u8]) -> RecordEntry {
+    let sz = ""
+    std.text.push_u64(mut sz, data.len())
+    RecordEntry {
+        path: rel_path.clone()
+        hash: record_sha256(data)
+        size: sz
+    }
+}
+
+/// Split an entry point value `"pkg.mod:func [extra]"` into `(module, attr)`.
+priv fn parse_entry_point_value(value: str) -> Option<(str, str)> {
+    let raw = value.trim()
+    let clean = match (try raw.find("[")).ok() {
+        .Some(idx) => {
+            let head: view str = raw[0..idx]
+            head.to_owned().trim()
+        }
+        .None => raw
+    }
+    let colon = (try clean.find(":")).ok()
+    let .Some(cidx) = colon else { return .None }
+    let mv: view str = clean[0..cidx]
+    let av: view str = clean[cidx + 1..clean.len()]
+    let mod_name = mv.to_owned().trim()
+    let attr_name = av.to_owned().trim()
+    if mod_name.is_empty() || attr_name.is_empty() {
+        return .None
+    }
+    .Some((mod_name, attr_name))
+}
+
+priv fn write_file_checked(dest_path: str, data: [u8], executable: bool) needs { std.sys.Fs } fails { WheelError } {
+    try {
+        let fd = std.sys.Fs.open(dest_path, .Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        if data.len() > 0 {
+            std.sys.Fs.write_all(fd, data)?
+        }
+        if executable {
+            let _ = try std.sys.set_file_mode(fd, 493u32)
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail WheelError {
+            path: path.clone()
+            message: "failed to write '$dest_path': ${kind.message()}"
+        }
+    }
+}
+
+/// Install a PEP 427 `.whl` archive directly into `env` using pure Blood ZIP extraction.
+pub fn install_wheel(wheel_path: str, env: PythonEnv, opts: WheelInstallOptions) -> WheelInstallResult needs { std.sys.Fs } fails { WheelError } {
+    let zopts = wheel_zip_options()
+    let archive = open_wheel_archive(wheel_path, zopts)?
+    let entries = archive.entries()
+
+    let dist_info_prefix = ""
+    let meta_idx: Option<u64> = .None
+    let wheel_idx: Option<u64> = .None
+    let ep_idx: Option<u64> = .None
+
+    for i in 0..entries.len() {
+        let p = entries[i].path.clone()
+        if split_first_segment(p) is .Some((first, rest)) {
+            if first.ends_with(".dist-info") {
+                if dist_info_prefix.is_empty() {
+                    dist_info_prefix = first.clone()
+                }
+                if first == dist_info_prefix {
+                    if rest == "METADATA" {
+                        meta_idx = .Some(i)
+                    } else if rest == "WHEEL" {
+                        wheel_idx = .Some(i)
+                    } else if rest == "entry_points.txt" {
+                        ep_idx = .Some(i)
+                    }
+                }
+            }
+        }
+    }
+
+    let .Some(mi) = meta_idx else {
+        fail WheelError {
+            path: wheel_path.clone()
+            message: "wheel is missing *.dist-info/METADATA"
+        }
+    }
+    let .Some(wi) = wheel_idx else {
+        fail WheelError {
+            path: wheel_path.clone()
+            message: "wheel is missing *.dist-info/WHEEL"
+        }
+    }
+
+    let meta = parse_metadata(decode_entry_text(archive, mi, wheel_path, zopts)?)
+    let wmeta = parse_wheel_meta(decode_entry_text(archive, wi, wheel_path, zopts)?)
+
+    let scheme = compute_scheme(env, opts, meta.name)
+    let root_lib = if wmeta.root_is_purelib { scheme.purelib.clone() } else { scheme.platlib.clone() }
+    let dist_info_dir = std.path.join(root_lib, dist_info_prefix)
+
+    let created_dirs: Set<str> = Set.new()
+    ensure_dir(root_lib, mut created_dirs)?
+    ensure_dir(dist_info_dir, mut created_dirs)?
+
+    let installed_files: Vec<str> = []
+    let script_files: Vec<str> = []
+    let records: Vec<RecordEntry> = []
+
+    let scratch = zip.DecodeScratch.new()
+    let buf: Vec<u8> = Vec.with_capacity<u8>(65_536)
+
+    for i in 0..entries.len() {
+        let p = entries[i].path.clone()
+        let vmb = entries[i].version_made_by
+        let ext_attrs = entries[i].external_attrs
+        if p.ends_with("/") {
+            continue
+        }
+        if !is_safe_archive_path(p) {
+            fail WheelError {
+                path: wheel_path.clone()
+                message: "unsafe path in wheel archive: '$p'"
+            }
+        }
+
+        // Skip RECORD / signature files / INSTALLER from wheel (we write fresh ones per PEP 376/427).
+        if split_first_segment(p) is .Some((first, rest)) {
+            if first == dist_info_prefix {
+                if rest == "RECORD" || rest == "RECORD.jws" || rest == "RECORD.p7s" || rest == "INSTALLER" {
+                    continue
+                }
+            }
+        }
+
+        let dest_path = ""
+        let is_data_script = false
+        let is_direct_root = true
+
+        if split_first_segment(p) is .Some((first, rest)) {
+            if first.ends_with(".data") {
+                if split_first_segment(rest) is .Some((category, subpath)) {
+                    if !subpath.is_empty() {
+                        if category == "purelib" {
+                            dest_path = std.path.join(scheme.purelib, subpath)
+                            is_direct_root = false
+                        } else if category == "platlib" {
+                            dest_path = std.path.join(scheme.platlib, subpath)
+                            is_direct_root = false
+                        } else if category == "headers" {
+                            dest_path = std.path.join(scheme.headers, subpath)
+                            is_direct_root = false
+                        } else if category == "scripts" {
+                            dest_path = std.path.join(scheme.scripts, subpath)
+                            is_data_script = true
+                            is_direct_root = false
+                        } else if category == "data" {
+                            dest_path = std.path.join(scheme.data, subpath)
+                            is_direct_root = false
+                        }
+                    }
+                }
+            }
+        }
+
+        if dest_path.is_empty() {
+            dest_path = std.path.join(root_lib, p)
+        }
+
+        if (try std.path.parent(dest_path)).ok() is .Some(parent) {
+            ensure_dir(parent, mut created_dirs)?
+        }
+
+        buf.clear()
+        let _ = try {
+            archive.bytes_at_into(i, zopts, mut scratch, mut buf)?
+        } catch {
+            err => fail WheelError {
+                path: wheel_path.clone()
+                message: "failed to extract '$p': ${std.text.show(err)}"
+            }
+        }
+
+        if is_data_script {
+            let rewritten = rewrite_script_shebang(buf.view_of(), env.executable)
+            write_file_checked(dest_path, rewritten.view_of(), true)?
+            let rel = record_rel_path(root_lib, dest_path)
+            records.push(make_record_entry(rel, rewritten.view_of()))
+            script_files.push(dest_path.clone())
+            installed_files.push(dest_path)
+        } else {
+            let is_exec = entry_has_unix_exec_bit(vmb, ext_attrs)
+            write_file_checked(dest_path, buf.view_of(), is_exec)?
+            let rel = if is_direct_root {
+                p.clone()
+            } else {
+                record_rel_path(root_lib, dest_path)
+            }
+            records.push(make_record_entry(rel, buf.view_of()))
+            installed_files.push(dest_path)
+        }
+    }
+
+    // Generate console_scripts and gui_scripts launchers from entry_points.txt
+    if ep_idx is .Some(ei) {
+        let ep_text = decode_entry_text(archive, ei, wheel_path, zopts)?
+        let eps = parse_entry_points(ep_text)
+        for ep in eps {
+            if ep.group == "console_scripts" || ep.group == "gui_scripts" {
+                if ep.name.is_empty() {
+                    continue
+                }
+                let .Some((mod_name, attr_name)) = parse_entry_point_value(ep.value) else {
+                    continue
+                }
+                ensure_dir(scheme.scripts, mut created_dirs)?
+                let script_path = std.path.join(scheme.scripts, ep.name)
+                let script_body = build_entry_point_script(env.executable, mod_name, attr_name)
+                let script_bytes = std.bytes.of_str(script_body)
+                write_file_checked(script_path, script_bytes.view_of(), true)?
+                let rel = record_rel_path(root_lib, script_path)
+                records.push(make_record_entry(rel, script_bytes.view_of()))
+                script_files.push(script_path.clone())
+                installed_files.push(script_path)
+            }
+        }
+    }
+
+    // Write INSTALLER
+    let installer_path = std.path.join(dist_info_dir, "INSTALLER")
+    let installer_bytes = std.bytes.of_str("${opts.installer_name}\n")
+    write_file_checked(installer_path, installer_bytes.view_of(), false)?
+    records.push(make_record_entry("$dist_info_prefix/INSTALLER", installer_bytes.view_of()))
+    installed_files.push(installer_path)
+
+    // Write REQUESTED if requested
+    if opts.requested {
+        let requested_path = std.path.join(dist_info_dir, "REQUESTED")
+        let empty_bytes: Vec<u8> = []
+        write_file_checked(requested_path, empty_bytes.view_of(), false)?
+        records.push(make_record_entry("$dist_info_prefix/REQUESTED", empty_bytes.view_of()))
+        installed_files.push(requested_path)
+    }
+
+    // Write direct_url.json if present
+    if opts.direct_url is .Some(du) {
+        let du_path = std.path.join(dist_info_dir, "direct_url.json")
+        let du_text = format_direct_url(du)
+        let du_bytes = std.bytes.of_str(du_text)
+        write_file_checked(du_path, du_bytes.view_of(), false)?
+        records.push(make_record_entry("$dist_info_prefix/direct_url.json", du_bytes.view_of()))
+        installed_files.push(du_path)
+    }
+
+    // Write RECORD (final entry for RECORD itself has empty hash and size per PEP 376)
+    records.push(RecordEntry {
+        path: "$dist_info_prefix/RECORD"
+        hash: ""
+        size: ""
+    })
+    let record_path = std.path.join(dist_info_dir, "RECORD")
+    let record_text = format_record(records.view_of())
+    let record_bytes = std.bytes.of_str(record_text)
+    write_file_checked(record_path, record_bytes.view_of(), false)?
+    installed_files.push(record_path)
+
+    WheelInstallResult {
+        name: meta.name.clone()
+        version: meta.version.clone()
+        dist_info_dir
+        installed_files
+        script_files
+    }
+}
+
+/// Batch-compile installed `.py` files into PEP 3147 `.pyc` bytecode in minimal Python invocations.
+pub fn compile_pyc_files(env: PythonEnv, py_files: [str]) needs { std.sys.Process } {
+    if py_files.len() == 0 {
+        return
+    }
+    let script = "import compileall, sys\nfor p in sys.argv[1:]:\n    compileall.compile_file(p, quiet=2)\n"
+    let batch_size: u64 = 500
+    let idx: u64 = 0
+    while idx < py_files.len() {
+        let end = if idx + batch_size < py_files.len() { idx + batch_size } else { py_files.len() }
+        let cmd = std.sys.command(env.executable)
+        std.sys.arg(mut cmd, "-c")
+        std.sys.arg(mut cmd, script)
+        for j in idx..end {
+            std.sys.arg(mut cmd, py_files[j])
+        }
+        cmd.stdout = .Null
+        cmd.stderr = .Null
+        try {
+            let _ = std.sys.Process.run_status(cmd)?
+        } catch {
+            std.sys.IoError { .. } => ()
+        }
+        idx = end
+    }
+}

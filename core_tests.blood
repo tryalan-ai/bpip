@@ -1,0 +1,932 @@
+namespace bpip
+
+// ============================================================================
+// Helper MarkerEnvs for PEP 508 tests
+// ============================================================================
+
+priv fn macos_arm64_env() -> MarkerEnv {
+    MarkerEnv {
+        os_name: "posix"
+        sys_platform: "darwin"
+        platform_machine: "arm64"
+        platform_python_implementation: "CPython"
+        platform_release: "24.3.0"
+        platform_system: "Darwin"
+        platform_version: "Darwin Kernel Version 24.3.0"
+        python_version: "3.14"
+        python_full_version: "3.14.0"
+        implementation_name: "cpython"
+        implementation_version: "3.14.0"
+    }
+}
+
+priv fn linux_x86_env() -> MarkerEnv {
+    MarkerEnv {
+        os_name: "posix"
+        sys_platform: "linux"
+        platform_machine: "x86_64"
+        platform_python_implementation: "CPython"
+        platform_release: "6.8.0"
+        platform_system: "Linux"
+        platform_version: "#1 SMP"
+        python_version: "3.10"
+        python_full_version: "3.10.12"
+        implementation_name: "cpython"
+        implementation_version: "3.10.12"
+    }
+}
+
+priv fn win_py37_env() -> MarkerEnv {
+    MarkerEnv {
+        os_name: "nt"
+        sys_platform: "win32"
+        platform_machine: "AMD64"
+        platform_python_implementation: "CPython"
+        platform_release: "10"
+        platform_system: "Windows"
+        platform_version: "10.0.19045"
+        python_version: "3.7"
+        python_full_version: "3.7.17"
+        implementation_name: "cpython"
+        implementation_version: "3.7.17"
+    }
+}
+
+// ============================================================================
+// 1. PEP 503 & Utility Tests
+// ============================================================================
+
+test "pep503 normalize_name and wheel_escaped_name" {
+    assert normalize_name("Flask") == "flask"
+    assert normalize_name("my_pkg.name---v2") == "my-pkg-name-v2"
+    assert normalize_name("zope.interface") == "zope-interface"
+    assert normalize_name("A__B..C--D._-E") == "a-b-c-d-e"
+    assert normalize_name("requests") == "requests"
+    assert normalize_name("PyYAML") == "pyyaml"
+    assert normalize_name("ruamel.yaml.clib") == "ruamel-yaml-clib"
+    assert normalize_name("pkg123_456") == "pkg123-456"
+
+    assert wheel_escaped_name("Flask") == "flask"
+    assert wheel_escaped_name("my_pkg.name---v2") == "my_pkg_name_v2"
+    assert wheel_escaped_name("zope.interface") == "zope_interface"
+    assert wheel_escaped_name("typing-extensions") == "typing_extensions"
+}
+
+test "pep503 ascii case helpers and char predicates" {
+    assert to_ascii_lower("Hello_WORLD-123!") == "hello_world-123!"
+    assert to_ascii_upper("Hello_world-123!") == "HELLO_WORLD-123!"
+    assert eq_ascii_icase("SHA256", "sha256")
+    assert eq_ascii_icase("Requests", "rEqUeStS")
+    assert !eq_ascii_icase("abc", "abcd")
+    assert !eq_ascii_icase("abc", "abd")
+
+    assert is_ascii_digit('0')
+    assert is_ascii_digit('9')
+    assert !is_ascii_digit('a')
+    assert is_ascii_alpha('a')
+    assert is_ascii_alpha('Z')
+    assert !is_ascii_alpha('5')
+    assert is_ascii_alnum('7')
+    assert is_ascii_alnum('M')
+    assert !is_ascii_alnum('-')
+    assert is_ascii_space(' ')
+    assert is_ascii_space('\t')
+    assert is_ascii_space('\r')
+    assert is_ascii_space('\n')
+    assert !is_ascii_space('x')
+
+    assert cmp_ascii_lex("B", "a") is .Less
+    assert cmp_ascii_lex("abc", "abc") is .Equal
+    assert cmp_ascii_lex("abcd", "abc") is .Greater
+    assert cmp_ascii_icase("B", "a") is .Greater
+    assert cmp_ascii_icase("Flask", "flask") is .Equal
+    assert cmp_ascii_icase("ab", "abc") is .Less
+}
+
+test "pep503 hex_encode and sha256 sha384 sha512" {
+    let raw: Vec<u8> = [0, 15, 16, 171, 205, 255]
+    assert hex_encode(raw.view_of()) == "000f10abcdff"
+    let empty_bytes: Vec<u8> = []
+    assert hex_encode(empty_bytes.view_of()) == ""
+
+    assert sha256_hex("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert sha256_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert sha256_hex("hello") == "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+
+    assert sha384_hex("") == "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b"
+    assert sha384_hex("abc") == "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
+
+    assert sha512_hex("") == "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e"
+    assert sha512_hex("abc") == "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+
+    match hash_hex("SHA256", "abc") {
+        .Some(h) => assert h == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        .None => assert false
+    }
+    match hash_hex("sha384", "abc") {
+        .Some(h) => assert h == "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
+        .None => assert false
+    }
+    match hash_hex("Sha512", "abc") {
+        .Some(h) => assert h == "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+        .None => assert false
+    }
+    assert hash_hex("md5", "abc") is .None
+}
+
+test "pep503 base64url_nopad and record_sha256" {
+    // RFC 4648 base64 vectors without '=' padding
+    assert base64url_nopad("") == ""
+    assert base64url_nopad("f") == "Zg"
+    assert base64url_nopad("fo") == "Zm8"
+    assert base64url_nopad("foo") == "Zm9v"
+    assert base64url_nopad("foob") == "Zm9vYg"
+    assert base64url_nopad("fooba") == "Zm9vYmE"
+    assert base64url_nopad("foobar") == "Zm9vYmFy"
+
+    // Bytes that exercise URL-safe '-' (62) and '_' (63)
+    let url_bytes: Vec<u8> = [251, 255, 254]
+    assert base64url_nopad(url_bytes.view_of()) == "-__-"
+
+    // PEP 376 RECORD sha256=<urlsafe-base64-nopad>
+    assert record_sha256("") == "sha256=47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU"
+    assert record_sha256("abc") == "sha256=ungWv48Bz-pBQUDeXa4iI7ADYaOWF3qctBD_YfIAFa0"
+    assert record_sha256("hello") == "sha256=LPJNul-wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ"
+}
+
+test "pep503 url_percent_decode" {
+    assert url_percent_decode("pkg-1.0%2Blocal-py3-none-any.whl") == "pkg-1.0+local-py3-none-any.whl"
+    assert url_percent_decode("hello%20world%21") == "hello world!"
+    assert url_percent_decode("a%2fb%2Fc") == "a/b/c"
+    assert url_percent_decode("plain-file.tar.gz") == "plain-file.tar.gz"
+    // Invalid or truncated percent sequences remain literal
+    assert url_percent_decode("100%ZZok%2") == "100%ZZok%2"
+}
+
+test "pep503 url_filename and strip_url_fragment" {
+    let u1 = "https://files.pythonhosted.org/packages/ab/cd/requests-2.32.3-py3-none-any.whl#sha256=deadbeef"
+    assert url_filename(u1) == "requests-2.32.3-py3-none-any.whl"
+    assert strip_url_fragment(u1) == "https://files.pythonhosted.org/packages/ab/cd/requests-2.32.3-py3-none-any.whl"
+
+    let u2 = "https://example.com/wheels/torch-2.5.0%2Bcu124-cp312-cp312-linux_x86_64.whl?token=xyz#sha256=1234"
+    assert url_filename(u2) == "torch-2.5.0+cu124-cp312-cp312-linux_x86_64.whl"
+
+    let u3 = "https://example.com/simple/foo-1.0.tar.gz?download=1"
+    assert url_filename(u3) == "foo-1.0.tar.gz"
+    assert strip_url_fragment(u3) == u3
+
+    assert url_filename("bare-1.0.zip") == "bare-1.0.zip"
+}
+
+test "pep503 url_fragment_hash" {
+    match url_fragment_hash("https://example.com/pkg.whl#sha256=ABCDEF0123") {
+        .Some(pair) => {
+            assert pair.0 == "sha256"
+            assert pair.1 == "abcdef0123"
+        }
+        .None => assert false
+    }
+    match url_fragment_hash("https://example.com/pkg.whl#SHA512=99AA") {
+        .Some(pair) => {
+            assert pair.0 == "sha512"
+            assert pair.1 == "99aa"
+        }
+        .None => assert false
+    }
+    assert url_fragment_hash("https://example.com/pkg.whl") is .None
+    assert url_fragment_hash("https://example.com/pkg.whl#noequals") is .None
+    assert url_fragment_hash("https://example.com/pkg.whl#=abc") is .None
+    assert url_fragment_hash("https://example.com/pkg.whl#sha256=") is .None
+}
+
+test "pep503 sort_strs and sort_strs_icase" {
+    let xs: Vec<str> = ["zope", "Flask", "click", "Boto3", "attrs"]
+    sort_strs_icase(mut xs)
+    assert xs.len() == 5
+    assert xs[0] == "attrs"
+    assert xs[1] == "Boto3"
+    assert xs[2] == "click"
+    assert xs[3] == "Flask"
+    assert xs[4] == "zope"
+
+    let lex: Vec<str> = ["b", "A", "a", "B"]
+    sort_strs(mut lex)
+    assert lex[0] == "A"
+    assert lex[1] == "B"
+    assert lex[2] == "a"
+    assert lex[3] == "b"
+
+    let empty: Vec<str> = []
+    sort_strs_icase(mut empty)
+    assert empty.len() == 0
+
+    let single: Vec<str> = ["only"]
+    sort_strs_icase(mut single)
+    assert single[0] == "only"
+}
+
+// ============================================================================
+// 2 & 3. PEP 440 Version Parsing, Canonicalization & Ordering Tests
+// ============================================================================
+
+test "pep440 parse_version basic epochs and leading v" {
+    let v1 = parse_version("1!2.3")?
+    assert v1.epoch == 1
+    assert v1.release.len() == 2
+    assert v1.release[0] == 2
+    assert v1.release[1] == 3
+    assert v1.canonical() == "1!2.3"
+
+    let v2 = parse_version("0!01.02.003")?
+    assert v2.epoch == 0
+    assert v2.canonical() == "1.2.3"
+
+    let v3 = parse_version("v2.4.0")?
+    assert v3.canonical() == "2.4.0"
+    assert v3.raw == "v2.4.0"
+
+    let v4 = parse_version("  V1!3.0  ")?
+    assert v4.canonical() == "1!3.0"
+    assert v4.raw == "V1!3.0"
+}
+
+test "pep440 parse_version pre post dev and local canonicalization" {
+    // Pre-release aliases
+    assert parse_version("1.0alpha1")?.canonical() == "1.0a1"
+    assert parse_version("1.0-alpha.2")?.canonical() == "1.0a2"
+    assert parse_version("1.0beta3")?.canonical() == "1.0b3"
+    assert parse_version("1.0_beta_0")?.canonical() == "1.0b0"
+    assert parse_version("1.0preview4")?.canonical() == "1.0rc4"
+    assert parse_version("1.0pre5")?.canonical() == "1.0rc5"
+    assert parse_version("1.0c6")?.canonical() == "1.0rc6"
+    assert parse_version("1.0rc7")?.canonical() == "1.0rc7"
+    assert parse_version("1.0a")?.canonical() == "1.0a0"
+
+    // Post-release aliases (.post, -N, rev, r)
+    assert parse_version("1.0.post1")?.canonical() == "1.0.post1"
+    assert parse_version("1.0-1")?.canonical() == "1.0.post1"
+    assert parse_version("1.0.rev2")?.canonical() == "1.0.post2"
+    assert parse_version("1.0r3")?.canonical() == "1.0.post3"
+    assert parse_version("1.0.post")?.canonical() == "1.0.post0"
+
+    // Dev-release
+    assert parse_version("1.0.dev0")?.canonical() == "1.0.dev0"
+    assert parse_version("1.0-dev")?.canonical() == "1.0.dev0"
+    assert parse_version("1.0a1.dev2")?.canonical() == "1.0a1.dev2"
+
+    // Local versions
+    assert parse_version("1.0+ubuntu.1-a_02")?.canonical() == "1.0+ubuntu.1.a.2"
+    assert parse_version("1.0+01")?.canonical() == "1.0+1"
+    assert parse_version("1!2.0alpha1.post2.dev3+Ubuntu-04")?.canonical() == "1!2.0a1.post2.dev3+ubuntu.4"
+}
+
+test "pep440 version predicates and base_version" {
+    let fin = parse_version("1.2.3")?
+    assert !fin.is_prerelease()
+    assert !fin.is_postrelease()
+    assert !fin.is_devrelease()
+    assert !fin.has_local()
+
+    let pre = parse_version("1.2.3a1")?
+    assert pre.is_prerelease()
+    assert !pre.is_postrelease()
+    assert !pre.is_devrelease()
+
+    let dev = parse_version("1.2.3.dev0")?
+    assert dev.is_prerelease()
+    assert dev.is_devrelease()
+
+    let post = parse_version("1.2.3.post1")?
+    assert !post.is_prerelease()
+    assert post.is_postrelease()
+
+    let loc = parse_version("1.2.3+local.1")?
+    assert loc.has_local()
+    let base = loc.base_version()
+    assert !base.has_local()
+    assert base.canonical() == "1.2.3"
+}
+
+test "pep440 parse_version rejects invalid inputs" {
+    assert (try parse_version("")).is_err()
+    assert (try parse_version("   ")).is_err()
+    assert (try parse_version("abc")).is_err()
+    assert (try parse_version("1.0+")).is_err()
+    assert (try parse_version("1.0+a..b")).is_err()
+    assert (try parse_version("1.0.foo")).is_err()
+    assert (try parse_version("1!2!3")).is_err()
+    assert (try parse_version("1.0+abc-")).is_err()
+}
+
+test "pep440 exact ordering chain and transitivity" {
+    let raw_chain: Vec<str> = [
+        "1.0.dev0",
+        "1.0a1.dev0",
+        "1.0a1",
+        "1.0a1.post1.dev0",
+        "1.0a1.post1",
+        "1.0b1",
+        "1.0rc1",
+        "1.0",
+        "1.0+abc",
+        "1.0+1",
+        "1.0.post1.dev0",
+        "1.0.post1",
+        "1.0.1",
+        "1!0.1"
+    ]
+    let versions: Vec<Version> = []
+    for s in raw_chain {
+        versions.push(parse_version(s)?)
+    }
+    let n = versions.len()
+    assert n == 14
+
+    for i in 0..n {
+        assert cmp_version(versions[i], versions[i]) is .Equal
+        let start = i + 1
+        for j in start..n {
+            assert cmp_version(versions[i], versions[j]) is .Less
+            assert cmp_version(versions[j], versions[i]) is .Greater
+        }
+    }
+}
+
+test "pep440 trailing zeros and local version ordering" {
+    let v1 = parse_version("1.0")?
+    let v2 = parse_version("1.0.0")?
+    let v3 = parse_version("1.0.0.0")?
+    assert cmp_version(v1, v2) is .Equal
+    assert cmp_version(v2, v3) is .Equal
+    assert cmp_version(parse_version("1.0.0a1")?, parse_version("1.0a1")?) is .Equal
+    assert cmp_version(parse_version("0!1.2")?, parse_version("1.2.0")?) is .Equal
+
+    // Local segments: string < numeric, shorter prefix < longer, numeric compares numerically
+    assert cmp_version(parse_version("1.0+a")?, parse_version("1.0+b")?) is .Less
+    assert cmp_version(parse_version("1.0+z")?, parse_version("1.0+0")?) is .Less
+    assert cmp_version(parse_version("1.0+2")?, parse_version("1.0+10")?) is .Less
+    assert cmp_version(parse_version("1.0+01")?, parse_version("1.0+1")?) is .Equal
+    assert cmp_version(parse_version("1.0+1")?, parse_version("1.0+1.0")?) is .Less
+}
+
+// ============================================================================
+// 4. PEP 440 Specifier & SpecifierSet Tests
+// ============================================================================
+
+test "pep440 specifiers equal not-equal and wildcards" {
+    let eq = parse_specifier("==1.2")?
+    assert eq.contains(parse_version("1.2")?)
+    assert eq.contains(parse_version("1.2.0")?)
+    assert eq.contains(parse_version("1.2+local.1")?)
+    assert !eq.contains(parse_version("1.2.1")?)
+
+    let eq_loc = parse_specifier("==1.2+local.1")?
+    assert eq_loc.contains(parse_version("1.2+local.1")?)
+    assert !eq_loc.contains(parse_version("1.2")?)
+    assert !eq_loc.contains(parse_version("1.2+local.2")?)
+
+    let ne = parse_specifier("!=1.2")?
+    assert !ne.contains(parse_version("1.2.0")?)
+    assert !ne.contains(parse_version("1.2+local")?)
+    assert ne.contains(parse_version("1.2.1")?)
+
+    let eq_wc = parse_specifier("==1.2.*")?
+    assert eq_wc.wildcard
+    assert eq_wc.contains(parse_version("1.2")?)
+    assert eq_wc.contains(parse_version("1.2.0")?)
+    assert eq_wc.contains(parse_version("1.2.9")?)
+    assert eq_wc.contains(parse_version("1.2.0a1")?)
+    assert eq_wc.contains(parse_version("1.2.0+local")?)
+    assert !eq_wc.contains(parse_version("1.3.0")?)
+    assert !eq_wc.contains(parse_version("1!1.2.0")?)
+
+    let ne_wc = parse_specifier("!=1.2.*")?
+    assert ne_wc.wildcard
+    assert !ne_wc.contains(parse_version("1.2.3")?)
+    assert ne_wc.contains(parse_version("1.3.0")?)
+    assert ne_wc.contains(parse_version("1.1.9")?)
+
+    // Wildcards only allowed with == and !=
+    assert (try parse_specifier("<1.2.*")).is_err()
+    assert (try parse_specifier(">=1.2.*")).is_err()
+    assert (try parse_specifier("~=1.2.*")).is_err()
+}
+
+test "pep440 specifiers compatible release and arbitrary equality" {
+    let compat3 = parse_specifier("~=1.4.2")?
+    assert compat3.contains(parse_version("1.4.2")?)
+    assert compat3.contains(parse_version("1.4.9")?)
+    assert compat3.contains(parse_version("1.4.2.post1")?)
+    assert !compat3.contains(parse_version("1.4.1")?)
+    assert !compat3.contains(parse_version("1.5.0")?)
+    assert !compat3.contains(parse_version("2.0.0")?)
+
+    let compat2 = parse_specifier("~=2.2")?
+    assert compat2.contains(parse_version("2.2")?)
+    assert compat2.contains(parse_version("2.2.0")?)
+    assert compat2.contains(parse_version("2.9.5")?)
+    assert !compat2.contains(parse_version("2.1.9")?)
+    assert !compat2.contains(parse_version("3.0.0")?)
+
+    // ~= requires at least 2 release segments
+    assert (try parse_specifier("~=1")).is_err()
+
+    // Arbitrary equality ===
+    let arb = parse_specifier("===1.0+LocalFoo")?
+    assert arb.contains(parse_version("1.0+localfoo")?)
+    assert !arb.contains(parse_version("1.0.0+localfoo")?)
+    assert !arb.contains(parse_version("1.0+other")?)
+}
+
+test "pep440 specifiers inclusive and exclusive bounds" {
+    let le = parse_specifier("<=1.0")?
+    assert le.contains(parse_version("0.9")?)
+    assert le.contains(parse_version("1.0")?)
+    assert le.contains(parse_version("1.0.0")?)
+    assert !le.contains(parse_version("1.0.1")?)
+
+    let ge = parse_specifier(">=1.0")?
+    assert !ge.contains(parse_version("0.9.9")?)
+    assert ge.contains(parse_version("1.0")?)
+    assert ge.contains(parse_version("1.0.post1")?)
+    assert ge.contains(parse_version("2.0")?)
+
+    // Exclusive <1.0 rejects prereleases of 1.0 (1.0a1, 1.0.dev0)
+    let lt = parse_specifier("<1.0")?
+    assert lt.contains(parse_version("0.9.9")?)
+    assert !lt.contains(parse_version("1.0")?)
+    assert !lt.contains(parse_version("1.0a1")?)
+    assert !lt.contains(parse_version("1.0.dev0")?)
+    assert !lt.contains(parse_version("1.0.0rc1")?)
+
+    // Exclusive <1.0a2 allows 1.0a1 because spec itself is a prerelease
+    let lt_pre = parse_specifier("<1.0a2")?
+    assert lt_pre.contains(parse_version("1.0a1")?)
+    assert !lt_pre.contains(parse_version("1.0a2")?)
+
+    // Exclusive >1.0 rejects post-releases and local versions of 1.0
+    let gt = parse_specifier(">1.0")?
+    assert !gt.contains(parse_version("1.0")?)
+    assert !gt.contains(parse_version("1.0.post1")?)
+    assert !gt.contains(parse_version("1.0+local")?)
+    assert gt.contains(parse_version("1.0.1")?)
+    assert gt.contains(parse_version("1.1.0")?)
+
+    // Exclusive >1.0.post0 accepts 1.0.post1 because spec is a post-release
+    let gt_post = parse_specifier(">1.0.post0")?
+    assert gt_post.contains(parse_version("1.0.post1")?)
+    assert !gt_post.contains(parse_version("1.0.post0")?)
+}
+
+test "pep440 specifier_set prerelease inclusion rules" {
+    let ss_final = parse_specifier_set(">=1.0, <2.0")?
+    assert !ss_final.allows_prereleases()
+    assert ss_final.contains(parse_version("1.5.0")?, false)
+    assert !ss_final.contains(parse_version("1.5.0a1")?, false)
+    assert !ss_final.contains(parse_version("1.5.0.dev0")?, false)
+    assert ss_final.contains(parse_version("1.5.0a1")?, true)
+    assert ss_final.contains(parse_version("1.5.0.dev0")?, true)
+
+    // Mentioning a prerelease in >= enables prereleases implicitly
+    let ss_pre = parse_specifier_set(">=1.0a1, <2.0")?
+    assert ss_pre.allows_prereleases()
+    assert ss_pre.contains(parse_version("1.0a1")?, false)
+    assert ss_pre.contains(parse_version("1.5b2")?, false)
+    // Exclusive <2.0 still rejects 2.0a1
+    assert !ss_pre.contains(parse_version("2.0a1")?, false)
+
+    // != with a prerelease does NOT implicitly allow prereleases
+    let ss_ne = parse_specifier_set("!=1.0a1")?
+    assert !ss_ne.allows_prereleases()
+    assert !ss_ne.contains(parse_version("1.0a2")?, false)
+    assert ss_ne.contains(parse_version("1.0a2")?, true)
+}
+
+test "pep440 specifier_set parse merge and formatting" {
+    let empty = parse_specifier_set("   ")?
+    assert empty.is_empty()
+    assert empty.to_str() == ""
+    assert empty.contains(parse_version("1.0")?, false)
+
+    let a = parse_specifier_set(">=1.0, <3.0")?
+    let b = parse_specifier_set("!=2.0.0, <2.5")?
+    let merged = SpecifierSet.merge(a, b)
+    assert merged.specs.len() == 4
+    assert merged.to_str() == ">=1.0,<3.0,!=2.0.0,<2.5"
+    assert merged.contains(parse_version("1.5")?, false)
+    assert !merged.contains(parse_version("2.0")?, false)
+    assert !merged.contains(parse_version("2.5")?, false)
+    assert !merged.contains(parse_version("0.9")?, false)
+
+    assert (try parse_specifier("")).is_err()
+    assert (try parse_specifier("1.2.3")).is_err()
+    assert (try parse_specifier(">=")).is_err()
+}
+
+// ============================================================================
+// 5. PEP 508 Requirement Parsing & Marker Evaluation Tests
+// ============================================================================
+
+test "pep508 parse_requirement basic extras and specifiers" {
+    let r1 = parse_requirement("Flask_Login")?
+    assert r1.name == "Flask_Login"
+    assert r1.normalized_name == "flask-login"
+    assert r1.extras.len() == 0
+    assert r1.specifiers.is_empty()
+    assert r1.url is .None
+    assert r1.marker is .None
+
+    let r2 = parse_requirement("requests[security, Socks_5]>=2.28, <3.0")?
+    assert r2.name == "requests"
+    assert r2.normalized_name == "requests"
+    assert r2.extras.len() == 2
+    assert r2.extras[0] == "security"
+    assert r2.extras[1] == "socks-5"
+    assert r2.specifiers.specs.len() == 2
+    assert r2.specifiers.contains(parse_version("2.32.3")?, false)
+    assert !r2.specifiers.contains(parse_version("3.0.0")?, false)
+    assert r2.url is .None
+    assert r2.marker is .None
+}
+
+test "pep508 parse_requirement urls and parenthesized legacy specs" {
+    let r_url = parse_requirement("my_pkg @ https://example.com/my_pkg-1.0-py3-none-any.whl")?
+    assert r_url.normalized_name == "my-pkg"
+    assert r_url.specifiers.is_empty()
+    match r_url.url {
+        .Some(u) => assert u == "https://example.com/my_pkg-1.0-py3-none-any.whl"
+        .None => assert false
+    }
+    assert r_url.marker is .None
+
+    let r_url_m = parse_requirement("pkg[dev, test] @ https://example.com/p.whl ; python_version >= \"3.8\"")?
+    assert r_url_m.extras.len() == 2
+    assert r_url_m.extras[0] == "dev"
+    assert r_url_m.extras[1] == "test"
+    match r_url_m.url {
+        .Some(u) => assert u == "https://example.com/p.whl"
+        .None => assert false
+    }
+    match r_url_m.marker {
+        .Some(m) => {
+            assert eval_marker(m, macos_arm64_env(), "")
+            assert !eval_marker(m, win_py37_env(), "")
+        }
+        .None => assert false
+    }
+
+    // Legacy parenthesized specifiers
+    let r_paren = parse_requirement("foo (>=1.0, <2.0)")?
+    assert r_paren.normalized_name == "foo"
+    assert r_paren.specifiers.specs.len() == 2
+    assert r_paren.specifiers.contains(parse_version("1.5")?, false)
+    assert !r_paren.specifiers.contains(parse_version("2.0")?, false)
+
+    let r_paren_m = parse_requirement("bar (>=1.0) ; sys_platform == 'darwin'")?
+    assert r_paren_m.normalized_name == "bar"
+    assert r_paren_m.specifiers.contains(parse_version("1.0")?, false)
+    match r_paren_m.marker {
+        .Some(m) => {
+            assert eval_marker(m, macos_arm64_env(), "")
+            assert !eval_marker(m, linux_x86_env(), "")
+        }
+        .None => assert false
+    }
+}
+
+test "pep508 parse_requirement invalid inputs" {
+    assert (try parse_requirement("")).is_err()
+    assert (try parse_requirement("   ")).is_err()
+    assert (try parse_requirement("pkg[unclosed")).is_err()
+    assert (try parse_requirement("pkg @ ")).is_err()
+    assert (try parse_requirement("pkg >=invalid_ver")).is_err()
+    assert (try parse_requirement("pkg ; bad marker syntax")).is_err()
+}
+
+test "pep508 marker version comparisons and dotted aliases" {
+    let mac = macos_arm64_env()
+    let lin = linux_x86_env()
+    let win = win_py37_env()
+
+    // Version comparison: "3.10" >= "3.8" is true semantically (lexicographically "3.10" < "3.8")
+    let m_ver = parse_marker("python_version >= \"3.8\"")?
+    assert eval_marker(m_ver, lin, "")
+    assert eval_marker(m_ver, mac, "")
+    assert !eval_marker(m_ver, win, "")
+
+    let m_lt = parse_marker("python_version < \"3.11\"")?
+    assert eval_marker(m_lt, lin, "")
+    assert !eval_marker(m_lt, mac, "")
+
+    let m_full = parse_marker("python_full_version >= \"3.10.12\"")?
+    assert eval_marker(m_full, lin, "")
+    assert eval_marker(m_full, mac, "")
+    assert !eval_marker(m_full, win, "")
+
+    let m_impl = parse_marker("implementation_version == \"3.14.0\" and implementation_name == \"cpython\"")?
+    assert eval_marker(m_impl, mac, "")
+    assert !eval_marker(m_impl, lin, "")
+
+    // Legacy dotted variable aliases
+    let m_dot = parse_marker("os.name == 'posix' and sys.platform == 'darwin' and platform.machine == 'arm64' and python_implementation == 'CPython'")?
+    assert eval_marker(m_dot, mac, "")
+    assert !eval_marker(m_dot, lin, "")
+}
+
+test "pep508 marker nested boolean expressions and precedence" {
+    let mac = macos_arm64_env()
+    let lin = linux_x86_env()
+    let win = win_py37_env()
+
+    let expr = parse_marker("(python_version >= \"3.8\" and sys_platform == \"darwin\") or extra == \"dev\"")?
+    assert eval_marker(expr, mac, "")
+    assert !eval_marker(expr, lin, "")
+    assert eval_marker(expr, lin, "dev")
+    assert !eval_marker(expr, win, "")
+    assert eval_marker(expr, win, "dev")
+
+    // Operator precedence: `and` binds tighter than `or`
+    // A or B and C  ==  A or (B and C)
+    let prec = parse_marker("sys_platform == 'darwin' or sys_platform == 'linux' and python_version == '3.7'")?
+    assert eval_marker(prec, mac, "")
+    assert !eval_marker(prec, lin, "")
+    assert !eval_marker(prec, win, "")
+
+    // Parentheses override precedence: (A or B) and C
+    let paren = parse_marker("(sys_platform == 'darwin' or sys_platform == 'linux') and python_version == '3.7'")?
+    assert !eval_marker(paren, mac, "")
+    assert !eval_marker(paren, lin, "")
+    assert !eval_marker(paren, win, "")
+}
+
+test "pep508 marker in and not in operators" {
+    let mac = macos_arm64_env()
+    let lin = linux_x86_env()
+    let win = win_py37_env()
+
+    let m_in = parse_marker("\"arm\" in platform_machine")?
+    assert eval_marker(m_in, mac, "")
+    assert !eval_marker(m_in, lin, "")
+
+    let m_not_in = parse_marker("\"win32\" not in sys_platform")?
+    assert eval_marker(m_not_in, mac, "")
+    assert eval_marker(m_not_in, lin, "")
+    assert !eval_marker(m_not_in, win, "")
+
+    let m_list = parse_marker("sys_platform in \"linux darwin\"")?
+    assert eval_marker(m_list, mac, "")
+    assert eval_marker(m_list, lin, "")
+    assert !eval_marker(m_list, win, "")
+}
+
+test "pep508 marker extra normalization and eval_marker_with_extras" {
+    let mac = macos_arm64_env()
+    let m_ex = parse_marker("extra == \"dev_tools\"")?
+    assert marker_mentions_extra(m_ex)
+    assert eval_marker(m_ex, mac, "dev-tools")
+    assert eval_marker(m_ex, mac, "Dev.Tools")
+    assert eval_marker(m_ex, mac, "DEV__TOOLS")
+    assert !eval_marker(m_ex, mac, "")
+    assert !eval_marker(m_ex, mac, "docs")
+
+    let no_extras: Vec<str> = []
+    let other_extras: Vec<str> = ["docs", "lint"]
+    let matching_extras: Vec<str> = ["docs", "Dev.Tools"]
+    assert !eval_marker_with_extras(m_ex, mac, no_extras.view_of())
+    assert !eval_marker_with_extras(m_ex, mac, other_extras.view_of())
+    assert eval_marker_with_extras(m_ex, mac, matching_extras.view_of())
+
+    // Compound marker mentioning extra vs not mentioning extra
+    let m_compound = parse_marker("python_version >= \"3.8\" and (sys_platform == \"linux\" or extra == \"test\")")?
+    assert marker_mentions_extra(m_compound)
+    let m_no_ex = parse_marker("python_version >= \"3.8\" and sys_platform == \"darwin\"")?
+    assert !marker_mentions_extra(m_no_ex)
+    assert eval_marker_with_extras(m_no_ex, mac, no_extras.view_of())
+}
+
+test "pep508 parse_marker error cases" {
+    assert (try parse_marker("")).is_err()
+    assert (try parse_marker("sys_platform == 'unterminated")).is_err()
+    assert (try parse_marker("(sys_platform == 'darwin'")).is_err()
+    assert (try parse_marker("sys_platform not 'darwin'")).is_err()
+    assert (try parse_marker("sys_platform == 'darwin' trailing")).is_err()
+    assert (try parse_marker("sys_platform 'darwin'")).is_err()
+}
+
+// ============================================================================
+// 6. PEP 425 / 427 Wheel & Sdist Filename and Tag Ranking Tests
+// ============================================================================
+
+test "pep425 parse_wheel_filename standard and platform wheels" {
+    match parse_wheel_filename("requests-2.32.3-py3-none-any.whl") {
+        .Some(wf) => {
+            assert wf.distribution == "requests"
+            assert wf.normalized_name == "requests"
+            assert wf.version_str == "2.32.3"
+            assert wf.version.canonical() == "2.32.3"
+            assert wf.build_tag == ""
+            assert wf.tags.len() == 1
+            assert wf.tags[0].to_str() == "py3-none-any"
+        }
+        .None => assert false
+    }
+
+    match parse_wheel_filename("numpy-2.1.0-cp314-cp314-macosx_15_0_arm64.whl") {
+        .Some(wf) => {
+            assert wf.distribution == "numpy"
+            assert wf.normalized_name == "numpy"
+            assert wf.version.canonical() == "2.1.0"
+            assert wf.build_tag == ""
+            assert wf.tags.len() == 1
+            assert wf.tags[0].interpreter == "cp314"
+            assert wf.tags[0].abi == "cp314"
+            assert wf.tags[0].platform == "macosx_15_0_arm64"
+            assert wf.tags[0].to_str() == "cp314-cp314-macosx_15_0_arm64"
+        }
+        .None => assert false
+    }
+}
+
+test "pep425 parse_wheel_filename compressed tags and build tags" {
+    // Compressed interpreter tag py2.py3-none-any -> 2 expanded tags
+    match parse_wheel_filename("six-1.16.0-py2.py3-none-any.whl") {
+        .Some(wf) => {
+            assert wf.py_tags.len() == 2
+            assert wf.tags.len() == 2
+            assert wf.tags[0].to_str() == "py2-none-any"
+            assert wf.tags[1].to_str() == "py3-none-any"
+        }
+        .None => assert false
+    }
+
+    // Cartesian product across py and plat tags (2 x 1 x 2 = 4 tags)
+    match parse_wheel_filename("my_ext-1.0.0-cp312.cp313-abi3-macosx_11_0_arm64.macosx_11_0_x86_64.whl") {
+        .Some(wf) => {
+            assert wf.normalized_name == "my-ext"
+            assert wf.tags.len() == 4
+            assert wf.tags[0].to_str() == "cp312-abi3-macosx_11_0_arm64"
+            assert wf.tags[1].to_str() == "cp312-abi3-macosx_11_0_x86_64"
+            assert wf.tags[2].to_str() == "cp313-abi3-macosx_11_0_arm64"
+            assert wf.tags[3].to_str() == "cp313-abi3-macosx_11_0_x86_64"
+        }
+        .None => assert false
+    }
+
+    // Wheel with build tag (6 dash-separated components)
+    match parse_wheel_filename("My_Pkg-2.0.0-1b2-cp314-cp314-linux_x86_64.whl") {
+        .Some(wf) => {
+            assert wf.distribution == "My_Pkg"
+            assert wf.normalized_name == "my-pkg"
+            assert wf.version.canonical() == "2.0.0"
+            assert wf.build_tag == "1b2"
+            assert wf.tags.len() == 1
+            assert wf.tags[0].to_str() == "cp314-cp314-linux_x86_64"
+        }
+        .None => assert false
+    }
+}
+
+test "pep425 parse_wheel_filename rejects invalid names" {
+    assert parse_wheel_filename("requests-2.32.3.tar.gz") is .None
+    assert parse_wheel_filename("too-few-parts.whl") is .None
+    assert parse_wheel_filename("a-1.0-b-c-d-e-f.whl") is .None
+    assert parse_wheel_filename("pkg-notaversion-py3-none-any.whl") is .None
+}
+
+test "pep425 parse_sdist_filename all archive extensions" {
+    match parse_sdist_filename("foo-bar-1.2.3.tar.gz") {
+        .Some(sf) => {
+            assert sf.distribution == "foo-bar"
+            assert sf.normalized_name == "foo-bar"
+            assert sf.version_str == "1.2.3"
+            assert sf.version.canonical() == "1.2.3"
+            assert sf.ext == ".tar.gz"
+        }
+        .None => assert false
+    }
+
+    match parse_sdist_filename("My_Pkg-0.1.0a1.zip") {
+        .Some(sf) => {
+            assert sf.distribution == "My_Pkg"
+            assert sf.normalized_name == "my-pkg"
+            assert sf.version.canonical() == "0.1.0a1"
+            assert sf.ext == ".zip"
+        }
+        .None => assert false
+    }
+
+    match parse_sdist_filename("zope.interface-7.0.1.tgz") {
+        .Some(sf) => {
+            assert sf.normalized_name == "zope-interface"
+            assert sf.version.canonical() == "7.0.1"
+            assert sf.ext == ".tgz"
+        }
+        .None => assert false
+    }
+
+    match parse_sdist_filename("qux-1.0.tar.bz2") {
+        .Some(sf) => {
+            assert sf.normalized_name == "qux"
+            assert sf.ext == ".tar.bz2"
+        }
+        .None => assert false
+    }
+
+    match parse_sdist_filename("quux-3.1.4.tar.xz") {
+        .Some(sf) => {
+            assert sf.normalized_name == "quux"
+            assert sf.version.canonical() == "3.1.4"
+            assert sf.ext == ".tar.xz"
+        }
+        .None => assert false
+    }
+
+    assert parse_sdist_filename("pkg-1.0-py3-none-any.whl") is .None
+    assert parse_sdist_filename("noversion.tar.gz") is .None
+    assert parse_sdist_filename("pkg-notver.zip") is .None
+}
+
+test "pep425 parse_wheel_tag and best_tag_priority" {
+    match parse_wheel_tag("cp314-cp314-macosx_15_0_arm64") {
+        .Some(t) => {
+            assert t.interpreter == "cp314"
+            assert t.abi == "cp314"
+            assert t.platform == "macosx_15_0_arm64"
+            assert t.to_str() == "cp314-cp314-macosx_15_0_arm64"
+        }
+        .None => assert false
+    }
+    assert parse_wheel_tag("bad-tag") is .None
+    assert parse_wheel_tag("a-b-c-d") is .None
+
+    let supported: Vec<WheelTag> = [
+        WheelTag { interpreter: "cp314", abi: "cp314", platform: "macosx_15_0_arm64" },
+        WheelTag { interpreter: "cp314", abi: "abi3", platform: "macosx_15_0_arm64" },
+        WheelTag { interpreter: "py3", abi: "none", platform: "any" }
+    ]
+    let wheel_tags: Vec<WheelTag> = [
+        WheelTag { interpreter: "py2", abi: "none", platform: "any" },
+        WheelTag { interpreter: "py3", abi: "none", platform: "any" }
+    ]
+    match best_tag_priority(wheel_tags.view_of(), supported.view_of()) {
+        .Some(idx) => assert idx == 2
+        .None => assert false
+    }
+
+    let incompatible: Vec<WheelTag> = [
+        WheelTag { interpreter: "cp314", abi: "cp314", platform: "win_amd64" }
+    ]
+    assert best_tag_priority(incompatible.view_of(), supported.view_of()) is .None
+}
+
+test "pep425 build_tag_rank_map and wheel_rank_in_map priority ranking" {
+    let supported: Vec<WheelTag> = [
+        WheelTag { interpreter: "cp314", abi: "cp314", platform: "macosx_15_0_arm64" },
+        WheelTag { interpreter: "cp314", abi: "abi3", platform: "macosx_15_0_arm64" },
+        WheelTag { interpreter: "cp314", abi: "none", platform: "macosx_15_0_arm64" },
+        WheelTag { interpreter: "py3", abi: "none", platform: "any" },
+        // Duplicate lower-priority entry must not overwrite index 0
+        WheelTag { interpreter: "cp314", abi: "cp314", platform: "macosx_15_0_arm64" }
+    ]
+    let rank_map = build_tag_rank_map(supported.view_of())
+
+    let .Some(w_native) = parse_wheel_filename("numpy-2.1.0-cp314-cp314-macosx_15_0_arm64.whl") else {
+        assert false
+        return
+    }
+    let .Some(w_abi3) = parse_wheel_filename("cryptography-43.0.0-cp314-abi3-macosx_15_0_arm64.whl") else {
+        assert false
+        return
+    }
+    let .Some(w_pure) = parse_wheel_filename("requests-2.32.3-py2.py3-none-any.whl") else {
+        assert false
+        return
+    }
+    let .Some(w_multi) = parse_wheel_filename("combo-1.0-cp314.py3-none-macosx_15_0_arm64.any.whl") else {
+        assert false
+        return
+    }
+    let .Some(w_win) = parse_wheel_filename("numpy-2.1.0-cp314-cp314-win_amd64.whl") else {
+        assert false
+        return
+    }
+
+    match wheel_rank_in_map(w_native, rank_map) {
+        .Some(r) => assert r == 0
+        .None => assert false
+    }
+    match wheel_rank_in_map(w_abi3, rank_map) {
+        .Some(r) => assert r == 1
+        .None => assert false
+    }
+    match wheel_rank_in_map(w_pure, rank_map) {
+        .Some(r) => assert r == 3
+        .None => assert false
+    }
+    // Compressed wheel has both cp314-none-macosx_15_0_arm64 (rank 2) and py3-none-any (rank 3) -> picks best (2)
+    match wheel_rank_in_map(w_multi, rank_map) {
+        .Some(r) => assert r == 2
+        .None => assert false
+    }
+    assert wheel_rank_in_map(w_win, rank_map) is .None
+}
