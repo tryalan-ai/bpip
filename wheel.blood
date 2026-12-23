@@ -929,8 +929,8 @@ pub fn install_wheel_cached(
     }
 
     if cmeta.eps.len() > 0 {
-        let created_dirs: Set<str> = Set.new()
-        ensure_dir(scheme.scripts, mut created_dirs)?
+        // Ensure scripts dir exists (ignore AlreadyExists race across parallel workers)
+        let _ = try std.sys.Fs.make_dir_all(scheme.scripts)
         for ep in cmeta.eps {
             let script_path = std.path.join(scheme.scripts, ep.0)
             let script_body = build_entry_point_script(env.executable, ep.1, ep.2)

@@ -1344,7 +1344,7 @@ priv fn download_candidate_archive(
 ) -> Option<str> needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
     std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+    std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks
 } fails { std.sys.IoError } {
     if cand.local_path is .Some(lp) {
         if !lp.is_empty() {
@@ -1379,7 +1379,7 @@ priv fn obtain_wheel_for_package(
 ) -> Option<(str, bool)> needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
     std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+    std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks
 } fails { std.sys.IoError } {
     // Case 1: Editable local project (-e)
     if pkg.editable_path is .Some(ep) {
@@ -1467,7 +1467,7 @@ priv fn obtain_wheel_for_package(
 pub fn cmd_install(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
     std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks, FastClone
+    std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, FastClone
 } fails { std.sys.IoError } {
     let eff_g = g.clone()
     let parsed_opts = parse_install_like_args(args, "install", mut eff_g)
@@ -1639,9 +1639,8 @@ pub fn cmd_install(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
     let want_compile = opts.compile_pyc && !opts.no_compile
     let wheel_cache_dir = if eff_g.no_cache_dir { "" } else { http_opts.cache_dir.clone() }
 
-    // Two-phase lock-free parallel installation:
-    // Phase 1: install all wheels with disjoint cached top-level dirs IN PARALLEL across CPU cores!
-    // Phase 2: install colliding namespace wheels (e.g. sphinxcontrib/*) or uncached wheels sequentially.
+    // Phase 1: pre-create shared namespace directories (e.g., sphinxcontrib/) once on the main thread
+    // so EVERY cached wheel (including all 7 sphinxcontrib-* packages!) clones cleanly in parallel!
     let top_counts: Map<str, u64> = Map.new()
     let wheel_tops: Vec<Option<Vec<str>>> = Vec.with_capacity<Option<Vec<str>>>(to_install.len())
     for idx in 0..to_install.len() {
@@ -1662,27 +1661,24 @@ pub fn cmd_install(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
         wheel_tops.push(tops_opt)
     }
 
+    // Pre-create any shared namespace top-level directories in purelib/platlib before fanning out
+    let shared_keys = top_counts.keys_view()
+    for i in 0..shared_keys.len() {
+        let k = shared_keys[i]
+        if top_counts.get_view(k) is .Some(c) {
+            if c.to_owned() > 1 {
+                let _ = try std.sys.Fs.make_dir_all(std.path.join(scheme.purelib, k))
+                if scheme.platlib != scheme.purelib {
+                    let _ = try std.sys.Fs.make_dir_all(std.path.join(scheme.platlib, k))
+                }
+            }
+        }
+    }
+
     let par_indices: Vec<u64> = []
     let seq_indices: Vec<u64> = []
     for idx in 0..to_install.len() {
-        let can_par = match wheel_tops[idx] {
-            .Some(ts) => {
-                let disjoint = true
-                for t in ts {
-                    let cnt = match top_counts.get_view(t) {
-                        .Some(c) => c.to_owned()
-                        .None => 0u64
-                    }
-                    if cnt > 1 {
-                        disjoint = false
-                        break
-                    }
-                }
-                disjoint
-            }
-            .None => false
-        }
-        if can_par {
+        if wheel_tops[idx].is_some() {
             par_indices.push(idx)
         } else {
             seq_indices.push(idx)
@@ -1805,7 +1801,7 @@ pub fn cmd_install(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
 pub fn cmd_download(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
     std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+    std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks
 } fails { std.sys.IoError } {
     let eff_g = g.clone()
     let parsed_opts = parse_install_like_args(args, "download", mut eff_g)
@@ -1908,7 +1904,7 @@ pub fn cmd_download(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
 pub fn cmd_wheel(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
     std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+    std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks
 } fails { std.sys.IoError } {
     let eff_g = g.clone()
     let parsed_opts = parse_install_like_args(args, "wheel", mut eff_g)

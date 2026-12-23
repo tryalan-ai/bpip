@@ -9,10 +9,6 @@ pub fn main() -> u8 {
                     provide {
                         std.tasks.PoolTasks,
                         http.DnsLookup,
-                        http.Client.Reactor(http.ClientReactorConfig {
-                            allow_http: true
-                            allow_private_ips: true
-                        }),
                         DarwinClone,
                         FastClone.Darwin
                     } {
@@ -22,10 +18,6 @@ pub fn main() -> u8 {
                     provide {
                         std.tasks.PoolTasks,
                         http.DnsLookup,
-                        http.Client.Reactor(http.ClientReactorConfig {
-                            allow_http: true
-                            allow_private_ips: true
-                        }),
                         FastClone.None
                     } {
                         run_cli(args.view_of())?

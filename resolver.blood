@@ -362,19 +362,24 @@ pub fn filter_and_rank_candidates(
             continue
         }
 
-        // 6. Wheel tag compatibility against `env.tag_ranks`
+        // 6. Wheel tag compatibility against `env.tag_ranks` (O(1) fast path when pre-ranked in cache)
         let tag_rank: u64 = std.u64.MAX
         let build_tag = ""
         if cand.is_wheel {
-            let wf_opt: Option<WheelFilename> = match cand.wheel_info {
-                .Some(w) => .Some(w.clone())
-                .None => parse_wheel_filename(cand.filename)
+            if cand.cached_tag_rank is .Some(r) {
+                tag_rank = r
+                build_tag = cand.cached_build_tag.clone()
+            } else {
+                let wf_opt: Option<WheelFilename> = match cand.wheel_info {
+                    .Some(w) => .Some(w.clone())
+                    .None => parse_wheel_filename(cand.filename)
+                }
+                let .Some(wf) = wf_opt else { continue }
+                let rank_opt = wheel_rank_in_map(wf, env.tag_ranks)
+                let .Some(r) = rank_opt else { continue }
+                tag_rank = r
+                build_tag = wf.build_tag.clone()
             }
-            let .Some(wf) = wf_opt else { continue }
-            let rank_opt = wheel_rank_in_map(wf, env.tag_ranks)
-            let .Some(r) = rank_opt else { continue }
-            tag_rank = r
-            build_tag = wf.build_tag.clone()
         }
 
         ranked.push(RankedCandidate {
@@ -648,7 +653,7 @@ priv fn build_direct_url_choice(
     index_cfg: IndexConfig
 ) -> Choice needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock,
-    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks
 } fails { ResolveError } {
     let local_file = if url.starts_with("file://") {
         strip_file_url_prefix(url)
@@ -726,7 +731,7 @@ priv fn get_candidates_cached(
     mut cache: ResolverCache
 ) -> Vec<DistCandidate> needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock,
-    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks
 } {
     if cache.candidates.get_view(pkg_norm) is .Some(existing) {
         let copy: Vec<DistCandidate> = Vec.with_capacity<DistCandidate>(existing.len())
@@ -772,7 +777,7 @@ priv fn get_candidate_metadata_cached(
     mut cache: ResolverCache
 ) -> Option<DistMetadata> needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock,
-    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks
 } {
     let key = strip_url_fragment(cand.url)
     if cache.metadata.get_view(key) is .Some(existing) {
@@ -901,7 +906,7 @@ priv fn expand_choice_requires_dist(
     opts: ResolveOptions
 ) needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock,
-    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks
 } {
     if opts.no_deps {
         return
@@ -949,7 +954,7 @@ priv fn check_and_propagate_state(
     mut cache: ResolverCache
 ) -> bool needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock,
-    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks
 } {
     loop {
         let changed = false
@@ -1074,7 +1079,7 @@ priv fn try_assign_and_solve(
     mut cache: ResolverCache
 ) -> Option<SearchState> needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock,
-    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks
 } {
     let next_state = clone_search_state(base_state)
     let ch = clone_choice(choice_in)
@@ -1146,7 +1151,7 @@ priv fn solve_backtrack(
     mut cache: ResolverCache
 ) -> Option<SearchState> needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock,
-    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks
 } {
     let state = state_in
     // 1. Validate consistency & propagate newly added extras on chosen packages
@@ -1427,7 +1432,7 @@ pub fn resolve_dependencies(
     opts: ResolveOptions
 ) -> Vec<ResolvedPackage> needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock,
-    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks
 } fails { ResolveError } {
     // Index installed distributions by normalized package name
     let installed_map: Map<str, InstalledDist> = Map.new()

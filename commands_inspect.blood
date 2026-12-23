@@ -359,7 +359,7 @@ Package Index Options:
 pub fn cmd_list(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
     std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+    std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks
 } fails { std.sys.IoError } {
     let format = "columns"
     let outdated = false
@@ -1809,7 +1809,7 @@ priv fn unique_cand_indices_desc(cands: [DistCandidate]) -> Vec<u64> {
 pub fn cmd_index(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
     std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+    std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks
 } fails { std.sys.IoError } {
     let include_pre = false
     let json_out = false
