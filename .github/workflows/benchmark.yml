@@ -1,0 +1,88 @@
+name: Benchmark
+
+# Linux timings of bpip, uv and pip. Start it from the Actions tab or with `gh workflow run`.
+on:
+  workflow_dispatch:
+  push:
+    branches: [sid/linux-bench]
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    name: Linux (${{ matrix.arch }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            arch: x86_64
+            uv_sha: 5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9
+            hyperfine_sha: ae2beda2ac99c098427e4f755244552daf20e514422889cca6d44421e2d93c87
+          - os: ubuntu-24.04-arm
+            arch: aarch64
+            uv_sha: 8c02faed8eca1fba99194a9ee56c4795ff78d894bb28559cc2898257d7a88fef
+            hyperfine_sha: f8244d1e17f8da23ee6b3ae2cdc04a6a185a450f6b74e09bff12e498038fcbc9
+    env:
+      WORK: /tmp/bpip_bench
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Install Clang and Blood
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q clang
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Install uv 0.14.0 and hyperfine 2.0.0
+        env:
+          ARCH: ${{ matrix.arch }}
+          UV_SHA: ${{ matrix.uv_sha }}
+          HYPERFINE_SHA: ${{ matrix.hyperfine_sha }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/tools" && cd "$RUNNER_TEMP/tools"
+          curl -fsSL -o uv.tgz "https://github.com/astral-sh/uv/releases/download/0.14.0/uv-$ARCH-unknown-linux-gnu.tar.gz"
+          curl -fsSL -o hf.tgz "https://github.com/sharkdp/hyperfine/releases/download/v2.0.0/hyperfine-v2.0.0-$ARCH-unknown-linux-gnu.tar.gz"
+          printf '%s  uv.tgz\n%s  hf.tgz\n' "$UV_SHA" "$HYPERFINE_SHA" | sha256sum -c
+          tar xzf uv.tgz --strip-components=1
+          tar xzf hf.tgz --strip-components=1
+          echo "$PWD" >> "$GITHUB_PATH"
+
+      - name: Build
+        run: |
+          blood pkg fetch
+          blood build bpip.main -o ./bpip
+
+      - name: Prepare the workload and check bpip matches pip
+        run: |
+          export PY="$(command -v python3)"
+          ./bench/run_benchmarks.sh > prepare.log 2>&1 || { tail -50 prepare.log; exit 1; }
+          uv pip install -q --python "$WORK/pip_host/bin/python" pip==26.1.2
+          uv pip install -q --python "$WORK/inspect_venv/bin/python" pip==26.1.2
+
+      - name: Cached packages
+        run: |
+          export PY="$(command -v python3)"
+          {
+            echo "## Linux ${{ matrix.arch }}"
+            echo "$(nproc) cores, $(df --output=fstype /tmp | tail -1), $(python3 --version), kernel $(uname -r)"
+            python3 bench/bench_table.py --with-pip
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: First install, empty cache
+        run: |
+          {
+            echo '```'
+            PYTHON="$(command -v python3)" ./bench/cold_install.sh bench/trio.lock.txt 9
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
