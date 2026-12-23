@@ -72,10 +72,23 @@ Measured with `hyperfine 2.0.0` on macOS arm64 (Apple M1 Pro, APFS, Python 3.14.
 | Warm install: `trio.lock.txt` (29 pkgs, fresh venv) | 1,683.8 ms | 155.6 ms | **71.7 ms** *(med 71.1)* | **23.5x faster** | **2.17x faster** | 18.3 MiB |
 | Warm resolution: `trio.in` (29 pkgs) | 860.0 ms | 19.9 ms | **13.2 ms** *(med 13.2)* | **65.2x faster** | **1.51x faster** | 16.6 MiB |
 
+### Cold install
+
+The table above has every package already cached. With an empty cache, `uv` is still faster:
+
+| Cold install: `trio.lock.txt` (29 pkgs) | Median of 5 | Range |
+|---|---:|---:|
+| `uv 0.14.0` | **1.72 s** | 1.65–1.99 s |
+| `bpip` | 3.68 s | 3.58–4.36 s |
+| `pip 26.1.2` | 8.59 s | 8.03–9.05 s |
+
+Apple M1 Pro over Wi-Fi, Python 3.14.3, tools interleaved. `bpip` is 2.3x faster than `pip` and 2.1x slower than `uv` here. Cold results depend heavily on the network, so measure on your own.
+
 Reproduce locally:
 
 ```sh
 ./bench/run_benchmarks.sh
+./bench/cold_install.sh bench/trio.lock.txt
 ```
 
 ## Project Layout
