@@ -11,6 +11,7 @@ pub struct WheelInstallOptions {
     pub installer_name: str = "pip"
     pub cache_dir: str = ""
     pub collect_py_files: bool = false
+    pub use_pyc_tag: str = ""
 }
 
 pub struct WheelInstallResult {
@@ -763,6 +764,14 @@ pub fn install_from_cached_meta(
     }
     let dist_info_dir = std.path.join(root_lib, cmeta.dist_info)
     let u_root = std.path.join(cmeta.u_dir, "root")
+    let used_pyc_cache = false
+    if !opts.use_pyc_tag.is_empty() {
+        let pyc_root = std.path.join(cmeta.u_dir, "root-pyc-${opts.use_pyc_tag}")
+        if (try std.sys.Fs.exists(std.path.join(pyc_root, ".pyc_ok"))).ok() ?? false {
+            u_root = pyc_root
+            used_pyc_cache = true
+        }
+    }
 
     // Clone every top-level entry from unpacked cache into site-packages (1 APFS clonefile syscall per dir!)
     for top in cmeta.tops {
@@ -814,7 +823,7 @@ pub fn install_from_cached_meta(
     append_file_checked(std.path.join(dist_info_dir, "RECORD"), std.bytes.of_str(extra_csv).view_of())?
 
     let installed_files: Vec<str> = []
-    if opts.collect_py_files {
+    if opts.collect_py_files && !used_pyc_cache {
         if (try std.sys.Fs.read_text(std.path.join(cmeta.u_dir, "py_files.txt"))).ok() is .Some(py_txt) {
             for line in py_txt.lines() {
                 if !line.is_empty() {
@@ -1317,6 +1326,91 @@ priv const COMPILE_BATCH: u64 = 64u64
 /// startup, where importing `compileall` takes longer than starting Python. `SOURCE_DATE_EPOCH`
 /// asks for hash-based files, which only `compileall` writes.
 priv const COMPILE_SCRIPT: str = "import os, sys\nsys.dont_write_bytecode = False\nif 'SOURCE_DATE_EPOCH' in os.environ:\n    import compileall\n    for p in sys.argv[1:]:\n        compileall.compile_file(p, quiet=2)\nelse:\n    import gc\n    from importlib.machinery import SourceFileLoader\n    gc.disable()\n    for p in sys.argv[1:]:\n        try:\n            SourceFileLoader('m', p).get_code('m')\n        except Exception:\n            pass\n"
+
+priv const COMPILE_STAGED_SCRIPT: str = "import gc, os, sys\nimport importlib._bootstrap_external as _be\nsys.pycache_prefix = None\ngc.disable()\nargs = sys.argv[1:]\nfor i in range(0, len(args), 2):\n    p, d = args[i], args[i + 1]\n    try:\n        st = os.stat(p)\n        with open(p, 'rb') as f:\n            src = f.read()\n        code = compile(src, d, 'exec', dont_inherit=True)\n        data = _be._code_to_timestamp_pyc(code, int(st.st_mtime), st.st_size)\n        cpath = _be.cache_from_source(p)\n        os.makedirs(os.path.dirname(cpath), exist_ok=True)\n        with open(cpath, 'wb') as out:\n            out.write(data)\n    except Exception:\n        pass\n"
+
+/// Pre-compile `.pyc` bytecode inside `<u_dir>/root-pyc-<env.pyc_tag>/` once per `(wheel, python_magic)`
+/// so subsequent warm installs clone both `.py` and `__pycache__/*.pyc` in 1 syscall with zero Python spawns!
+pub fn warm_pyc_caches(env: PythonEnv, metas: [CachedWheelMeta]) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, FastClone } {
+    if env.pyc_tag.is_empty() || metas.len() == 0 {
+        return
+    }
+    let staged_dirs: Vec<(str, str)> = []
+    let all_pairs: Vec<(str, str)> = []
+
+    for i in 0..metas.len() {
+        let u_dir = metas[i].u_dir
+        let pyc_dir = std.path.join(u_dir, "root-pyc-${env.pyc_tag}")
+        if (try std.sys.Fs.exists(std.path.join(pyc_dir, ".pyc_ok"))).ok() ?? false {
+            continue
+        }
+        let py_txt_opt = (try std.sys.Fs.read_text(std.path.join(u_dir, "py_files.txt"))).ok()
+        let .Some(py_txt) = py_txt_opt else { continue }
+        let rels: Vec<str> = []
+        for line in py_txt.lines() {
+            if !line.is_empty() {
+                rels.push(line.clone())
+            }
+        }
+        if rels.len() == 0 {
+            continue
+        }
+
+        let (pid, nonce) = std.sys.Fs.temp_seed(pyc_dir)
+        let stage = "$pyc_dir.tmp-$pid-$nonce"
+        let cloned = try clone_or_merge_entry(std.path.join(u_dir, "root"), stage)
+        if cloned.is_err() {
+            remove_tree_quiet(stage)
+            continue
+        }
+        for rel in rels {
+            all_pairs.push((std.path.join(stage, rel), rel.clone()))
+        }
+        staged_dirs.push((stage, pyc_dir))
+    }
+
+    if staged_dirs.len() == 0 {
+        return
+    }
+
+    if all_pairs.len() > 0 {
+        let starts: Vec<u64> = []
+        let at: u64 = 0
+        while at < all_pairs.len() {
+            starts.push(at)
+            at += COMPILE_BATCH
+        }
+        let _ = std.tasks.par_map_dynamic(starts.view_of(), 1u64, { start =>
+            let end = std.num.min<u64>(start + COMPILE_BATCH, all_pairs.len())
+            let cmd = std.sys.command(env.executable)
+            std.sys.arg(mut cmd, "-S")
+            std.sys.arg(mut cmd, "-c")
+            std.sys.arg(mut cmd, COMPILE_STAGED_SCRIPT)
+            for j in start..end {
+                std.sys.arg(mut cmd, all_pairs[j].0)
+                std.sys.arg(mut cmd, all_pairs[j].1)
+            }
+            cmd.stdout = .Null
+            cmd.stderr = .Null
+            (try std.sys.Process.run_status(cmd)).is_ok()
+        })
+    }
+
+    for i in 0..staged_dirs.len() {
+        let stage = staged_dirs[i].0
+        let target = staged_dirs[i].1
+        let empty: Vec<u8> = []
+        let mark = try std.sys.Fs.write(std.path.join(stage, ".pyc_ok"), empty)
+        if mark.is_ok() {
+            let pub_res = try std.sys.Fs.rename(stage, target)
+            if pub_res.is_err() {
+                remove_tree_quiet(stage)
+            }
+        } else {
+            remove_tree_quiet(stage)
+        }
+    }
+}
 
 /// Compile installed `.py` files into PEP 3147 `.pyc` bytecode, one Python process per batch,
 /// with batches spread over the worker pool.

@@ -271,3 +271,34 @@ test "cut-short JSON replies are not trusted" {
     assert is_damaged_json(json_reply("application/json", ""))
     assert !is_damaged_json(json_reply("text/html", "<html>"))
 }
+
+test "cached bytecode pre-compiles once and clones pyc files with intact cache" {
+    provide { std.sys.Host, std.tasks.PoolTasks, NativeClone, FastClone.Native } {
+        let env = detect_python_env_opts(.None, false)?
+        assert !env.pyc_tag.is_empty()
+        let tmp = std.r#test.TempDir.with_prefix("bpip-pyc")?
+        let cache = std.path.join(tmp.path(), "cache")
+        let site = std.path.join(tmp.path(), "site")
+        assert (try std.sys.Fs.make_dir_all(site)).is_ok()
+        let wheel = write_cached_wheel(cache, "pycdemo", [("pycdemo/__init__.py", "ANSWER = 42\n")])
+        warm_unpacked_wheel(wheel, cache)
+        let .Some(cmeta) = load_cached_wheel_meta(wheel, cache) else { assert false; return }
+        warm_pyc_caches(env, [cmeta.clone()])
+        let inst_try = try install_from_cached_meta(cmeta, env, WheelInstallOptions {
+            target_dir: .Some(site.clone())
+            cache_dir: cache.clone()
+            collect_py_files: true
+            use_pyc_tag: env.pyc_tag.clone()
+        })
+        let ok_inst = match move inst_try {
+            .Ok(r) => r.installed_files.len() == 0
+            .Err(_) => false
+        }
+        assert ok_inst
+        let pycache = std.path.join(site, "pycdemo/__pycache__")
+        let entries = (try std.sys.Fs.list(pycache)).ok() ?? []
+        assert entries.len() >= 1
+        assert entries[0].name.ends_with(".pyc")
+        std.r#test.TempDir.close(move tmp)?
+    }
+}

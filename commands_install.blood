@@ -1614,6 +1614,12 @@ pub fn cmd_install(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
 
     let want_compile = opts.compile_pyc && !opts.no_compile
     let wheel_cache_dir = if eff_g.no_cache_dir { "" } else { http_opts.cache_dir.clone() }
+    let has_sde = (std.sys.Env.var("SOURCE_DATE_EPOCH") ?? "").trim().len() > 0
+    let pyc_cache_tag = if want_compile && !has_sde && !wheel_cache_dir.is_empty() && !eff_env.pyc_tag.is_empty() {
+        eff_env.pyc_tag.clone()
+    } else {
+        ""
+    }
 
     // Load cached wheel metadata ONCE (parallel only when >= 8 wheels to avoid thread-pool wake overhead on tiny installs!)
     let top_counts: Map<str, u64> = Map.new()
@@ -1717,6 +1723,17 @@ pub fn cmd_install(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
     let all_py_files: Vec<str> = []
     let all_scripts: Vec<str> = []
 
+    // Warm pre-compiled `.pyc` trees once per (wheel, python_magic) so warm installs clone bytecode in 1 syscall!
+    if !pyc_cache_tag.is_empty() && par_indices.len() > 0 {
+        let warm_metas: Vec<CachedWheelMeta> = Vec.with_capacity<CachedWheelMeta>(par_indices.len())
+        for idx in par_indices {
+            if cached_metas[idx] is .Some(cm) {
+                warm_metas.push(cm.clone())
+            }
+        }
+        warm_pyc_caches(eff_env, warm_metas.view_of())
+    }
+
     // Phase 1: work-stealing multi-core APFS clonefile installation (chunk_len = 1 balances babel/sphinx across all cores!)
     if par_indices.len() >= 2 {
         let par_results = std.tasks.par_map_dynamic<u64, Result<WheelInstallResult, WheelError>>(par_indices.view_of(), 1u64) { idx =>
@@ -1732,6 +1749,7 @@ pub fn cmd_install(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
                 installer_name: "pip"
                 cache_dir: wheel_cache_dir.clone()
                 collect_py_files: want_compile
+                use_pyc_tag: pyc_cache_tag.clone()
             }
             match cached_metas[idx] {
                 .Some(cm) => try install_from_cached_meta(cm, eff_env, wopts)
@@ -1778,6 +1796,7 @@ pub fn cmd_install(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
             installer_name: "pip"
             cache_dir: wheel_cache_dir.clone()
             collect_py_files: want_compile
+            use_pyc_tag: pyc_cache_tag.clone()
         }
 
         let inst_res: Option<WheelInstallResult> = try {
