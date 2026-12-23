@@ -513,7 +513,12 @@ pub fn cmd_list(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
         return 2
     }
 
-    let all_dists = scan_installed_dists(env, paths.view_of(), user_only, local_only)
+    let all_dists = scan_installed_dists_opts(env, paths.view_of(), user_only, local_only, DistScanOpts {
+        read_record: false
+        read_installer: false
+        read_direct_url: true
+        headers_only: true
+    })
     let req_by: Map<str, Vec<str>> = if not_required {
         build_required_by(all_dists.view_of(), env.marker_env)
     } else {
@@ -589,6 +594,11 @@ pub fn cmd_list(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
         }
     }
 
+    render_list_rows(rows.view_of(), format, outdated)?
+    0
+}
+
+priv fn render_list_rows(rows: [ListEntry], format: str, outdated: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
     if format == "json" {
         let out = std.bytes.Bytes.new()
         out.push_byte('[')
@@ -615,7 +625,7 @@ pub fn cmd_list(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
         }
         out.push_str("]\n")
         write_out_str(out.to_str() ?? "[]\n")?
-        return 0
+        return
     }
 
     if format == "freeze" {
@@ -627,12 +637,12 @@ pub fn cmd_list(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
             out.push_byte('\n')
         }
         write_out_str(out.to_str() ?? "")?
-        return 0
+        return
     }
 
     // Default: --format=columns
     if rows.len() == 0 {
-        return 0
+        return
     }
 
     let has_editable = false
@@ -720,6 +730,90 @@ pub fn cmd_list(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
     }
 
     write_out_str(out.to_str() ?? "")?
+}
+
+/// Fast local-only `pip list` (no HTTP reactor, no thread pool, no wheel tag loading).
+pub fn cmd_list_local(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
+    std.sys.Fs, std.sys.Stdio
+} fails { std.sys.IoError } {
+    let _ = g
+    let format = "columns"
+    let editable_only = false
+    let local_only = false
+    let user_only = false
+    let not_required = false
+    let exclude_editable = false
+    let paths: Vec<str> = []
+    let excludes: Set<str> = Set.new()
+
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            print_list_help()?
+            return 0
+        }
+        if arg == "-e" || arg == "--editable" { editable_only = true; i += 1; continue }
+        if arg == "-l" || arg == "--local" { local_only = true; i += 1; continue }
+        if arg == "--user" { user_only = true; i += 1; continue }
+        if arg == "--not-required" { not_required = true; i += 1; continue }
+        if arg == "--exclude-editable" { exclude_editable = true; i += 1; continue }
+        if arg == "--include-editable" || arg == "--pre" || arg == "--no-index" { i += 1; continue }
+        if arg == "--format" && i + 1 < args.len() { format = to_ascii_lower(args[i + 1]); i += 2; continue }
+        if arg == "--path" && i + 1 < args.len() { paths.push(args[i + 1].clone()); i += 2; continue }
+        if arg == "--exclude" && i + 1 < args.len() { excludes.insert(normalize_name(args[i + 1])); i += 2; continue }
+        if (arg == "-i" || arg == "--index-url" || arg == "--extra-index-url" || arg == "-f" || arg == "--find-links") && i + 1 < args.len() {
+            i += 2
+            continue
+        }
+        if inspect_split_eq(arg) is .Some((k, v)) {
+            if k == "--format" { format = to_ascii_lower(v); i += 1; continue }
+            if k == "--path" { paths.push(v); i += 1; continue }
+            if k == "--exclude" { excludes.insert(normalize_name(v)); i += 1; continue }
+            if k == "--index-url" || k == "--extra-index-url" || k == "--find-links" { i += 1; continue }
+        }
+        write_err_str("ERROR: no such option: $arg")
+        return 2
+    }
+
+    if format != "columns" && format != "freeze" && format != "json" {
+        write_err_str("ERROR: invalid choice: '$format' (choose from 'columns', 'freeze', 'json')")
+        return 2
+    }
+
+    let all_dists = scan_installed_dists_opts(env, paths.view_of(), user_only, local_only, DistScanOpts {
+        read_record: false
+        read_installer: false
+        read_direct_url: true
+        headers_only: true
+    })
+    let req_by: Map<str, Vec<str>> = if not_required {
+        build_required_by(all_dists.view_of(), env.marker_env)
+    } else {
+        Map.new()
+    }
+
+    let order = sorted_dist_indices(all_dists.view_of())
+    let rows: Vec<ListEntry> = []
+    for idx in order {
+        let d = all_dists[idx]
+        if excludes.contains(d.normalized_name) { continue }
+        let is_ed = dist_is_editable(d)
+        if editable_only && !is_ed { continue }
+        if exclude_editable && is_ed { continue }
+        if not_required {
+            if req_by.get_view(d.normalized_name) is .Some(requirers) {
+                if requirers.len() > 0 { continue }
+            }
+        }
+        rows.push(ListEntry {
+            name: d.name.clone()
+            version: d.version.clone()
+            editable_location: dist_editable_location(d)
+        })
+    }
+
+    render_list_rows(rows.view_of(), format, false)?
     0
 }
 
@@ -860,7 +954,12 @@ pub fn cmd_freeze(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
         return 2
     }
 
-    let all_dists = scan_installed_dists(env, paths.view_of(), user_only, local_only)
+    let all_dists = scan_installed_dists_opts(env, paths.view_of(), user_only, local_only, DistScanOpts {
+        read_record: false
+        read_installer: false
+        read_direct_url: true
+        headers_only: true
+    })
     let order = sorted_dist_indices(all_dists.view_of())
 
     let kept_indices: Vec<u64> = []
@@ -1040,7 +1139,12 @@ pub fn cmd_show(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
         return 1
     }
 
-    let all_dists = scan_installed_dists(env, [], false, false)
+    let all_dists = scan_installed_dists_opts(env, [], false, false, DistScanOpts {
+        read_record: show_files
+        read_installer: false
+        read_direct_url: true
+        headers_only: true
+    })
     let by_norm: Map<str, u64> = Map.new()
     for idx in 0..all_dists.len() {
         let norm = all_dists[idx].normalized_name
@@ -1192,7 +1296,12 @@ pub fn cmd_check(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
         return 2
     }
 
-    let all_dists = scan_installed_dists(env, [], false, false)
+    let all_dists = scan_installed_dists_opts(env, [], false, false, DistScanOpts {
+        read_record: false
+        read_installer: false
+        read_direct_url: false
+        headers_only: true
+    })
     let order = sorted_dist_indices(all_dists.view_of())
 
     let installed_map: Map<str, u64> = Map.new()
@@ -1408,7 +1517,12 @@ pub fn cmd_inspect(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
         return 2
     }
 
-    let all_dists = scan_installed_dists(env, paths.view_of(), user_only, local_only)
+    let all_dists = scan_installed_dists_opts(env, paths.view_of(), user_only, local_only, DistScanOpts {
+        read_record: false
+        read_installer: true
+        read_direct_url: true
+        headers_only: false
+    })
     let order = sorted_dist_indices(all_dists.view_of())
 
     let out = std.bytes.Bytes.new()
@@ -1814,7 +1928,12 @@ pub fn cmd_index(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
     }
 
     let installed_ver: Option<str> = .None
-    let all_dists = scan_installed_dists(env, [], false, false)
+    let all_dists = scan_installed_dists_opts(env, [], false, false, DistScanOpts {
+        read_record: false
+        read_installer: false
+        read_direct_url: false
+        headers_only: true
+    })
     for d in all_dists {
         if d.normalized_name == norm {
             installed_ver = .Some(d.version.clone())

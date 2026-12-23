@@ -12,7 +12,9 @@ All benchmarks run on identical fresh `--no-seed` virtualenvs (for installs) or 
 | *Reference: `uv 0.14.0` (clone)* | *15.9* | *13.5* | *15.4* | *80.1* | *85.8* | *163.9* | *24.3* |
 | *Reference: `uv 0.14.0` (copy)* | *—* | *—* | *—* | *116.1* | *148.8* | *1,158.0* | *—* |
 | **[Iter 0 — Baseline](iter-00-baseline.md)** | 9.2 | 9.3 | 10.0 | 59.2 | 66.9 | 710.0 | 54.4 |
+| **[Iter 1 — Lazy Startup & Fast Scan](iter-01-lazy-startup-and-fast-scan.md)** | **5.1** | **5.2** | **5.2** | *(unchanged)* | *(unchanged)* | *(unchanged)* | *(unchanged)* |
 
 ## Iteration Notes
 
 - [Iter 0 — Baseline](iter-00-baseline.md): Initial release build (`a527463`) after eliminating per-file `fsync`, wiring `http.Client.Reactor`, and adding the `pyvenv.cfg` fast path.
+- [Iter 1 — Lazy Startup & Fast Scan](iter-01-lazy-startup-and-fast-scan.md): Skip `PoolTasks`/`Client.Reactor` for local commands, skip `RECORD`/README/600-tag parsing -> `list`/`freeze`/`check` hit **5.1–5.2 ms** (**2.44x–3.04x faster than `uv`**, 4.1 MiB RSS).

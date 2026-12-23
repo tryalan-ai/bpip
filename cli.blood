@@ -323,15 +323,38 @@ priv fn parse_global_and_cmd(argv: [str]) -> (GlobalOpts, str, Vec<str>, bool, b
     (g, cmd, cmd_args, show_help, show_version)
 }
 
-pub fn run_cli(argv: [str]) -> u8 needs {
-    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
-    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+priv fn list_needs_network(cmd_args: [str]) -> bool {
+    for a in cmd_args {
+        if a == "-o" || a == "--outdated" || a == "-u" || a == "--uptodate" {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true only for commands that actually need HTTP client + thread pool runtime.
+pub fn cli_needs_network_runtime(argv: [str]) -> bool {
+    let (_, cmd, cmd_args, show_help, show_version) = parse_global_and_cmd(argv)
+    if show_help || show_version || cmd.is_empty() || cmd == "help" {
+        return false
+    }
+    if cmd == "install" || cmd == "download" || cmd == "wheel" || cmd == "lock" || cmd == "index" {
+        return true
+    }
+    if cmd == "list" && list_needs_network(cmd_args.view_of()) {
+        return true
+    }
+    false
+}
+
+/// Zero-overhead local CLI path (no thread pool, no HTTP reactor, no wheel tag parsing for list/freeze/check/show).
+pub fn run_cli_local(argv: [str]) -> u8 needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio
 } fails { std.sys.IoError } {
     let (g, cmd, cmd_args, show_help, show_version) = parse_global_and_cmd(argv)
 
     if show_version {
-        let env_res = try detect_python_env(g.python)
+        let env_res = try detect_python_env_opts(g.python, false)
         match env_res {
             .Ok(env) => {
                 write_out_str("pip $BPIP_VERSION from ${env.purelib}/pip (python ${env.version_short})\n")?
@@ -355,7 +378,7 @@ pub fn run_cli(argv: [str]) -> u8 needs {
         }
         let target = cmd_args[0].clone()
         let help_argv: Vec<str> = [target, "--help"]
-        return run_cli(help_argv.view_of())?
+        return run_cli_local(help_argv.view_of())?
     }
 
     if !is_known_subcommand(cmd) {
@@ -366,22 +389,57 @@ pub fn run_cli(argv: [str]) -> u8 needs {
     let venv_hint = std.sys.Env.var("VIRTUAL_ENV") ?? ""
     apply_env_and_config(mut g, cmd, venv_hint)
 
-    // Fast path for commands that do not require probing Python
-    if cmd == "hash" {
-        return cmd_hash(cmd_args.view_of(), g)?
+    if cmd == "hash" { return cmd_hash(cmd_args.view_of(), g)? }
+    if cmd == "cache" { return cmd_cache(cmd_args.view_of(), g)? }
+    if cmd == "completion" { return cmd_completion(cmd_args.view_of())? }
+    if cmd == "search" { return cmd_search(cmd_args.view_of())? }
+    if cmd == "config" { return run_config_command(cmd_args.view_of(), g.isolated, venv_hint)? }
+
+    let load_tags = cmd == "debug"
+    let env_res = try detect_python_env_opts(g.python, load_tags)
+    let env = match env_res {
+        .Ok(e) => e
+        .Err(ioe) => {
+            write_err_str("ERROR: Could not find a Python interpreter: ${ioe.path}")
+            return 1
+        }
     }
-    if cmd == "cache" {
-        return cmd_cache(cmd_args.view_of(), g)?
+
+    if g.require_virtualenv && !env.is_venv {
+        write_err_str("ERROR: Could not find an activated virtualenv (required).")
+        return 3
     }
-    if cmd == "completion" {
-        return cmd_completion(cmd_args.view_of())?
+
+    if cmd == "list" { return cmd_list_local(cmd_args.view_of(), g, env)? }
+    if cmd == "freeze" { return cmd_freeze(cmd_args.view_of(), g, env)? }
+    if cmd == "show" { return cmd_show(cmd_args.view_of(), g, env)? }
+    if cmd == "check" { return cmd_check(cmd_args.view_of(), g, env)? }
+    if cmd == "inspect" { return cmd_inspect(cmd_args.view_of(), g, env)? }
+    if cmd == "debug" { return cmd_debug(cmd_args.view_of(), g, env)? }
+    if cmd == "uninstall" { return cmd_uninstall(cmd_args.view_of(), g, env)? }
+
+    write_err_str("ERROR: unknown command \"$cmd\"")
+    1
+}
+
+pub fn run_cli(argv: [str]) -> u8 needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
+    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+} fails { std.sys.IoError } {
+    let (g, cmd, cmd_args, show_help, show_version) = parse_global_and_cmd(argv)
+
+    if show_version || show_help || cmd.is_empty() || cmd == "help" {
+        return run_cli_local(argv)?
     }
-    if cmd == "search" {
-        return cmd_search(cmd_args.view_of())?
+
+    if !is_known_subcommand(cmd) {
+        write_err_str("ERROR: unknown command \"$cmd\"")
+        return 1
     }
-    if cmd == "config" {
-        return run_config_command(cmd_args.view_of(), g.isolated, venv_hint)?
-    }
+
+    let venv_hint = std.sys.Env.var("VIRTUAL_ENV") ?? ""
+    apply_env_and_config(mut g, cmd, venv_hint)
 
     let env_res = try detect_python_env(g.python)
     let env = match env_res {
@@ -398,18 +456,11 @@ pub fn run_cli(argv: [str]) -> u8 needs {
     }
 
     if cmd == "list" { return cmd_list(cmd_args.view_of(), g, env)? }
-    if cmd == "freeze" { return cmd_freeze(cmd_args.view_of(), g, env)? }
-    if cmd == "show" { return cmd_show(cmd_args.view_of(), g, env)? }
-    if cmd == "check" { return cmd_check(cmd_args.view_of(), g, env)? }
-    if cmd == "inspect" { return cmd_inspect(cmd_args.view_of(), g, env)? }
-    if cmd == "debug" { return cmd_debug(cmd_args.view_of(), g, env)? }
     if cmd == "index" { return cmd_index(cmd_args.view_of(), g, env)? }
-    if cmd == "uninstall" { return cmd_uninstall(cmd_args.view_of(), g, env)? }
     if cmd == "install" { return cmd_install(cmd_args.view_of(), g, env)? }
     if cmd == "download" { return cmd_download(cmd_args.view_of(), g, env)? }
     if cmd == "wheel" { return cmd_wheel(cmd_args.view_of(), g, env)? }
     if cmd == "lock" { return cmd_lock(cmd_args.view_of(), g, env)? }
 
-    write_err_str("ERROR: unknown command \"$cmd\"")
-    1
+    run_cli_local(argv)?
 }

@@ -1526,7 +1526,12 @@ pub fn cmd_install(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
         } else {
             []
         }
-        installed = scan_installed_dists(env, extra_paths.view_of(), opts.user, false)
+        installed = scan_installed_dists_opts(env, extra_paths.view_of(), opts.user, false, DistScanOpts {
+            read_record: true
+            read_installer: false
+            read_direct_url: false
+            headers_only: true
+        })
     }
 
     // Index existing installed distributions by normalized name for fast lookup / uninstall
