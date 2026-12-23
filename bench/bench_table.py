@@ -47,6 +47,12 @@ SUITES = [
         ("uv 0.14.0", f"uv pip install -q --cache-dir {WORK}/cache/uv --python {WORK}/run_venv/bin/python -r {WORK}/trio.lock.txt"),
         ("bpip", f"{BPIP} --python {WORK}/run_venv/bin/python --cache-dir {WORK}/cache/bpip install -q --no-compile -r {WORK}/trio.lock.txt"),
     ]),
+    ("install trio with bytecode (29p)", "iter_pyc.json", 2, 8,
+     f"rm -rf {WORK}/run_venv && uv venv -q --no-seed -p {PY} {WORK}/run_venv", [
+        ("pip 26.1.2", f"{PIP_HOST} -m pip --python {WORK}/run_venv/bin/python --disable-pip-version-check --no-input --cache-dir {WORK}/cache/pip install -q -r {WORK}/trio.lock.txt"),
+        ("uv 0.14.0", f"uv pip install -q --compile-bytecode --cache-dir {WORK}/cache/uv --python {WORK}/run_venv/bin/python -r {WORK}/trio.lock.txt"),
+        ("bpip", f"{BPIP} --python {WORK}/run_venv/bin/python --cache-dir {WORK}/cache/bpip install -q -r {WORK}/trio.lock.txt"),
+    ]),
     ("resolve trio.in (29p)", "iter_resolve.json", 2, 10, None, [
         ("pip 26.1.2", f"{PIP_HOST} -m pip --python {IPY} --disable-pip-version-check --no-input --cache-dir {WORK}/cache/pip install -q --dry-run --ignore-installed -r {WORK}/trio.in"),
         ("uv 0.14.0", f"uv pip compile -q --cache-dir {WORK}/cache/uv -p {PY} {WORK}/trio.in -o {WORK}/uv_res_out.txt"),
@@ -86,8 +92,8 @@ for title, jname, warmup, runs, prepare, cmds in SUITES:
         by_name[r["name"]] = (wt["mean"] * 1000, wt["median"] * 1000, wt["min"] * 1000, rss)
     rows.append((title, by_name))
 
-print("| Benchmark | uv 0.14.0 (mean / med) | bpip (mean / med) | bpip vs uv | bpip RSS |")
-print("|---|---:|---:|---:|---:|")
+print("| Benchmark | pip 26.1.2 (mean / med) | uv 0.14.0 (mean / med) | bpip (mean / med) | bpip vs pip | bpip vs uv | bpip RSS |")
+print("|---|---:|---:|---:|---:|---:|---:|")
 for title, by_name in rows:
     uv = by_name.get("uv 0.14.0")
     bp = by_name.get("bpip")
@@ -95,4 +101,7 @@ for title, by_name in rows:
     uv_s = f"{uv[0]:.1f} / {uv[1]:.1f} ms" if uv else "-"
     bp_s = f"**{bp[0]:.1f} / {bp[1]:.1f} ms**" if bp else "-"
     rss_s = f"{bp[3]:.1f} MiB" if bp else "-"
-    print(f"| {title} | {uv_s} | {bp_s} | **{ratio:.2f}x** | {rss_s} |")
+    pip = by_name.get("pip 26.1.2")
+    pip_s = f"{pip[0]:.1f} / {pip[1]:.1f} ms" if pip else "-"
+    pip_x = f"**{pip[0] / bp[0]:.1f}x**" if (pip and bp) else "-"
+    print(f"| {title} | {pip_s} | {uv_s} | {bp_s} | {pip_x} | **{ratio:.2f}x** | {rss_s} |")
