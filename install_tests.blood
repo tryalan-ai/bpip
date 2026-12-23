@@ -59,7 +59,7 @@ priv fn install_to(wheel: str, target: str, cache: str) -> bool needs { std.sys.
 }
 
 test "cached and direct installs write the same files" {
-    provide { std.sys.Host, DarwinClone, FastClone.Darwin } {
+    provide { std.sys.Host, NativeClone, FastClone.Native } {
         let tmp = std.r#test.TempDir.with_prefix("bpip-install")?
         let root = tmp.path()
         let files: Vec<(str, str)> = []
@@ -90,7 +90,7 @@ test "cached and direct installs write the same files" {
 }
 
 test "cached installs merge namespace packages, replace files and leave the cache untouched" {
-    provide { std.sys.Host, DarwinClone, FastClone.Darwin } {
+    provide { std.sys.Host, NativeClone, FastClone.Native } {
         let tmp = std.r#test.TempDir.with_prefix("bpip-merge")?
         let cache = std.path.join(tmp.path(), "cache")
         let site = std.path.join(tmp.path(), "site")
@@ -110,7 +110,7 @@ test "cached installs merge namespace packages, replace files and leave the cach
 }
 
 test "wheels with a .data directory install through extraction" {
-    provide { std.sys.Host, DarwinClone, FastClone.Darwin } {
+    provide { std.sys.Host, NativeClone, FastClone.Native } {
         let tmp = std.r#test.TempDir.with_prefix("bpip-data")?
         let cache = std.path.join(tmp.path(), "cache")
         let site = std.path.join(tmp.path(), "site")
@@ -123,7 +123,7 @@ test "wheels with a .data directory install through extraction" {
 }
 
 test "wheels with paths outside the target are refused" {
-    provide { std.sys.Host, DarwinClone, FastClone.Darwin } {
+    provide { std.sys.Host, NativeClone, FastClone.Native } {
         let tmp = std.r#test.TempDir.with_prefix("bpip-unsafe")?
         let cache = std.path.join(tmp.path(), "cache")
         let dir = std.path.join(cache, "wheels")
@@ -191,7 +191,7 @@ test "pep691 JSON files, yanks, metadata flags and malformed input" {
 }
 
 test "a rebuilt local wheel of the same size installs its new contents" {
-    provide { std.sys.Host, DarwinClone, FastClone.Darwin } {
+    provide { std.sys.Host, NativeClone, FastClone.Native } {
         let tmp = std.r#test.TempDir.with_prefix("bpip-rebuilt")?
         let cache = std.path.join(tmp.path(), "cache")
         let site = std.path.join(tmp.path(), "site")
@@ -213,7 +213,7 @@ test "cached wheel names drop the URL hash" {
 }
 
 test "an unpacked tree with a missing entry is unpacked again" {
-    provide { std.sys.Host, DarwinClone, FastClone.Darwin } {
+    provide { std.sys.Host, NativeClone, FastClone.Native } {
         let tmp = std.r#test.TempDir.with_prefix("bpip-damaged")?
         let cache = std.path.join(tmp.path(), "cache")
         let wheel = write_cached_wheel(cache, "dmg", [("dmg.py", "x")])
@@ -229,7 +229,7 @@ test "an unpacked tree with a missing entry is unpacked again" {
 }
 
 test "an unusable cache directory does not stop an install" {
-    provide { std.sys.Host, DarwinClone, FastClone.Darwin } {
+    provide { std.sys.Host, NativeClone, FastClone.Native } {
         let tmp = std.r#test.TempDir.with_prefix("bpip-nocache")?
         let wheel = write_cached_wheel(tmp.path(), "ncd", [("ncd.py", "x")])
         // A file where the cache directory should be fails every write, even for root.

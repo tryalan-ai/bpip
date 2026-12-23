@@ -1,46 +1,33 @@
 namespace bpip
 
-@target(os: "macos")
-pub shareable extern service DarwinClone {
-    fn clonefile(src: std.ffi.CStr, dst: std.ffi.CStr, flags: u32) -> i32 = "clonefile";
+pub shareable extern service NativeClone {
+    fn clone_or_merge_tree(src: std.ffi.CStr, dst: std.ffi.CStr) -> i32 = "bpip_clone_or_merge_tree";
 }
 
-/// Cross-platform fast copy-on-write clone service (APFS `clonefile(2)` on macOS, no-op fallback elsewhere).
+/// Cross-platform fast copy-on-write tree clone/merge service:
+/// - macOS APFS: single-syscall `clonefile(2)` whole-directory/file cloning + C-speed namespace merge
+/// - Linux: `FICLONE` CoW reflink (btrfs/xfs/overlayfs) + in-kernel `copy_file_range(2)` (ext4) + `futimens` mtime preservation
 pub shareable service FastClone {
-    fn clone_path(src: str, dst: str) -> bool;
+    fn clone_tree(src: str, dst: str) -> bool;
 }
 
-pub layer FastClone.Darwin: FastClone needs { DarwinClone } {
-    fn clone_path(src: str, dst: str) -> bool {
-        if std.os.target() is .MacOs {
-            provide { std.mem.Arena } {
-                let csrc = (try std.ffi.CStr.from_str(src)).ok()
-                let cdst = (try std.ffi.CStr.from_str(dst)).ok()
-                match (csrc, cdst) {
-                    (.Some(s), .Some(d)) => DarwinClone.clonefile(s, d, 0u32) == 0i32
-                    _ => false
-                }
+pub layer FastClone.Native: FastClone needs { NativeClone } {
+    fn clone_tree(src: str, dst: str) -> bool {
+        provide { std.mem.Arena } {
+            let csrc = (try std.ffi.CStr.from_str(src)).ok()
+            let cdst = (try std.ffi.CStr.from_str(dst)).ok()
+            match (csrc, cdst) {
+                (.Some(s), .Some(d)) => NativeClone.clone_or_merge_tree(s, d) == 0i32
+                _ => false
             }
-        } else {
-            false
         }
     }
 }
 
-pub layer FastClone.None: FastClone {
-    fn clone_path(src: str, dst: str) -> bool {
-        let _ = src
-        let _ = dst
-        false
-    }
-}
-
-/// Recursively clone or copy `src` to `dst`:
-/// - On macOS APFS, clones entire directories or files in ONE kernel `clonefile(2)` syscall when `dst` does not exist.
-/// - When `dst` already exists (e.g. PEP 420 namespace packages like `sphinxcontrib/`), recurses to merge children.
-/// - On non-APFS / Linux, falls back cleanly to fast byte-for-byte copy preserving executable bits.
+/// Recursively clone or copy `src` to `dst`, merging existing namespace directories and preserving
+/// executable bits and nanosecond mtimes (required for pre-compiled `.pyc` cache validity).
 pub fn clone_or_merge_entry(src: str, dst: str) needs { std.sys.Fs, FastClone } fails { std.sys.IoError } {
-    if FastClone.clone_path(src, dst) {
+    if FastClone.clone_tree(src, dst) {
         return
     }
     let st = std.sys.Fs.lstat(src)?

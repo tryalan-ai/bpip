@@ -4,7 +4,7 @@ Package {
     entry: "bpip.main"
     ffi: Ffi {
         symbols: [
-            "clonefile",
+            "bpip_clone_or_merge_tree",
             "bpip_curl_get_mem",
             "bpip_curl_batch_new",
             "bpip_curl_batch_submit",
@@ -16,7 +16,7 @@ Package {
             "bpip_curl_free_buf"
         ]
         common: Link {
-            c_sources: ["native/bpip_curl.c"]
+            c_sources: ["native/bpip_clone.c", "native/bpip_curl.c"]
         }
         linux: Link {
             libs: ["dl"]
