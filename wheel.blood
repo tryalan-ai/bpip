@@ -1023,6 +1023,11 @@ pub fn install_wheel_cached(
 
 priv const COMPILE_BATCH: u64 = 64u64
 
+/// Python's own source loader writes the same `.pyc` bytes as `compileall` and is already loaded at
+/// startup, where importing `compileall` takes longer than starting Python. `SOURCE_DATE_EPOCH`
+/// asks for hash-based files, which only `compileall` writes.
+priv const COMPILE_SCRIPT: str = "import os, sys\nsys.dont_write_bytecode = False\nif 'SOURCE_DATE_EPOCH' in os.environ:\n    import compileall\n    for p in sys.argv[1:]:\n        compileall.compile_file(p, quiet=2)\nelse:\n    import gc\n    from importlib.machinery import SourceFileLoader\n    gc.disable()\n    for p in sys.argv[1:]:\n        try:\n            SourceFileLoader('m', p).get_code('m')\n        except Exception:\n            pass\n"
+
 /// Compile installed `.py` files into PEP 3147 `.pyc` bytecode, one Python process per batch,
 /// with batches spread over the worker pool.
 pub fn compile_pyc_files(env: PythonEnv, py_files: [str]) needs { std.sys.Process, std.tasks.Tasks } {
@@ -1032,12 +1037,12 @@ pub fn compile_pyc_files(env: PythonEnv, py_files: [str]) needs { std.sys.Proces
         starts.push(at)
         at += COMPILE_BATCH
     }
-    let script = "import compileall, sys\nfor p in sys.argv[1:]:\n    compileall.compile_file(p, quiet=2)\n"
     let _ = std.tasks.par_map_dynamic(starts.view_of(), 1u64, { start =>
         let end = std.num.min<u64>(start + COMPILE_BATCH, py_files.len())
         let cmd = std.sys.command(env.executable)
+        std.sys.arg(mut cmd, "-S")
         std.sys.arg(mut cmd, "-c")
-        std.sys.arg(mut cmd, script)
+        std.sys.arg(mut cmd, COMPILE_SCRIPT)
         for j in start..end {
             std.sys.arg(mut cmd, py_files[j])
         }
