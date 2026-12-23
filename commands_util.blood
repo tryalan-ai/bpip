@@ -525,7 +525,7 @@ pub fn cmd_cache(args: [str], g: GlobalOpts) -> u8 needs { std.sys.Fs, std.sys.E
         let _ = try std.sys.Fs.remove_tree(http_legacy_dir)
         let _ = try std.sys.Fs.remove_tree(wheels_dir)
         // Derived caches, including those left by earlier bpip versions
-        for dir in [UNPACKED_CACHE_DIR, "unpacked-v2", "unpacked-v1", "simple-env-v2", "simple-env-v1", "meta-v1", "tmp"] {
+        for dir in [UNPACKED_CACHE_DIR, "unpacked-v2", "unpacked-v1", "simple-env-v3", "simple-env-v2", "simple-env-v1", "meta-v1", "tmp"] {
             remove_tree_quiet(std.path.join(cache_dir, dir))
         }
 

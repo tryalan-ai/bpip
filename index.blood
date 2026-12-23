@@ -170,6 +170,206 @@ priv fn build_candidate(
     })
 }
 
+/// Zero-DOM streaming PEP 691 JSON parser filtered directly for `env` (`tag_ranks` + `py_ver`).
+/// Checks wheel filename tags FIRST on raw `[u8]` JSON slices, rejecting ~98% of incompatible
+/// platform/Python wheels with zero DOM allocations, zero `requires-python` parsing, and zero URL work!
+priv fn parse_simple_json_for_env(
+    norm_name: str,
+    base_url: str,
+    body: [u8],
+    tag_ranks: Map<str, u64>,
+    py_ver: Option<Version>,
+) -> Vec<DistCandidate> {
+    let target_norm = if norm_name.is_empty() { "" } else { normalize_name(norm_name) }
+    let root = std.json.Cursor.new(body)
+    let files_res = try root.field("files")
+    let .Ok(files_cur) = files_res else { return [] }
+
+    let out: Vec<DistCandidate> = []
+    let best_wheel_pos: Map<str, (u64, u64)> = Map.new()
+    let seen_sdist_ver: Set<str> = Set.new()
+
+    loop {
+        let next_res = try files_cur.next_elem()
+        let .Ok(.Some(elem)) = next_res else { break }
+
+        let fname_opt = (try elem.opt_str("filename")).ok() ?? .None
+        let url_opt = (try elem.opt_str("url")).ok() ?? .None
+        let .Some(url_raw) = url_opt else { continue }
+        if url_raw.is_empty() { continue }
+
+        let filename = match fname_opt {
+            .Some(f) => if !f.is_empty() { f } else { url_filename(url_raw) }
+            .None => url_filename(url_raw)
+        }
+        if filename.is_empty() { continue }
+
+        // Fast-path filter by wheel/sdist filename & PEP 425 wheel tag BEFORE reading any other JSON fields!
+        let is_wheel = false
+        let wheel_info: Option<WheelFilename> = .None
+        let tag_rank: u64 = std.u64.MAX
+        let build_tag = ""
+        let version = Version {}
+        let version_str = ""
+        let cand_norm = ""
+
+        if filename.ends_with(".whl") {
+            let .Some(wf) = parse_wheel_filename(filename) else { continue }
+            if !target_norm.is_empty() && wf.normalized_name != target_norm {
+                continue
+            }
+            let .Some(rk) = wheel_rank_in_map(wf, tag_ranks) else { continue }
+            is_wheel = true
+            tag_rank = rk
+            build_tag = wf.build_tag.clone()
+            cand_norm = wf.normalized_name.clone()
+            version = wf.version.clone()
+            version_str = wf.version_str.clone()
+            wheel_info = .Some(wf)
+        } else {
+            let .Some(sf) = parse_sdist_filename(filename) else { continue }
+            if !target_norm.is_empty() && sf.normalized_name != target_norm {
+                continue
+            }
+            cand_norm = sf.normalized_name.clone()
+            version = sf.version.clone()
+            version_str = sf.version_str.clone()
+        }
+
+        let vkey = version.canonical()
+        if is_wheel {
+            if best_wheel_pos.get_view(vkey) is .Some(prev) {
+                if tag_rank >= prev.1 {
+                    continue
+                }
+            }
+        } else {
+            if seen_sdist_ver.contains(vkey) {
+                continue
+            }
+        }
+
+        // Check Requires-Python before extracting remaining metadata
+        let req_py: Option<SpecifierSet> = .None
+        if ((try elem.opt_str("requires-python")).ok() ?? .None) is .Some(rp_raw) {
+            let t = rp_raw.trim()
+            if !t.is_empty() {
+                if (try parse_specifier_set(t)).ok() is .Some(sp) {
+                    if py_ver is .Some(pv) {
+                        if !sp.contains(pv, true) {
+                            continue
+                        }
+                    }
+                    req_py = .Some(sp)
+                }
+            }
+        }
+
+        let resolved_url = resolve_href(base_url, url_raw)
+        if resolved_url.is_empty() { continue }
+
+        let hashes: Vec<(str, str)> = []
+        let h_try = try elem.opt_field("hashes")
+        if h_try is .Ok(.Some(hc)) {
+            let s1 = try hc.opt_str("sha256")
+            let sha_opt: Option<str> = match s1 {
+                .Ok(.Some(s)) => .Some(s)
+                _ => match (try hc.opt_str("SHA256")) {
+                    .Ok(.Some(s)) => .Some(s)
+                    _ => .None
+                }
+            }
+            if sha_opt is .Some(hex) {
+                if !hex.is_empty() {
+                    hashes.push(("sha256", to_ascii_lower(hex)))
+                }
+            }
+        }
+        if url_fragment_hash(resolved_url) is .Some((alg, hex)) {
+            if !has_hash_pair(hashes.view_of(), alg, hex) {
+                hashes.push((alg, hex))
+            }
+        }
+
+        let yanked = false
+        let yanked_reason = ""
+        let y_try = try elem.opt_field("yanked")
+        if y_try is .Ok(.Some(yc)) {
+            if (try yc.as_bool()) is .Ok(b) {
+                yanked = b
+            } else if (try yc.as_str()) is .Ok(reason) {
+                yanked = true
+                yanked_reason = reason
+            }
+        }
+
+        let has_core_metadata = false
+        let m1_try = try elem.opt_field("core-metadata")
+        if m1_try is .Ok(.Some(mc)) {
+            if (try mc.as_bool()) is .Ok(b) {
+                has_core_metadata = b
+            } else if (try mc.as_null()).is_err() {
+                has_core_metadata = true
+            }
+        } else {
+            let m2_try = try elem.opt_field("data-dist-info-metadata")
+            if m2_try is .Ok(.Some(mc)) {
+                if (try mc.as_bool()) is .Ok(b) {
+                    has_core_metadata = b
+                } else if (try mc.as_null()).is_err() {
+                    has_core_metadata = true
+                }
+            }
+        }
+
+        let metadata_url: Option<str> = if has_core_metadata && is_wheel {
+            let clean = strip_url_fragment(resolved_url)
+            .Some("$clean.metadata")
+        } else {
+            .None
+        }
+
+        let cand = DistCandidate {
+            name: cand_norm
+            filename
+            url: resolved_url
+            version
+            version_str
+            is_wheel
+            wheel_info
+            requires_python: req_py
+            hashes
+            yanked
+            yanked_reason
+            has_core_metadata
+            metadata_url
+            local_path: .None
+            cached_tag_rank: if is_wheel { .Some(tag_rank) } else { .None }
+            cached_build_tag: build_tag
+        }
+
+        if is_wheel {
+            match best_wheel_pos.get_view(vkey) {
+                .Some(prev) => {
+                    let idx = prev.0
+                    out[idx] = cand
+                    best_wheel_pos.insert(vkey, (idx, tag_rank))
+                }
+                .None => {
+                    let idx = out.len()
+                    out.push(cand)
+                    best_wheel_pos.insert(vkey, (idx, tag_rank))
+                }
+            }
+        } else {
+            let _ = seen_sdist_ver.insert(vkey)
+            out.push(cand)
+        }
+    }
+
+    out
+}
+
 /// Parse PEP 691 Simple Repository JSON response into distribution candidates.
 pub fn parse_simple_json(norm_name: str, base_url: str, body: [u8]) -> Vec<DistCandidate> {
     let target_norm = if norm_name.is_empty() { "" } else { normalize_name(norm_name) }
@@ -818,7 +1018,7 @@ pub fn fetch_package_candidates(norm_name: str, cfg: IndexConfig) -> Vec<DistCan
 
 priv fn env_index_cache_key(target_norm: str, env: PythonEnv, cfg: IndexConfig) -> str {
     let buf = std.bytes.Bytes.new()
-    buf.push_str("simple-env-v2\n")
+    buf.push_str("simple-env-v3\n")
     buf.push_str(target_norm)
     buf.push_byte('\n')
     buf.push_str(cfg.index_url)
@@ -847,7 +1047,7 @@ priv fn next_tab_span(text: str, start: u64, end: u64) -> (u64, u64) {
 }
 
 priv fn read_env_index_cache(cache_dir: str, key: str, target_norm: str) -> Option<Vec<DistCandidate>> needs { std.sys.Fs, std.sys.Clock } {
-    let path = std.path.join(std.path.join(cache_dir, "simple-env-v2"), "$key.tsv")
+    let path = std.path.join(std.path.join(cache_dir, "simple-env-v3"), "$key.tsv")
     if !index_cache_is_fresh(path) {
         return .None
     }
@@ -953,12 +1153,59 @@ priv fn read_env_index_cache(cache_dir: str, key: str, target_norm: str) -> Opti
     .Some(out)
 }
 
+priv fn cmp_cached_candidate_best_first(a: DistCandidate, b: DistCandidate) -> Ordering {
+    if a.yanked != b.yanked {
+        return if !a.yanked { .Less } else { .Greater }
+    }
+    let vo = cmp_version(b.version, a.version)
+    if !(vo is .Equal) {
+        return vo
+    }
+    if a.is_wheel != b.is_wheel {
+        return if a.is_wheel { .Less } else { .Greater }
+    }
+    let ra = a.cached_tag_rank ?? std.u64.MAX
+    let rb = b.cached_tag_rank ?? std.u64.MAX
+    if ra < rb { return .Less }
+    if ra > rb { return .Greater }
+    cmp_ascii_lex(a.filename, b.filename)
+}
+
+priv fn sort_candidates_best_first(mut xs: Vec<DistCandidate>) {
+    let n = xs.len()
+    if n <= 1 {
+        return
+    }
+    let gap = n / 2
+    while gap > 0 {
+        for i in gap..n {
+            let j = i
+            while j >= gap {
+                if cmp_cached_candidate_best_first(xs[j - gap], xs[j]) is .Greater {
+                    let tmp = xs[j].clone()
+                    xs[j] = xs[j - gap].clone()
+                    xs[j - gap] = tmp
+                    j -= gap
+                } else {
+                    break
+                }
+            }
+        }
+        gap /= 2
+    }
+}
+
 priv fn write_env_index_cache(cache_dir: str, key: str, cands: [DistCandidate]) needs { std.sys.Fs } {
-    let dir = std.path.join(cache_dir, "simple-env-v2")
+    let sorted: Vec<DistCandidate> = Vec.with_capacity<DistCandidate>(cands.len())
+    for i in 0..cands.len() {
+        sorted.push(cands[i].clone())
+    }
+    sort_candidates_best_first(mut sorted)
+    let dir = std.path.join(cache_dir, "simple-env-v3")
     let _ = try std.sys.Fs.make_dir_all(dir)
     let path = std.path.join(dir, "$key.tsv")
-    let out = std.bytes.Bytes.with_capacity(cands.len() * 148)
-    for c in cands {
+    let out = std.bytes.Bytes.with_capacity(sorted.len() * 148)
+    for c in sorted {
         out.push_str(if c.is_wheel { "1\t" } else { "0\t" })
         out.push_str(c.version_str)
         out.push_byte('\t')
@@ -987,7 +1234,159 @@ priv fn write_env_index_cache(cache_dir: str, key: str, cands: [DistCandidate]) 
     let _ = try write_cache_file(path, out.view_of())
 }
 
-/// Pure-Fs cache-only read of `<cache_dir>/simple-env-v1/<key>.tsv` (shareable across `par_map` worker threads!).
+/// O(1)-amortized top-match reader over pre-sorted `simple-env-v3/<key>.tsv`:
+/// scans from line 0 (newest non-yanked wheel) and stops at the VERY FIRST compatible candidate,
+/// parsing ~1 line per package instead of ~100 historical versions!
+pub fn try_read_best_env_candidate(
+    norm_name: str,
+    spec: SpecifierSet,
+    env: PythonEnv,
+    cfg: IndexConfig,
+    opts: ResolveOptions,
+) -> Option<DistCandidate> needs { std.sys.Fs, std.sys.Clock } {
+    if cfg.http.no_cache || cfg.http.cache_dir.is_empty() || cfg.find_links.len() > 0 || cfg.no_index || opts.require_hashes || opts.prefer_binary {
+        return .None
+    }
+    let target_norm = normalize_name(norm_name)
+    let key = env_index_cache_key(target_norm, env, cfg)
+    let path = std.path.join(std.path.join(cfg.http.cache_dir, "simple-env-v3"), "$key.tsv")
+    if !index_cache_is_fresh(path) {
+        return .None
+    }
+    let text_opt = (try std.sys.Fs.read_text(path)).ok()
+    let .Some(text) = text_opt else { return .None }
+
+    let allow_wheel = candidate_is_allowed_format(DistCandidate {
+        name: target_norm.clone(), filename: "", url: "", version: Version {}, version_str: "",
+        is_wheel: true, wheel_info: .None, requires_python: .None, hashes: []
+    }, opts)
+    let allow_sdist = candidate_is_allowed_format(DistCandidate {
+        name: target_norm.clone(), filename: "", url: "", version: Version {}, version_str: "",
+        is_wheel: false, wheel_info: .None, requires_python: .None, hashes: []
+    }, opts)
+
+    let has_exact_pin = false
+    for sp in spec.specs {
+        if (sp.op is .Equal && !sp.wildcard) || sp.op is .Arbitrary {
+            has_exact_pin = true
+            break
+        }
+    }
+
+    let pos: u64 = 0
+    let n = text.len()
+    while pos < n {
+        let line_start = pos
+        while pos < n && text.byte(pos) != '\n' {
+            pos += 1
+        }
+        let line_end = pos
+        if pos < n && text.byte(pos) == '\n' {
+            pos += 1
+        }
+        if line_end <= line_start {
+            continue
+        }
+
+        let is_wheel = text.byte(line_start) == '1'
+        if is_wheel && !allow_wheel { continue }
+        if !is_wheel && !allow_sdist { continue }
+
+        let (c0_end, p1) = next_tab_span(text, line_start, line_end)
+        let (c1_end, p2) = next_tab_span(text, p1, line_end)
+        let (c2_end, p3) = next_tab_span(text, p2, line_end)
+        let (c3_end, p4) = next_tab_span(text, p3, line_end)
+        let (c4_end, p5) = next_tab_span(text, p4, line_end)
+        let (c5_end, p6) = next_tab_span(text, p5, line_end)
+        let (c6_end, p7) = next_tab_span(text, p6, line_end)
+        let (c7_end, p8) = next_tab_span(text, p7, line_end)
+        if p8 > line_end || c0_end == line_start || c1_end == p1 {
+            continue
+        }
+
+        let yanked = p4 < c4_end && text.byte(p4) == '1'
+        if yanked && !has_exact_pin {
+            // Because simple-env-v3 sorts all non-yanked rows first, hitting yanked means no non-yanked match exists
+            break
+        }
+
+        let ver_v: view str = text[p1..c1_end]
+        let ver_str = ver_v.to_owned()
+        let .Some(parsed_ver) = (try parse_version(ver_str)).ok() else { continue }
+        if !spec.contains(parsed_ver, opts.include_prereleases) {
+            continue
+        }
+        if yanked {
+            let exact_match = false
+            for sp in spec.specs {
+                if ((sp.op is .Equal && !sp.wildcard) || sp.op is .Arbitrary) && sp.contains(parsed_ver) {
+                    exact_match = true
+                    break
+                }
+            }
+            if !exact_match { continue }
+        }
+
+        let fn_v: view str = text[p2..c2_end]
+        let url_v: view str = text[p3..c3_end]
+        let url = url_v.to_owned()
+        let has_meta = p5 < c5_end && text.byte(p5) == '1'
+        let hashes: Vec<(str, str)> = []
+        if p6 < c6_end {
+            let sha_v: view str = text[p6..c6_end]
+            hashes.push(("sha256", sha_v.to_owned()))
+        }
+        let rank_opt: Option<u64> = if is_wheel && p7 < c7_end {
+            let rk: u64 = 0
+            let ok_rk = true
+            for k in p7..c7_end {
+                let b = text.byte(k)
+                if b >= '0' && b <= '9' {
+                    rk = rk * 10 + (b - '0').to_u64()
+                } else {
+                    ok_rk = false
+                    break
+                }
+            }
+            if ok_rk { .Some(rk) } else { .None }
+        } else {
+            .None
+        }
+        let build_tag = if p8 < line_end {
+            let bt_v: view str = text[p8..line_end]
+            bt_v.to_owned()
+        } else {
+            ""
+        }
+        let meta_url: Option<str> = if has_meta {
+            let clean = strip_url_fragment(url)
+            .Some("$clean.metadata")
+        } else {
+            .None
+        }
+        return .Some(DistCandidate {
+            name: target_norm
+            filename: fn_v.to_owned()
+            url
+            version: parsed_ver
+            version_str: ver_str
+            is_wheel
+            wheel_info: .None
+            requires_python: .None
+            hashes
+            yanked
+            yanked_reason: ""
+            has_core_metadata: has_meta
+            metadata_url: meta_url
+            local_path: .None
+            cached_tag_rank: rank_opt
+            cached_build_tag: build_tag
+        })
+    }
+    .None
+}
+
+/// Pure-Fs cache-only read of `<cache_dir>/simple-env-v3/<key>.tsv` (shareable across `par_map` worker threads!).
 pub fn try_read_env_index_cache(
     norm_name: str,
     env: PythonEnv,
@@ -1002,7 +1401,7 @@ pub fn try_read_env_index_cache(
     read_env_index_cache(cfg.http.cache_dir, key, target_norm)
 }
 
-/// Parse a raw Simple API response, filter to `env`-compatible candidates, write `simple-env-v2`,
+/// Parse a raw Simple API response, filter to `env`-compatible candidates, write `simple-env-v3`,
 /// and return the compact candidate list (pure CPU + Fs, safe to run on `PoolTasks`).
 pub fn process_raw_index_response_for_env(
     norm_name: str,
@@ -1013,15 +1412,21 @@ pub fn process_raw_index_response_for_env(
     cfg: IndexConfig,
 ) -> Vec<DistCandidate> needs { std.sys.Fs } {
     let target_norm = normalize_name(norm_name)
-    let raw = if response_looks_like_json(content_type, body) {
-        parse_simple_json(target_norm, final_url, body)
-    } else {
-        let html = bytes_to_utf8_lossy(body)
-        parse_simple_html(target_norm, final_url, html)
-    }
-
     let py_ver = (try parse_version(env.version)).ok()
     let tag_ranks = ensure_env_tag_ranks(env)
+
+    if response_looks_like_json(content_type, body) {
+        let compact = parse_simple_json_for_env(target_norm, final_url, body, tag_ranks, py_ver)
+        sort_candidates_best_first(mut compact)
+        if !cfg.http.no_cache && !cfg.http.cache_dir.is_empty() {
+            let cache_key = env_index_cache_key(target_norm, env, cfg)
+            write_env_index_cache(cfg.http.cache_dir, cache_key, compact.view_of())
+        }
+        return compact
+    }
+
+    let html = bytes_to_utf8_lossy(body)
+    let raw = parse_simple_html(target_norm, final_url, html)
     let best_wheel_idx: Map<str, (u64, u64, str)> = Map.new()
     let best_sdist_idx: Map<str, u64> = Map.new()
 
@@ -1082,6 +1487,7 @@ pub fn process_raw_index_response_for_env(
             compact.push(raw[i].clone())
         }
     }
+    sort_candidates_best_first(mut compact)
     if !cfg.http.no_cache && !cfg.http.cache_dir.is_empty() {
         let cache_key = env_index_cache_key(target_norm, env, cfg)
         write_env_index_cache(cfg.http.cache_dir, cache_key, compact.view_of())

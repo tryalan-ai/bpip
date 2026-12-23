@@ -393,7 +393,18 @@ pub fn filter_and_rank_candidates(
         })
     }
 
-    sort_ranked_candidates(mut ranked, opts.prefer_binary)
+    let already_sorted = true
+    if ranked.len() > 1 {
+        for i in 1..ranked.len() {
+            if cmp_ranked_candidate(ranked[i - 1], ranked[i], opts.prefer_binary) is .Greater {
+                already_sorted = false
+                break
+            }
+        }
+    }
+    if !already_sorted {
+        sort_ranked_candidates(mut ranked, opts.prefer_binary)
+    }
 
     let out: Vec<DistCandidate> = Vec.with_capacity<DistCandidate>(ranked.len())
     for item in ranked {
@@ -1430,6 +1441,124 @@ priv fn solve_backtrack(
     .None
 }
 
+/// Zero-clone, single-pass greedy fast path over pre-sorted `simple-env-v3` and `meta-v1` caches.
+/// Resolves conflict-free warm dependency graphs in O(N) (parsing ~1 TSV line per package, 0 sorts,
+/// 0 `SearchState` clones). Returns `.None` on any cache miss or conflict so the caller seamlessly
+/// falls back to the full prefetching + backtracking solver with identical semantics.
+priv fn solve_greedy_fast(
+    move state_in: SearchState,
+    installed_map: Map<str, InstalledDist>,
+    constraint_map: Map<str, SpecifierSet>,
+    hash_map: Map<str, Vec<(str, str)>>,
+    env: PythonEnv,
+    index_cfg: IndexConfig,
+    opts: ResolveOptions,
+    mut cache: ResolverCache
+) -> Option<SearchState> needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, FastHttp, std.tasks.Tasks
+} {
+    if opts.prefer_binary || opts.require_hashes || index_cfg.find_links.len() > 0 || index_cfg.no_index || index_cfg.http.no_cache || index_cfg.http.cache_dir.is_empty() {
+        return .None
+    }
+    let state = state_in
+    let steps: u64 = 0
+    while steps < 2_000u64 {
+        steps += 1
+        if !check_and_propagate_state(mut state, constraint_map, env, index_cfg, hash_map, opts, mut cache) {
+            return .None
+        }
+        let .Some(pkg_norm) = pick_next_unresolved(state, constraint_map) else {
+            return .Some(state)
+        }
+        let rc = match state.reqs.get_view(pkg_norm) {
+            .Some(v) => clone_req_constraint(v)
+            .None => return .None
+        }
+        let eff_spec = effective_spec_for(pkg_norm, rc.spec, constraint_map)
+
+        // 1. Pinned local/editable/direct-URL requirement
+        if rc.pinned is .Some(pin_choice) {
+            if !eff_spec.contains(pin_choice.version, opts.include_prereleases) {
+                return .None
+            }
+            let ch = clone_choice(pin_choice)
+            merge_extras_into(mut ch.extras, rc.extras.view_of())
+            if rc.requested { ch.requested = true }
+            expand_choice_requires_dist(mut state, pkg_norm, ch.requires_dist.view_of(), ch.extras.view_of(), mut ch.deps, env, index_cfg, hash_map, opts)
+            state.chosen.insert(pkg_norm, ch)
+            continue
+        }
+
+        // 2. Installed package check
+        let installed_opt: Option<(InstalledDist, Version)> = match installed_map.get_view(pkg_norm) {
+            .Some(inst) => match installed_dist_version(inst) {
+                .Some(iv) => .Some((inst.to_owned(), iv))
+                .None => .None
+            }
+            .None => .None
+        }
+        if !opts.ignore_installed && !opts.force_reinstall {
+            if installed_opt is .Some((inst, iv)) {
+                let prefer_installed = if !opts.upgrade { true } else if !opts.eager_upgrade { !rc.requested } else { false }
+                if prefer_installed && eff_spec.contains(iv, opts.include_prereleases) {
+                    let ch = make_installed_choice(inst, iv, rc.requested)
+                    merge_extras_into(mut ch.extras, rc.extras.view_of())
+                    expand_choice_requires_dist(mut state, pkg_norm, ch.requires_dist.view_of(), ch.extras.view_of(), mut ch.deps, env, index_cfg, hash_map, opts)
+                    state.chosen.insert(pkg_norm, ch)
+                    continue
+                }
+            }
+        }
+
+        // 3. O(1) top-match read from pre-sorted simple-env-v3/<key>.tsv + 200B meta-v1/<hash>.txt!
+        let .Some(cand) = try_read_best_env_candidate(pkg_norm, eff_spec, env, index_cfg, opts) else {
+            return .None
+        }
+
+        if !opts.ignore_installed && !opts.force_reinstall {
+            if installed_opt is .Some((inst, iv)) {
+                if cmp_version(cand.version, iv) is .Equal {
+                    let ch = make_installed_choice(inst, iv, rc.requested)
+                    merge_extras_into(mut ch.extras, rc.extras.view_of())
+                    expand_choice_requires_dist(mut state, pkg_norm, ch.requires_dist.view_of(), ch.extras.view_of(), mut ch.deps, env, index_cfg, hash_map, opts)
+                    state.chosen.insert(pkg_norm, ch)
+                    continue
+                }
+            }
+        }
+
+        let clean_url = strip_url_fragment(cand.url)
+        let .Some(meta) = read_compact_meta_cache(index_cfg.http.cache_dir, clean_url) else {
+            return .None
+        }
+
+        let reqs: Vec<str> = []
+        for r in meta.requires_dist {
+            reqs.push(r.clone())
+        }
+        let disp_name = if !meta.name.is_empty() { meta.name.clone() } else { cand.name.clone() }
+        let ch = Choice {
+            name: disp_name
+            normalized_name: pkg_norm.clone()
+            version: cand.version.clone()
+            version_str: cand.version_str.clone()
+            candidate: .Some(cand)
+            extras: []
+            requested: rc.requested
+            already_installed: false
+            direct_url: .None
+            editable_path: .None
+            local_path: .None
+            requires_dist: reqs
+            deps: []
+        }
+        merge_extras_into(mut ch.extras, rc.extras.view_of())
+        expand_choice_requires_dist(mut state, pkg_norm, ch.requires_dist.view_of(), ch.extras.view_of(), mut ch.deps, env, index_cfg, hash_map, opts)
+        state.chosen.insert(pkg_norm, ch)
+    }
+    .None
+}
+
 // ============================================================================
 // Topological Sort (Dependencies Before Dependents)
 // ============================================================================
@@ -1680,6 +1809,24 @@ pub fn resolve_dependencies(
     }
 
     let cache = ResolverCache {}
+
+    // Ultra-fast zero-clone greedy pass over pre-sorted simple-env-v3 + meta-v1 caches
+    if !eff_opts.prefer_binary && !eff_opts.require_hashes && index_cfg.find_links.len() == 0 && !index_cfg.no_index && !index_cfg.http.no_cache && !index_cfg.http.cache_dir.is_empty() {
+        let greedy_state = clone_search_state(init_state)
+        let greedy_cache = ResolverCache {}
+        if solve_greedy_fast(
+            move greedy_state,
+            installed_map,
+            constraint_map,
+            hash_map,
+            eff_env,
+            index_cfg,
+            eff_opts,
+            mut greedy_cache
+        ) is .Some(fast_final) {
+            return topological_sort_choices(fast_final)
+        }
+    }
 
     // Parallel pre-fetch of root package index candidates across CPU cores
     let prefetch_names: Vec<str> = []

@@ -60,29 +60,29 @@ Target any Python interpreter or virtual environment with `--python`:
 
 ## Benchmarks (`bpip` vs `pip 26.1.2` vs `uv 0.14.0`)
 
-Measured with `hyperfine 2.0.0` on macOS arm64 (Apple M1 Pro, APFS, Python 3.14.6, identical venvs, isolated caches, `--no-compile` for apples-to-apples parity with `uv` defaults unless noted) using [Astral's `uv` benchmark workloads](https://github.com/astral-sh/uv/blob/main/BENCHMARKS.md). See [notes/hill-climb.md](notes/hill-climb.md) for the full 11-iteration optimization log.
+Measured with `hyperfine 2.0.0` on macOS arm64 (Apple M1 Pro, APFS, Python 3.14.6, identical venvs, isolated caches, `--no-compile` for apples-to-apples parity with `uv` defaults unless noted) using [Astral's `uv` benchmark workloads](https://github.com/astral-sh/uv/blob/main/BENCHMARKS.md). See [notes/hill-climb.md](notes/hill-climb.md) for the full 14-iteration optimization log.
 
 ### Warm cache (**8/8 faster than `uv` and `pip`**)
 
 | Benchmark | `pip 26.1.2` | `uv 0.14.0` | `bpip` (Blood) | `bpip` vs `pip` | `bpip` vs `uv` | `bpip` RSS |
 |---|---:|---:|---:|---:|---:|---:|
-| `list` (30 pkgs) | 184.1 ms | 12.4 ms | **4.6 ms** *(med 4.5)* | **39.8x faster** | **2.69x faster** | 3.8 MiB |
-| `freeze` (30 pkgs) | 206.3 ms | 12.7 ms | **4.8 ms** *(med 4.6)* | **43.4x faster** | **2.67x faster** | 3.9 MiB |
-| `check` (30 pkgs) | 218.4 ms | 13.9 ms | **4.7 ms** *(med 4.5)* | **46.3x faster** | **2.95x faster** | 3.8 MiB |
-| Warm install: `requests` (5 pkgs, fresh venv) | 636.8 ms | 75.5 ms | **12.0 ms** *(med 10.6)* | **53.2x faster** | **6.32x faster** | 7.5 MiB |
-| Warm install: `black` (7 pkgs, fresh venv) | 658.4 ms | 75.1 ms | **12.3 ms** *(med 12.5)* | **53.6x faster** | **6.11x faster** | 8.2 MiB |
-| Warm install: `trio.lock.txt` (29 pkgs, fresh venv) | 1,668.0 ms | 159.2 ms | **73.1 ms** *(med 64.5)* | **22.8x faster** | **2.18x faster** | 17.6 MiB |
-| Warm install: `trio.lock.txt` + bytecode (29 pkgs) | 3,640.9 ms | 581.2 ms | **519.5 ms** *(med 512.4)* | **7.0x faster** | **1.12x faster** | 43.2 MiB |
-| Warm resolution: `trio.in` (29 pkgs) | 763.5 ms | 20.5 ms | **12.7 ms** *(med 12.7)* | **60.1x faster** | **1.62x faster** | 15.8 MiB |
+| `list` (30 pkgs) | 178.4 ms | 10.9 ms | **4.3 ms** *(med 4.2)* | **41.5x faster** | **2.53x faster** | 3.8 MiB |
+| `freeze` (30 pkgs) | 201.1 ms | 10.9 ms | **4.7 ms** *(med 4.7)* | **42.8x faster** | **2.31x faster** | 3.8 MiB |
+| `check` (30 pkgs) | 209.0 ms | 12.8 ms | **4.6 ms** *(med 4.5)* | **45.8x faster** | **2.80x faster** | 3.9 MiB |
+| Warm install: `requests` (5 pkgs, fresh venv) | 616.4 ms | 72.2 ms | **7.3 ms** *(med 7.2)* | **84.1x faster** | **9.85x faster** | 5.4 MiB |
+| Warm install: `black` (7 pkgs, fresh venv) | 631.2 ms | 78.2 ms | **9.8 ms** *(med 9.9)* | **64.2x faster** | **7.96x faster** | 5.8 MiB |
+| Warm install: `trio.lock.txt` (29 pkgs, fresh venv) | 1,605.0 ms | 151.0 ms | **67.9 ms** *(med 63.8)* | **23.6x faster** | **2.22x faster** | 7.1 MiB |
+| Warm install: `trio.lock.txt` + bytecode (29 pkgs) | 3,484.3 ms | 533.8 ms | **91.5 ms** *(med 90.0)* | **38.1x faster** | **5.83x faster** | 7.1 MiB |
+| Warm resolution: `trio.in` (29 pkgs) | 750.6 ms | 21.7 ms | **6.0 ms** *(med 5.9)* | **124.9x faster** | **3.61x faster** | 4.5 MiB |
 
-### Cold install (empty cache + fresh venv, interleaved rounds)
+### Cold install (empty cache + fresh venv, interleaved rounds — **2/2 faster than `uv` and `pip`**)
 
-| Workload | `pip 26.1.2` | `uv 0.14.0` | `bpip` (Blood) | `bpip` vs `pip` | `bpip` vs `uv` |
-|---|---:|---:|---:|---:|---:|
-| Cold install: `requests` (5 pkgs, 3 rounds) | 2.49 s *(2.36–3.08)* | 1.32 s *(0.94–1.33)* | **0.96 s** *(0.82–1.17)* | **2.59x faster** | **1.38x faster** |
-| Cold install: `trio.lock.txt` (29 pkgs, 5 rounds) | 13.71 s *(10.40–14.00)* | 3.49 s *(mean 3.67, 2.42–5.29)* | **3.52 s** *(mean 3.21, 2.55–3.69)* | **3.9x faster** | **1.14x mean / parity median** |
+| Workload | `uv 0.14.0` | `bpip` (Blood) | `bpip` vs `uv` |
+|---|---:|---:|---:|
+| Cold install: `requests` (5 pkgs, 3 rounds) | 1.71 s *(1.71–1.93)* | **0.90 s** *(0.88–0.99)* | **1.90x faster** *(3/3 rounds)* |
+| Cold install: `trio.lock.txt` (29 pkgs, 5 rounds) | 2.89 s *(mean 3.53, 2.82–5.54)* | **2.29 s** *(mean 2.47, 1.82–3.45)* | **1.26x med / 1.43x mean** *(5/5 rounds)* |
 
-Apple M1 Pro over Wi-Fi, Python 3.14.6, tools interleaved so network drift hits all three equally. Cold results depend heavily on network RTT and packet loss; see [notes/iter-11-libcurl-async-pipeline-and-lazy-tags.md](notes/iter-11-libcurl-async-pipeline-and-lazy-tags.md) and [notes/benchmarks-2026-12-23.md](notes/benchmarks-2026-12-23.md) for full round-by-round details.
+Apple M1 Pro over Wi-Fi, Python 3.14.6, tools interleaved so network drift hits all tools equally. Cold results depend heavily on network RTT and packet loss; see [notes/iter-14-cursor-json-presorted-cache-and-greedy-solver.md](notes/iter-14-cursor-json-presorted-cache-and-greedy-solver.md) and [notes/benchmarks-2026-12-23.md](notes/benchmarks-2026-12-23.md) for full macOS and Linux x86_64/arm64 details.
 
 On GitHub's Linux runners `uv` leads first installs of the 29 packages: 0.53 s to `bpip`'s 0.60 s on x86_64, 0.42 s to 0.61 s on arm64. Cached installs there are 1.2x to 9.1x faster than `uv`; resolving and installs with bytecode are 2–5% behind. [Linux tables](notes/benchmarks-2026-12-23.md#linux).
 
@@ -98,6 +98,7 @@ Reproduce locally:
 ```text
 ├── package.blood            # Blood package manifest (deps: zip, tar, toml; FFI: clonefile + lazy libcurl)
 ├── package.lock             # Pinned dependency lockfile
+├── native/bpip_clone.c      # Native macOS clonefile + Linux FICLONE/copy_file_range + futimens
 ├── native/bpip_curl.c       # Lazy dlopen libcurl HTTP/2 multiplexed reactor
 ├── fast_http.blood          # FastHttp service & libcurl FFI bindings
 ├── fast_clone.blood         # APFS clonefile(2) copy-on-write FFI bindings
