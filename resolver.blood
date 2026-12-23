@@ -1672,9 +1672,35 @@ pub fn resolve_dependencies(
             }
         }
     }
-    if prefetch_names.len() >= 2 {
+    if prefetch_names.len() >= 1 {
         let fetched = std.tasks.par_map<str, Option<Vec<DistCandidate>>>(prefetch_names.view_of()) { pname =>
             try_read_env_index_cache(pname, env, index_cfg, eff_opts.require_hashes)
+        }
+        let any_missing = false
+        for i in 0..prefetch_names.len() {
+            if fetched[i].is_none() {
+                any_missing = true
+            }
+        }
+        if any_missing {
+            let skip: Set<str> = Set.new()
+            if !eff_opts.ignore_installed && !eff_opts.force_reinstall && !eff_opts.upgrade {
+                let have = installed_map.keys_view()
+                for i in 0..have.len() {
+                    let _ = skip.insert(have[i].clone())
+                }
+            }
+            let roots: Vec<WarmItem> = []
+            for name in prefetch_names {
+                if init_state.reqs.get_view(name) is .Some(rc) {
+                    roots.push(WarmItem {
+                        name: name.clone()
+                        spec: effective_spec_for(name, rc.spec, constraint_map)
+                        extras: rc.extras.clone()
+                    })
+                }
+            }
+            warm_resolution_caches(move roots, skip, env, index_cfg, eff_opts)
         }
         for i in 0..prefetch_names.len() {
             if fetched[i] is .Some(cs) {

@@ -255,7 +255,46 @@ priv fn is_retryable_http_status(status: u16) -> bool {
         || status == 500u16 || status == 502u16 || status == 503u16 || status == 504u16
 }
 
-priv fn http_get_native_once(req_url: str, accept: str, opts: HttpOptions) -> HttpResult
+/// Connect budgets for the first tries. A dropped SYN otherwise waits on kernel backoff for many
+/// seconds; a fresh connection almost always gets through at once.
+priv const FAST_CONNECT_MS: [u64; 3] = [1_000u64, 2_000u64, 4_000u64]
+
+priv fn is_connect_timeout(err: http.ClientError) -> bool {
+    match err {
+        .Request { method: _, url: _, kind } => match kind {
+            .Timeout { phase } => phase == http.TimeoutPhase.Connect
+            _ => false
+        }
+        _ => false
+    }
+}
+
+/// GET with short connect budgets first, then the caller's full timeout.
+priv fn http_get_native(req_url: str, accept: str, opts: HttpOptions) -> HttpResult
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { http.ClientError }
+{
+    let t_ms = (if opts.timeout_secs > 0 { opts.timeout_secs } else { 15u64 }) * 1000u64
+    for budget in FAST_CONNECT_MS {
+        if budget >= t_ms {
+            break
+        }
+        let attempt = try http_get_native_once(req_url, accept, budget, opts)
+        match move attempt {
+            .Ok(res) => {
+                return res
+            }
+            .Err(err) => {
+                if !is_connect_timeout(err) {
+                    fail err
+                }
+            }
+        }
+    }
+    http_get_native_once(req_url, accept, t_ms, opts)?
+}
+
+priv fn http_get_native_once(req_url: str, accept: str, connect_ms: u64, opts: HttpOptions) -> HttpResult
     needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
     fails { http.ClientError }
 {
@@ -263,7 +302,7 @@ priv fn http_get_native_once(req_url: str, accept: str, opts: HttpOptions) -> Ht
     let t_ms = t_secs * 1000u64
     let req = http.ClientRequest.get(req_url)
     req = req.with_timeout(http.ClientTimeout {
-        connect_ms: t_ms
+        connect_ms
         headers_ms: t_ms
         total_ms: t_ms * 4u64
         idle_ms: t_ms
@@ -464,7 +503,7 @@ pub fn http_get(url: str, accept: str, opts: HttpOptions) -> HttpResult
         let native_attempts = if max_attempts > 3u64 { 3u64 } else { max_attempts }
         let attempt: u64 = 0
         while attempt < native_attempts {
-            let res_try = try http_get_native_once(req_url, accept, opts)
+            let res_try = try http_get_native(req_url, accept, opts)
             match move res_try {
                 .Ok(res) => {
                     if is_retryable_http_status(res.status) && attempt + 1 < native_attempts {
@@ -591,6 +630,31 @@ priv fn verify_download_hashes(
     }
 }
 
+priv fn archive_cache_dir(opts: HttpOptions) -> str needs { std.sys.Env } {
+    if !opts.no_cache {
+        let base = if !opts.cache_dir.is_empty() {
+            opts.cache_dir.clone()
+        } else {
+            default_cache_dir()
+        }
+        std.path.join(base, "wheels")
+    } else {
+        let env_tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let tbase = if env_tmp.is_empty() { "/tmp" } else { env_tmp }
+        std.path.join(tbase, "bpip-dl")
+    }
+}
+
+priv fn archive_cache_path(clean_url: str, dir: str) -> str {
+    let fname = sanitize_cache_filename(url_filename(clean_url))
+    std.path.join(dir, "${sha256_str(clean_url)}-$fname")
+}
+
+pub fn archive_is_cached(url: str, opts: HttpOptions) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let path = archive_cache_path(strip_url_fragment(url), archive_cache_dir(opts))
+    (try std.sys.Fs.exists(path)).ok() ?? false
+}
+
 /// Download a distribution artifact into the local wheel cache (with instant warm-cache hit,
 /// `file://` passthrough, pip hash verification, and fast disk write).
 pub fn download_to_cache(url: str, expected_hashes: [(str, str)], opts: HttpOptions) -> str
@@ -630,22 +694,8 @@ pub fn download_to_cache_fast(
     }
 
     let clean_url = strip_url_fragment(url)
-    let fname = sanitize_cache_filename(url_filename(clean_url))
-    let url_hash = sha256_str(clean_url)
-
-    let target_dir = if !opts.no_cache {
-        let base = if !opts.cache_dir.is_empty() {
-            opts.cache_dir.clone()
-        } else {
-            default_cache_dir()
-        }
-        std.path.join(base, "wheels")
-    } else {
-        let env_tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
-        let tbase = if env_tmp.is_empty() { "/tmp" } else { env_tmp }
-        std.path.join(tbase, "bpip-dl")
-    }
-    let cache_path = std.path.join(target_dir, "$url_hash-$fname")
+    let target_dir = archive_cache_dir(opts)
+    let cache_path = archive_cache_path(clean_url, target_dir)
 
     // Warm hit: nothing is read once the wheel is unpacked, because it passed its index hash first.
     // Until then, or with an explicit --hash, the cached bytes are checked and replaced if damaged.
@@ -702,4 +752,14 @@ pub fn download_to_cache_fast(
     }
 
     cache_path
+}
+
+priv fn failed_request(move kind: http.RequestError) -> http.ClientError {
+    http.ClientError.Request { method: http.Method.Get, url: "https://x/", kind: move kind }
+}
+
+test "only a connect-phase timeout earns a quick retry" {
+    assert is_connect_timeout(failed_request(move .Timeout { phase: .Connect }))
+    assert !is_connect_timeout(failed_request(move .Timeout { phase: .Header }))
+    assert !is_connect_timeout(failed_request(move .Insecure))
 }

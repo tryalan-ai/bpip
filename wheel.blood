@@ -815,6 +815,16 @@ pub fn install_from_cached_meta(
     }
 }
 
+/// Unpack `wheel_path` into the cache unless it is there already. Failures surface at install time.
+pub fn warm_unpacked_wheel(wheel_path: str, cache_dir: str) needs { std.sys.Fs } {
+    if load_cached_wheel_meta(wheel_path, cache_dir).is_some() {
+        return
+    }
+    let .Some(key) = wheel_unpacked_cache_key(wheel_path, cache_dir) else { return }
+    let u_dir = std.path.join(std.path.join(cache_dir, UNPACKED_CACHE_DIR), key)
+    let _ = try populate_unpacked_wheel_cache(wheel_path, u_dir, "pip")
+}
+
 /// Unpack a wheel into a private staging directory, then rename it to `u_dir`, so concurrent
 /// processes never clone a half-written tree.
 priv fn populate_unpacked_wheel_cache(
@@ -1025,29 +1035,29 @@ pub fn install_wheel_cached(
     install_from_cached_meta(cmeta, env, opts)?
 }
 
-/// Batch-compile installed `.py` files into PEP 3147 `.pyc` bytecode in minimal Python invocations.
-pub fn compile_pyc_files(env: PythonEnv, py_files: [str]) needs { std.sys.Process } {
-    if py_files.len() == 0 {
-        return
+priv const COMPILE_BATCH: u64 = 64u64
+
+/// Compile installed `.py` files into PEP 3147 `.pyc` bytecode, one Python process per batch,
+/// with batches spread over the worker pool.
+pub fn compile_pyc_files(env: PythonEnv, py_files: [str]) needs { std.sys.Process, std.tasks.Tasks } {
+    let starts: Vec<u64> = []
+    let at: u64 = 0
+    while at < py_files.len() {
+        starts.push(at)
+        at += COMPILE_BATCH
     }
     let script = "import compileall, sys\nfor p in sys.argv[1:]:\n    compileall.compile_file(p, quiet=2)\n"
-    let batch_size: u64 = 500
-    let idx: u64 = 0
-    while idx < py_files.len() {
-        let end = if idx + batch_size < py_files.len() { idx + batch_size } else { py_files.len() }
+    let _ = std.tasks.par_map_dynamic(starts.view_of(), 1u64, { start =>
+        let end = std.num.min<u64>(start + COMPILE_BATCH, py_files.len())
         let cmd = std.sys.command(env.executable)
         std.sys.arg(mut cmd, "-c")
         std.sys.arg(mut cmd, script)
-        for j in idx..end {
+        for j in start..end {
             std.sys.arg(mut cmd, py_files[j])
         }
         cmd.stdout = .Null
         cmd.stderr = .Null
-        try {
-            let _ = std.sys.Process.run_status(cmd)?
-        } catch {
-            std.sys.IoError { .. } => ()
-        }
-        idx = end
-    }
+        // Best effort, like pip: a file that does not compile never fails the install.
+        (try std.sys.Process.run_status(cmd)).is_ok()
+    })
 }
