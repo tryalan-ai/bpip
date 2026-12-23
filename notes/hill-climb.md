@@ -17,6 +17,7 @@ All benchmarks run on identical fresh `--no-seed` virtualenvs (for installs) or 
 | **[Iter 3 — Unpacked Cache + APFS `clonefile`](iter-03-unpacked-cache-apfs-clonefile.md)** | 5.1 | 5.2 | 5.2 | **14.1** | **17.7** | **107.4** | 16.9 |
 | **[Iter 4 — Parallel Clone + Zero-Rehash](iter-04-parallel-clone-and-zero-rehash.md)** | 5.8 | 5.7 | **5.2** | **12.5** | **15.5** | **74.6** | 18.0 |
 | **[Iter 5 — Lazy Reactor + Pre-Ranked Index](iter-05-lazy-reactor-preranked-index-and-namespace-parallel.md)** | **5.0** | **5.4** | **5.0** | 13.1 *(med 11.5)* | **13.0** | 78.2 *(med 72.9)* | **13.8** |
+| **[Iter 6 — Work-Stealing + Fast `parse_version`](iter-06-work-stealing-and-fast-version.md)** | 5.3 | **5.0** | **4.9** | **11.0** | 20.2 | **68.5** *(med 65.9)* | 14.2 *(med 13.7)* |
 
 ## Iteration Notes
 
@@ -26,3 +27,4 @@ All benchmarks run on identical fresh `--no-seed` virtualenvs (for installs) or 
 - [Iter 3 — Unpacked Cache + APFS `clonefile`](iter-03-unpacked-cache-apfs-clonefile.md): Single-syscall APFS `clonefile(2)` directory cloning from `unpacked-v1` cache -> **7/7 clean sweep over `uv`**: `requests` **14.1 ms (5.88x faster than `uv`)**, `black` **17.7 ms (4.68x faster)**, `trio` 29p **107.4 ms (1.50x faster)**.
 - [Iter 4 — Parallel Clone + Zero-Rehash](iter-04-parallel-clone-and-zero-rehash.md): Zero-rehash warm wheel cache + `O_APPEND` `RECORD` + `std.tasks.par_map` multi-core APFS cloning -> `requests` **12.5 ms (7.56x faster than `uv`)**, `black` **15.5 ms (5.48x faster)**, `trio` 29p **74.6 ms (2.61x faster, 18.7 MiB RSS)**.
 - [Iter 5 — Lazy Reactor + Pre-Ranked Index](iter-05-lazy-reactor-preranked-index-and-namespace-parallel.md): Lazy HTTP client, pre-ranked `simple-env-v2` cache, and full-parallel namespace cloning -> `black` **13.0 ms (6.04x faster than `uv`)**, `resolve trio.in` **13.8 ms (1.63x faster)**, `list`/`check` **5.0 ms**.
+- [Iter 6 — Work-Stealing + Fast `parse_version`](iter-06-work-stealing-and-fast-version.md): Work-stealing `par_map_dynamic(..., 1)`, zero-`stat` content-addressed wheel keys, single-pass metadata load, fast `parse_version` -> `requests` **11.0 ms (6.90x faster than `uv`)**, `trio` 29p **68.5 ms (med 65.9 ms, 2.49x faster than `uv`)**.

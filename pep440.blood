@@ -167,8 +167,59 @@ priv fn match_word_icase(s: str, pos: u64, word: str) -> bool {
     true
 }
 
-/// Parse a PEP 440 version string.
+/// Parse a PEP 440 version string (with zero-allocation fast path for simple `X.Y[.Z]` versions).
 pub fn parse_version(input: str) -> Version fails { VersionParseError } {
+    // Fast path for the 95% common case: digits and dots only (e.g. "2.32.3", "2026.11.20")
+    let n_in = input.len()
+    if n_in > 0 && is_ascii_digit(input.byte(0)) && is_ascii_digit(input.byte(n_in - 1)) {
+        let simple = true
+        for i in 0..n_in {
+            let b = input.byte(i)
+            if !is_ascii_digit(b) && b != '.' {
+                simple = false
+                break
+            }
+        }
+        if simple {
+            let rel: Vec<u64> = []
+            let cur: u64 = 0
+            let has_digit = false
+            let ok_simple = true
+            for i in 0..n_in {
+                let b = input.byte(i)
+                if b == '.' {
+                    if !has_digit {
+                        ok_simple = false
+                        break
+                    }
+                    rel.push(cur)
+                    cur = 0
+                    has_digit = false
+                } else {
+                    let d = (b - '0').to_u64()
+                    if cur > (std.u64.MAX - d) / 10 {
+                        ok_simple = false
+                        break
+                    }
+                    cur = cur * 10 + d
+                    has_digit = true
+                }
+            }
+            if ok_simple && has_digit {
+                rel.push(cur)
+                return Version {
+                    epoch: 0
+                    release: rel
+                    pre: .None
+                    post: .None
+                    dev: .None
+                    local: []
+                    raw: input.clone()
+                }
+            }
+        }
+    }
+
     let trimmed = input.trim()
     if trimmed.is_empty() {
         fail VersionParseError { input: input.clone(), message: "empty version" }

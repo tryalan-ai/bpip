@@ -1639,26 +1639,39 @@ pub fn cmd_install(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
     let want_compile = opts.compile_pyc && !opts.no_compile
     let wheel_cache_dir = if eff_g.no_cache_dir { "" } else { http_opts.cache_dir.clone() }
 
-    // Phase 1: pre-create shared namespace directories (e.g., sphinxcontrib/) once on the main thread
-    // so EVERY cached wheel (including all 7 sphinxcontrib-* packages!) clones cleanly in parallel!
+    // Load cached wheel metadata ONCE in parallel across all cores (zero duplicate stat / meta.tsv reads!)
     let top_counts: Map<str, u64> = Map.new()
-    let wheel_tops: Vec<Option<Vec<str>>> = Vec.with_capacity<Option<Vec<str>>>(to_install.len())
-    for idx in 0..to_install.len() {
-        let tops_opt: Option<Vec<str>> = if !wheel_cache_dir.is_empty() && to_install.len() >= 2 {
-            peek_cached_wheel_tops(wheel_paths[idx], wheel_cache_dir)
-        } else {
-            .None
+    let cached_metas: Vec<Option<CachedWheelMeta>> = if !wheel_cache_dir.is_empty() && to_install.len() >= 2 {
+        std.tasks.par_map<str, Option<CachedWheelMeta>>(wheel_paths.view_of()) { wp =>
+            load_cached_wheel_meta(wp, wheel_cache_dir)
         }
-        if tops_opt is .Some(ts) {
-            for t in ts {
+    } else {
+        let out: Vec<Option<CachedWheelMeta>> = []
+        for idx in 0..to_install.len() {
+            if !wheel_cache_dir.is_empty() {
+                out.push(load_cached_wheel_meta(wheel_paths[idx], wheel_cache_dir))
+            } else {
+                out.push(.None)
+            }
+        }
+        out
+    }
+
+    let par_indices: Vec<u64> = []
+    let seq_indices: Vec<u64> = []
+    for idx in 0..to_install.len() {
+        if cached_metas[idx] is .Some(cm) {
+            for t in cm.tops {
                 let cur = match top_counts.get_view(t) {
                     .Some(c) => c.to_owned()
                     .None => 0u64
                 }
                 top_counts.insert(t.clone(), cur + 1)
             }
+            par_indices.push(idx)
+        } else {
+            seq_indices.push(idx)
         }
-        wheel_tops.push(tops_opt)
     }
 
     // Pre-create any shared namespace top-level directories in purelib/platlib before fanning out
@@ -1675,25 +1688,14 @@ pub fn cmd_install(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
         }
     }
 
-    let par_indices: Vec<u64> = []
-    let seq_indices: Vec<u64> = []
-    for idx in 0..to_install.len() {
-        if wheel_tops[idx].is_some() {
-            par_indices.push(idx)
-        } else {
-            seq_indices.push(idx)
-        }
-    }
-
     let installed_labels: Vec<str> = []
     let all_py_files: Vec<str> = []
     let all_scripts: Vec<str> = []
 
-    // Phase 1: parallel multi-core APFS clonefile installation
+    // Phase 1: work-stealing multi-core APFS clonefile installation (chunk_len = 1 balances babel/sphinx across all cores!)
     if par_indices.len() >= 2 {
-        let par_results = std.tasks.par_map<u64, Result<WheelInstallResult, WheelError>>(par_indices.view_of()) { idx =>
+        let par_results = std.tasks.par_map_dynamic<u64, Result<WheelInstallResult, WheelError>>(par_indices.view_of(), 1u64) { idx =>
             let pkg = to_install[idx]
-            let whl_path = wheel_paths[idx]
             let wopts = WheelInstallOptions {
                 target_dir: opts.target.clone()
                 prefix_dir: opts.prefix.clone()
@@ -1706,7 +1708,10 @@ pub fn cmd_install(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
                 cache_dir: wheel_cache_dir.clone()
                 collect_py_files: want_compile
             }
-            try install_wheel_cached(whl_path, eff_env, wopts)
+            match cached_metas[idx] {
+                .Some(cm) => try install_from_cached_meta(cm, eff_env, wopts)
+                .None => try install_wheel_cached(wheel_paths[idx], eff_env, wopts)
+            }
         }
         for r in move par_results {
             match move r {
