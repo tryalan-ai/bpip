@@ -304,7 +304,9 @@ priv fn http_get_native_once(req_url: str, accept: str, connect_ms: u64, opts: H
     req = req.with_timeout(http.ClientTimeout {
         connect_ms
         headers_ms: t_ms
-        total_ms: t_ms * 4u64
+        // No overall limit: a big wheel on a slow link takes as long as it takes. A link that goes
+        // quiet still hits the idle limit.
+        total_ms: 0u64
         idle_ms: t_ms
     })
     req = req.with_max_response_bytes(HTTP_MAX_RESPONSE_BYTES)
@@ -395,13 +397,13 @@ priv fn http_get_curl(req_url: str, accept: str, opts: HttpOptions) -> HttpResul
     defer { std.sys.Fs.remove(tmp_path) ?? () }
 
     let t_secs = if opts.timeout_secs > 0 { opts.timeout_secs } else { 15u64 }
-    let max_time = t_secs * 4u64
     let args: Vec<str> = [
         "-fsSL",
         "--compressed",
         "--max-redirs", "10",
         "--connect-timeout", "$t_secs",
-        "--max-time", "$max_time",
+        "--speed-limit", "1",
+        "--speed-time", "$t_secs",
         "-A", BPIP_USER_AGENT,
     ]
     if opts.retries > 0 {
@@ -440,7 +442,6 @@ priv fn http_get_curl(req_url: str, accept: str, opts: HttpOptions) -> HttpResul
 
     let cmd = std.sys.command("/usr/bin/curl")
     cmd.args = args
-    cmd.timeout_ns = (max_time + 15u64) * 1_000_000_000u64
 
     try {
         let out = std.sys.Process.run(cmd)?
@@ -456,7 +457,8 @@ priv fn http_get_curl(req_url: str, accept: str, opts: HttpOptions) -> HttpResul
     } catch {
         std.sys.Nonzero { output } => {
             let (status, content_type, final_url) = parse_curl_meta(output.stdout, req_url)
-            if status >= 100u16 && status < 600u16 {
+            // curl also reports 200 for a transfer that broke off. Only an HTTP error is an answer.
+            if status >= 400u16 && status < 600u16 {
                 let body = (try std.sys.Fs.read(tmp_path)).ok() ?? []
                 HttpResult {
                     status
