@@ -14,6 +14,8 @@ pub struct ResolveOptions {
     pub require_hashes: bool = false
     pub constraints: Vec<Requirement> = []
     pub required_hashes: Map<str, Vec<(str, str)>> = Map.new()
+    /// The chosen wheels get installed, so exact pins may be downloaded while resolving.
+    pub will_install: bool = false
 }
 
 /// A single package chosen by the resolver, ready for download/build/install.
@@ -1659,6 +1661,7 @@ pub fn resolve_dependencies(
         require_hashes: opts.require_hashes
         constraints: opts.constraints.clone()
         required_hashes: eff_opts_hashes
+        will_install: opts.will_install
     }
 
     let cache = ResolverCache {}
@@ -1700,7 +1703,7 @@ pub fn resolve_dependencies(
                     })
                 }
             }
-            warm_resolution_caches(move roots, skip, env, index_cfg, eff_opts)
+            warm_resolution_caches(move roots, move skip, env, index_cfg, eff_opts)
         }
         for i in 0..prefetch_names.len() {
             if fetched[i] is .Some(cs) {

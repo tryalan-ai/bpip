@@ -53,8 +53,26 @@ priv struct ArchiveItem {
     pub required_hashes: Vec<(str, str)>
 }
 
-/// Fetch one index page and its best candidate's metadata; answer the dependencies that brings in.
-priv fn warm_package(item: WarmItem, env: PythonEnv, cfg: IndexConfig, opts: ResolveOptions) -> Vec<WarmItem> needs {
+/// Jobs in flight while filling a cold cache, and so about how many connections get opened. Each
+/// new one costs ~80 ms of CPU, and some routers drop connection attempts that arrive in bursts.
+priv const PREFETCH_WIDTH: u64 = 6u64
+
+priv enum WarmJob {
+    Package(WarmItem)
+    Archive(ArchiveItem)
+}
+
+priv fn is_exact_pin(spec: SpecifierSet) -> bool {
+    for s in spec.specs {
+        if s.op == SpecOp.Equal && !s.wildcard {
+            return true
+        }
+    }
+    false
+}
+
+/// Fetch one index page and its best candidate's metadata; answer the work that brings in.
+priv fn warm_package(item: WarmItem, env: PythonEnv, cfg: IndexConfig, opts: ResolveOptions, wheel_first: bool) -> Vec<WarmJob> needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
     std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
 } {
@@ -65,38 +83,134 @@ priv fn warm_package(item: WarmItem, env: PythonEnv, cfg: IndexConfig, opts: Res
         // Without published metadata this would download an archive that may never be chosen.
         return []
     }
-    let .Some(meta) = fetch_candidate_metadata(ranked[0], cfg) else { return [] }
-    let deps: Vec<WarmItem> = []
-    if opts.no_deps {
-        return deps
-    }
-    for raw in meta.requires_dist {
-        let .Some(req) = (try parse_requirement(raw)).ok() else { continue }
-        if req.url.is_some() {
-            continue
+    let best = ranked[0].clone()
+    let jobs: Vec<WarmJob> = []
+    if opts.will_install && is_exact_pin(item.spec) && best.is_wheel && !archive_is_cached(best.url, cfg.http) {
+        // Only this file can satisfy the pin, so there is no need to wait for the solver.
+        let archive = ArchiveItem {
+            url: best.url.clone()
+            index_hashes: clone_str_pairs(best.hashes.view_of())
+            required_hashes: lookup_pkg_hashes(item.name, opts.required_hashes)
         }
-        if req.marker is .Some(m) {
-            if !eval_marker_with_extras(m, env.marker_env, item.extras.view_of()) {
+        if wheel_first {
+            warm_archive(archive, true, cfg.http)
+            if archive_is_cached(best.url, cfg.http) {
+                // The wheel carries the same metadata, which saves a request.
+                best.metadata_url = .None
+            }
+        } else {
+            jobs.push(.Archive(archive))
+        }
+    }
+    let .Some(meta) = fetch_candidate_metadata(best, cfg) else { return jobs }
+    if !opts.no_deps {
+        for raw in meta.requires_dist {
+            let .Some(req) = (try parse_requirement(raw)).ok() else { continue }
+            if req.url.is_some() {
                 continue
             }
+            if req.marker is .Some(m) {
+                if !eval_marker_with_extras(m, env.marker_env, item.extras.view_of()) {
+                    continue
+                }
+            }
+            jobs.push(.Package(WarmItem { name: req.normalized_name.clone(), spec: req.specifiers.clone(), extras: req.extras.clone() }))
         }
-        deps.push(WarmItem { name: req.normalized_name.clone(), spec: req.specifiers.clone(), extras: req.extras.clone() })
     }
-    deps
+    jobs
 }
 
-priv fn warm_package_in_worker(item: WarmItem, vars: std.sys.EnvMap, env: PythonEnv, cfg: IndexConfig, opts: ResolveOptions) -> Vec<WarmItem> needs {
+priv fn warm_archive(item: ArchiveItem, unpack: bool, opts: HttpOptions) needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+} {
+    let got = (try download_to_cache_fast(item.url, item.index_hashes.view_of(), item.required_hashes.view_of(), opts)).ok()
+    if got is .Some(path) && unpack && path.ends_with(".whl") {
+        warm_unpacked_wheel(path, opts.cache_dir)
+    }
+}
+
+/// Everything a prefetch worker reads; shared by all of them.
+priv struct WarmContext {
+    pub vars: std.sys.EnvMap
+    pub env: PythonEnv
+    pub cfg: IndexConfig
+    pub opts: ResolveOptions
+    /// Every requirement is pinned, as in a lock file: wheels can come before their metadata
+    /// because the dependencies are already queued.
+    pub locked: bool
+}
+
+priv fn run_warm_job(job: WarmJob, ctx: WarmContext) -> Vec<WarmJob> needs {
     std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
     std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
 } {
-    provide { std.sys.Env.Fixed(vars.clone()) } { warm_package(item, env, cfg, opts) }
+    provide { std.sys.Env.Fixed(ctx.vars.clone()) } {
+        match job {
+            .Package(item) => warm_package(item, ctx.env, ctx.cfg, ctx.opts, ctx.locked)
+            .Archive(item) => {
+                warm_archive(item, ctx.opts.will_install, ctx.cfg.http)
+                []
+            }
+        }
+    }
 }
 
-/// Walk the dependency graph breadth-first, fetching each level in parallel into the on-disk caches.
+/// Run one job from `todo`, which holds at least one per running task, and send back what it found.
+priv fn take_warm_job(todo: std.sync.Channel<WarmJob>, done: std.sync.Channel<Vec<WarmJob>>, ctx: WarmContext) needs {
+    std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+} {
+    let .Some(job) = (try todo.recv()).ok() else { return }
+    let _ = done.send(run_warm_job(job, ctx))
+}
+
+/// Run `queue` and all the work it uncovers, `PREFETCH_WIDTH` jobs at a time.
+/// Each package runs once; `seen` starts with the names the solver settles without the index.
+priv fn run_warm_jobs(move queue: Vec<WarmJob>, move seen: Set<str>, ctx: WarmContext) needs {
+    std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+} {
+    let done: std.sync.Channel<Vec<WarmJob>> = std.sync.Channel.new(0u64)
+    let todo: std.sync.Channel<WarmJob> = std.sync.Channel.new(0u64)
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        let running: u64 = 0
+        while true {
+            while running < PREFETCH_WIDTH {
+                let .Some(job) = (try queue.pop()).ok() else { break }
+                let _ = todo.send(move job)
+                tasks.push(fork { take_warm_job(todo, done, ctx) })
+                running += 1
+            }
+            if running == 0 {
+                break
+            }
+            let .Some(found) = (try done.recv()).ok() else { break }
+            running -= 1
+            for job in move found {
+                let fresh = match job {
+                    .Package(item) => seen.insert(item.name.clone())
+                    .Archive(_) => true
+                }
+                if fresh {
+                    queue.push(job)
+                }
+            }
+        }
+        for t in move tasks {
+            std.tasks.Task.join_ok(move t)
+        }
+    }
+    std.sync.Channel.release(move todo)
+    std.sync.Channel.release(move done)
+}
+
+/// Fill the on-disk caches for the dependency graph below `roots`.
 /// `skip` names packages the solver will settle without the index.
 priv fn warm_resolution_caches(
     move roots: Vec<WarmItem>,
-    skip: Set<str>,
+    move skip: Set<str>,
     env: PythonEnv,
     cfg: IndexConfig,
     opts: ResolveOptions
@@ -107,74 +221,60 @@ priv fn warm_resolution_caches(
     if cfg.no_index || cfg.http.no_cache || cfg.http.cache_dir.is_empty() {
         return
     }
-    let vars = std.sys.Env.snapshot()
-    let seen: Set<str> = Set.new()
-    let level: Vec<WarmItem> = []
+    let jobs: Vec<WarmJob> = []
+    let locked = roots.len() > PREFETCH_WIDTH
     for item in move roots {
-        if !skip.contains(item.name) && seen.insert(item.name.clone()) {
-            level.push(item)
+        if !is_exact_pin(item.spec) {
+            locked = false
+        }
+        if skip.insert(item.name.clone()) {
+            jobs.push(.Package(move item))
         }
     }
-    while level.len() > 0 {
-        let found = std.tasks.par_map_dynamic(level.view_of(), 1u64, { item => warm_package_in_worker(item, vars, env, cfg, opts) })
-        let next: Vec<WarmItem> = []
-        for deps in move found {
-            for dep in move deps {
-                if !skip.contains(dep.name) && seen.insert(dep.name.clone()) {
-                    next.push(dep)
-                }
-            }
-        }
-        level = next
-    }
-}
-
-priv fn warm_archive(item: ArchiveItem, vars: std.sys.EnvMap, unpack: bool, opts: HttpOptions) needs {
-    std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
-} {
-    provide { std.sys.Env.Fixed(vars.clone()) } {
-        let got = (try download_to_cache_fast(item.url, item.index_hashes.view_of(), item.required_hashes.view_of(), opts)).ok()
-        if got is .Some(path) && unpack && path.ends_with(".whl") {
-            warm_unpacked_wheel(path, opts.cache_dir)
-        }
-    }
+    let ctx = WarmContext { vars: std.sys.Env.snapshot(), env: env.clone(), cfg: cfg.clone(), opts: opts.clone(), locked }
+    run_warm_jobs(move jobs, move skip, ctx)
 }
 
 /// Download, verify and (for installs) unpack every archive missing from the cache, in parallel.
 priv fn warm_archive_cache(
     pkgs: [ResolvedPackage],
     hash_map: Map<str, Vec<(str, str)>>,
-    unpack: bool,
-    opts: HttpOptions
+    env: PythonEnv,
+    cfg: IndexConfig,
+    opts: ResolveOptions
 ) needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
     std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
 } {
-    if opts.no_cache || opts.cache_dir.is_empty() {
+    if cfg.http.no_cache || cfg.http.cache_dir.is_empty() {
         return
     }
-    let items: Vec<ArchiveItem> = []
+    let jobs: Vec<WarmJob> = []
     for pkg in pkgs {
         if pkg.editable_path.is_some() || pkg.local_path.is_some() {
             continue
         }
         let .Some(cand) = pkg.candidate else { continue }
-        if cand.local_path.is_some() || cand.url.starts_with("file://") || archive_is_cached(cand.url, opts) {
+        if cand.local_path.is_some() || cand.url.starts_with("file://") || archive_is_cached(cand.url, cfg.http) {
             continue
         }
-        items.push(ArchiveItem {
+        jobs.push(.Archive(ArchiveItem {
             url: cand.url.clone()
             index_hashes: clone_str_pairs(cand.hashes.view_of())
             required_hashes: lookup_pkg_hashes(pkg.normalized_name, hash_map)
-        })
+        }))
     }
-    if items.len() == 0 {
+    if jobs.len() == 0 {
         return
     }
-    let vars = std.sys.Env.snapshot()
-    let _ = std.tasks.par_map_dynamic(items.view_of(), 1u64, { item =>
-        warm_archive(item, vars, unpack, opts)
-        true
-    })
+    let ctx = WarmContext { vars: std.sys.Env.snapshot(), env: env.clone(), cfg: cfg.clone(), opts: opts.clone(), locked: false }
+    run_warm_jobs(move jobs, Set.new(), ctx)
+}
+
+test "only an exact pin is downloaded before the solver runs" {
+    assert is_exact_pin(parse_specifier_set("==1.2.3")?)
+    assert is_exact_pin(parse_specifier_set("==1.2.3,>=1")?)
+    assert !is_exact_pin(parse_specifier_set("==1.2.*")?)
+    assert !is_exact_pin(parse_specifier_set(">=1.2,<2")?)
+    assert !is_exact_pin(SpecifierSet.empty())
 }

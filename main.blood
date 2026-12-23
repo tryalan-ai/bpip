@@ -10,7 +10,7 @@ pub fn main() -> u8 {
                         std.tasks.PoolTasks,
                         http.DnsLookup,
                         SystemRootsOnce,
-        http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }),
+        http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_per_host: PREFETCH_WIDTH }),
                         DarwinClone,
                         FastClone.Darwin
                     } {
@@ -21,7 +21,7 @@ pub fn main() -> u8 {
                         std.tasks.PoolTasks,
                         http.DnsLookup,
                         SystemRootsOnce,
-        http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }),
+        http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_per_host: PREFETCH_WIDTH }),
                         FastClone.None
                     } {
                         run_cli(args.view_of())?

@@ -1507,6 +1507,7 @@ pub fn cmd_install(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
     let index_cfg = install_build_index_config(opts, http_opts.clone())
     let hash_map = build_required_hashes_map(reqs.view_of())
     let res_opts = build_resolve_options(opts, constraints, hash_map.clone(), opts.target.is_some())
+    res_opts.will_install = !opts.dry_run
 
     // Scan existing installed distributions in target site-packages
     let installed: Vec<InstalledDist> = []
@@ -1591,7 +1592,7 @@ pub fn cmd_install(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
     // Materialize wheels for every package to install (download + build from sdist/editable)
     let build_out_dir = std.path.join(http_opts.cache_dir, "wheels-build")
     let wheel_paths: Vec<str> = []
-    warm_archive_cache(to_install.view_of(), hash_map, true, http_opts)
+    warm_archive_cache(to_install.view_of(), hash_map, eff_env, index_cfg, res_opts)
     for pkg in to_install {
         let pkg_hashes = lookup_pkg_hashes(pkg.normalized_name, hash_map)
         let got = obtain_wheel_for_package(pkg, pkg_hashes.view_of(), build_out_dir, eff_env, opts, http_opts, silent)?
@@ -1846,7 +1847,7 @@ pub fn cmd_download(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
 
     std.sys.Fs.make_dir_all(opts.dest_dir)?
     let downloaded_names: Vec<str> = []
-    warm_archive_cache(resolved.view_of(), hash_map, false, http_opts)
+    warm_archive_cache(resolved.view_of(), hash_map, eff_env, index_cfg, res_opts)
 
     for pkg in resolved {
         let pkg_hashes = lookup_pkg_hashes(pkg.normalized_name, hash_map)
@@ -1950,7 +1951,7 @@ pub fn cmd_wheel(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
 
     std.sys.Fs.make_dir_all(opts.wheel_dir)?
     let built_names: Vec<str> = []
-    warm_archive_cache(resolved.view_of(), hash_map, false, http_opts)
+    warm_archive_cache(resolved.view_of(), hash_map, eff_env, index_cfg, res_opts)
 
     for pkg in resolved {
         let pkg_hashes = lookup_pkg_hashes(pkg.normalized_name, hash_map)

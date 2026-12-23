@@ -311,7 +311,7 @@ priv fn http_get_native_once(req_url: str, accept: str, connect_ms: u64, opts: H
     let _ = try req.headers.set("User-Agent", BPIP_USER_AGENT)
     let accept_val = if accept.is_empty() { "*/*" } else { accept.clone() }
     let _ = try req.headers.set("Accept", accept_val)
-    let _ = try req.headers.set("Accept-Encoding", "identity")
+    let _ = try req.headers.set("Accept-Encoding", if accept == SIMPLE_API_ACCEPT { "gzip" } else { "identity" })
     for pair in opts.extra_headers {
         let _ = try req.headers.set(pair.0, pair.1)
     }
@@ -327,7 +327,14 @@ priv fn http_get_native_once(req_url: str, accept: str, connect_ms: u64, opts: H
     let http.ClientResponse { status, headers: _, body: raw_body, method: _, url: resp_url } = move resp
     let final_url = if resp_url.is_empty() { req_url.clone() } else { resp_url }
     let body: Vec<u8> = if to_ascii_lower(content_encoding).contains("gzip") {
-        (try decompress_gzip_bytes(raw_body.view_of())).ok() ?? raw_body
+        let .Some(plain) = (try decompress_gzip_bytes(raw_body.view_of())).ok() else {
+            fail http.ClientError.Request {
+                method: http.Method.Get
+                url: final_url
+                kind: http.RequestError.Transport { detail: "damaged gzip body" }
+            }
+        }
+        plain
     } else {
         raw_body
     }
