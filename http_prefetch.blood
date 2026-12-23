@@ -12,31 +12,29 @@ priv fn roots_cell_drop(move cell: std.sync.Mutex<Option<std.sys.RootSource>>) {
     let _ = std.sync.Mutex.into_inner(move cell)
 }
 
-priv fn roots_cell_get(cell: std.sync.Mutex<Option<std.sys.RootSource>>) -> Option<std.sys.RootSource> {
+/// The first caller reads the trust store while the rest wait for its answer. On macOS a read takes
+/// about 200 ms, and workers that all start together would otherwise each do one.
+priv fn roots_cell_load(cell: std.sync.Mutex<Option<std.sys.RootSource>>) -> std.sys.RootSource
+    needs { std.sys.TlsRoots } fails { std.sys.IoError }
+{
     cell.with { mut known =>
-        match known {
-            .Some(src) => .Some(src.clone())
-            .None => .None
+        if known is .Some(src) {
+            src.clone()
+        } else {
+            let src = std.sys.TlsRoots.system_roots()?
+            known = .Some(src.clone())
+            src
         }
     }
 }
 
-priv fn roots_cell_put(cell: std.sync.Mutex<Option<std.sys.RootSource>>, src: std.sys.RootSource) {
-    cell.with { mut known => known = .Some(src.clone()) }
-}
-
-/// Remembers the first successful trust-store read. On macOS each read walks the whole Keychain.
+/// Reads the system trust store once per process. A failed read is not remembered.
 pub layer SystemRootsOnce: std.sys.TlsRoots needs { std.sys.TlsRoots } {
     let cell: std.sync.Mutex<Option<std.sys.RootSource>> = roots_cell_new()
     defer roots_cell_drop(move cell)
 
     fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
-        if roots_cell_get(cell) is .Some(src) {
-            return src
-        }
-        let src = std.sys.TlsRoots.system_roots()?
-        roots_cell_put(cell, src)
-        src
+        roots_cell_load(cell)?
     }
 }
 
@@ -53,9 +51,9 @@ priv struct ArchiveItem {
     pub required_hashes: Vec<(str, str)>
 }
 
-/// Jobs in flight while filling a cold cache, and so about how many connections get opened. Each
-/// new one costs ~80 ms of CPU, and some routers drop connection attempts that arrive in bursts.
-priv const PREFETCH_WIDTH: u64 = 6u64
+/// Jobs in flight while filling a cold cache, and so about how many connections get opened. Some
+/// routers drop connection attempts that arrive in bursts, so more is not always faster.
+priv const PREFETCH_WIDTH: u64 = 8u64
 
 priv enum WarmJob {
     Package(WarmItem)

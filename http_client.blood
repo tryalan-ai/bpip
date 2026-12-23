@@ -257,7 +257,7 @@ priv fn is_retryable_http_status(status: u16) -> bool {
 
 /// Connect budgets for the first tries. A dropped SYN otherwise waits on kernel backoff for many
 /// seconds; a fresh connection almost always gets through at once.
-priv const FAST_CONNECT_MS: [u64; 3] = [1_000u64, 2_000u64, 4_000u64]
+priv const FAST_CONNECT_MS: [u64; 4] = [400u64, 800u64, 800u64, 4_000u64]
 
 priv fn is_connect_timeout(err: http.ClientError) -> bool {
     match err {
