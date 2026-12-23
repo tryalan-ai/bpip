@@ -54,6 +54,7 @@ priv struct ArchiveItem {
 /// Jobs in flight while filling a cold cache, and so about how many connections get opened. Some
 /// routers drop connection attempts that arrive in bursts, so more is not always faster.
 priv const PREFETCH_WIDTH: u64 = 8u64
+priv const PREFETCH_WIDTH_HTTP2: u64 = 32u64
 
 priv enum WarmJob {
     Package(WarmItem)
@@ -78,7 +79,7 @@ priv fn is_exact_pin(spec: SpecifierSet) -> bool {
 /// Fetch one index page and its best candidate's metadata; answer the work that brings in.
 priv fn warm_package(item: WarmItem, env: PythonEnv, cfg: IndexConfig, opts: ResolveOptions, wheel_first: bool) -> WarmResult needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+    std.sys.TlsRoots, http.HostLookup, http.Client, FastFetch, std.tasks.Tasks
 } {
     let cands: Vec<DistCandidate> = try {
         fetch_package_candidates_for_env(item.name, env, cfg, opts.require_hashes)?
@@ -129,7 +130,7 @@ priv fn warm_package(item: WarmItem, env: PythonEnv, cfg: IndexConfig, opts: Res
 
 priv fn warm_archive(item: ArchiveItem, unpack: bool, opts: HttpOptions) needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+    std.sys.TlsRoots, http.HostLookup, http.Client, FastFetch, std.tasks.Tasks
 } {
     let got = (try download_to_cache_fast(item.url, item.index_hashes.view_of(), item.required_hashes.view_of(), opts)).ok()
     if got is .Some(path) && unpack && path.ends_with(".whl") {
@@ -150,7 +151,7 @@ priv struct WarmContext {
 
 priv fn run_warm_job(job: WarmJob, ctx: WarmContext) -> WarmResult needs {
     std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+    std.sys.TlsRoots, http.HostLookup, http.Client, FastFetch, std.tasks.Tasks
 } {
     provide { std.sys.Env.Fixed(ctx.vars.clone()) } {
         match job {
@@ -166,7 +167,7 @@ priv fn run_warm_job(job: WarmJob, ctx: WarmContext) -> WarmResult needs {
 /// Run one job from `todo`, which holds at least one per running task, and send back what it found.
 priv fn take_warm_job(todo: std.sync.Channel<WarmJob>, done: std.sync.Channel<WarmResult>, ctx: WarmContext) needs {
     std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+    std.sys.TlsRoots, http.HostLookup, http.Client, FastFetch, std.tasks.Tasks
 } {
     let .Some(job) = (try todo.recv()).ok() else { return }
     let _ = done.send(run_warm_job(job, ctx))
@@ -178,14 +179,30 @@ priv fn run_warm_jobs(move queue: Vec<WarmJob>, move seen: Set<str>, ctx: WarmCo
     std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
     std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
 } {
+    provide { FastFetch.Lanes } { run_warm_jobs_over(move queue, move seen, ctx) }
+}
+
+priv fn run_warm_jobs_over(move queue: Vec<WarmJob>, move seen: Set<str>, ctx: WarmContext) -> Map<str, str> needs {
+    std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
+    std.sys.TlsRoots, http.HostLookup, http.Client, FastFetch, std.tasks.Tasks
+} {
     let index_errors: Map<str, str> = Map.new()
     let done: std.sync.Channel<WarmResult> = std.sync.Channel.new(0u64)
     let todo: std.sync.Channel<WarmJob> = std.sync.Channel.new(0u64)
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for index in 0..LANE_COUNT {
+            tasks.push(fork { FastFetch.drive(index) })
+        }
+        if ctx.cfg.index_url.starts_with("https://pypi.org/") {
+            FastFetch.prepare("https://pypi.org/")
+            FastFetch.prepare("https://files.pythonhosted.org/")
+        }
         let running: u64 = 0
         while true {
-            while running < PREFETCH_WIDTH {
+            // Requests over HTTP/2 share a connection, so more of them cost next to nothing.
+            let width = if FastFetch.is_up() { PREFETCH_WIDTH_HTTP2 } else { PREFETCH_WIDTH }
+            while running < width {
                 let .Some(job) = (try queue.pop()).ok() else { break }
                 let _ = todo.send(move job)
                 tasks.push(fork { take_warm_job(todo, done, ctx) })
@@ -210,6 +227,7 @@ priv fn run_warm_jobs(move queue: Vec<WarmJob>, move seen: Set<str>, ctx: WarmCo
                 }
             }
         }
+        FastFetch.stop()
         for t in move tasks {
             std.tasks.Task.join_ok(move t)
         }
@@ -229,7 +247,7 @@ priv fn warm_resolution_caches(
     opts: ResolveOptions
 ) -> Map<str, str> needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+    std.sys.TlsRoots, http.HostLookup, http.Client, FastFetch, std.tasks.Tasks
 } {
     if cfg.no_index || cfg.http.no_cache || cfg.http.cache_dir.is_empty() || !cache_is_writable(cfg.http.cache_dir) {
         return Map.new()
@@ -257,7 +275,7 @@ priv fn warm_archive_cache(
     opts: ResolveOptions
 ) needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+    std.sys.TlsRoots, http.HostLookup, http.Client, FastFetch, std.tasks.Tasks
 } {
     if cfg.http.no_cache || cfg.http.cache_dir.is_empty() {
         return

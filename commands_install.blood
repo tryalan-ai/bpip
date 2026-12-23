@@ -1344,7 +1344,7 @@ priv fn download_candidate_archive(
 ) -> Option<str> needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
     std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+    std.sys.TlsRoots, http.HostLookup, http.Client, FastFetch, std.tasks.Tasks
 } fails { std.sys.IoError } {
     if cand.local_path is .Some(lp) {
         if !lp.is_empty() {
@@ -1379,7 +1379,7 @@ priv fn obtain_wheel_for_package(
 ) -> Option<(str, bool)> needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
     std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+    std.sys.TlsRoots, http.HostLookup, http.Client, FastFetch, std.tasks.Tasks
 } fails { std.sys.IoError } {
     // Case 1: Editable local project (-e)
     if pkg.editable_path is .Some(ep) {
@@ -1467,7 +1467,7 @@ priv fn obtain_wheel_for_package(
 pub fn cmd_install(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
     std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks, FastClone
+    std.sys.TlsRoots, http.HostLookup, http.Client, FastFetch, std.tasks.Tasks, FastClone
 } fails { std.sys.IoError } {
     let eff_g = g.clone()
     let parsed_opts = parse_install_like_args(args, "install", mut eff_g)
@@ -1834,7 +1834,7 @@ pub fn cmd_install(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
 pub fn cmd_download(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
     std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+    std.sys.TlsRoots, http.HostLookup, http.Client, FastFetch, std.tasks.Tasks
 } fails { std.sys.IoError } {
     let eff_g = g.clone()
     let parsed_opts = parse_install_like_args(args, "download", mut eff_g)
@@ -1938,7 +1938,7 @@ pub fn cmd_download(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
 pub fn cmd_wheel(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
     std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
+    std.sys.TlsRoots, http.HostLookup, http.Client, FastFetch, std.tasks.Tasks
 } fails { std.sys.IoError } {
     let eff_g = g.clone()
     let parsed_opts = parse_install_like_args(args, "wheel", mut eff_g)
