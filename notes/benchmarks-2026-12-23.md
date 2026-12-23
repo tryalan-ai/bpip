@@ -1,9 +1,9 @@
 # Benchmark report — 23 December 2026
 
-`bpip` at `331bca4`, `uv 0.14.0`, `pip 26.1.2`. Apple M1 Pro, APFS, Python 3.14.3, Wi-Fi.
+`bpip` at `331bca4` for cached packages and `b8a432c` for first installs, `uv 0.14.0`, `pip 26.1.2`. Apple M1 Pro, APFS, Python 3.14.3, Wi-Fi.
 The machine was in normal use (load average 8–14), so small differences are not meaningful.
 
-**With packages cached, `bpip` beats `uv` in every workload. On a first install, `uv` is still 1.5x faster.**
+**With packages cached, `bpip` beats `uv` in every workload. On a first install, `uv` is still 1.3x faster.**
 
 ## Cached packages (mean)
 
@@ -26,15 +26,22 @@ so the bytecode row is what a plain `bpip install` does.
 
 ## First install, empty cache
 
-29 pinned packages, seven rounds, tools taking turns:
+29 pinned packages, nine rounds, tools taking turns:
 
 | Tool | Median | Range |
 |---|---:|---:|
-| `uv` | **1.17 s** | 1.12–1.28 s |
-| `bpip` | 1.73 s | 1.62–2.63 s |
-| `pip` | 6.91 s | 6.78–17.37 s |
+| `uv` | **1.45 s** | 1.25–14.81 s |
+| `bpip` | 1.86 s | 1.57–12.76 s |
+| `pip` | 8.83 s | 8.26–10.49 s |
 
-`bpip` is 4.0x faster than `pip` and 1.5x slower than `uv`.
+`bpip` is 4.7x faster than `pip` and 1.3x slower than `uv`. One round stalled for `uv` and another for
+`bpip`; both are kept in the ranges.
+
+An earlier seven-round run at `331bca4`, on a quieter network, gave `uv` 1.17 s, `bpip` 1.73 s and
+`pip` 6.91 s, a 1.5x gap to `uv`.
+
+Cached speed did not change between those commits: over 60 alternating pairs of `424bb68` and `b8a432c`,
+the 29-package install took 83.9 and 83.3 ms, and the resolve 13.1 and 13.0 ms.
 
 ## What each change gained
 
@@ -46,11 +53,14 @@ Medians from interleaved runs. The network varied through the day, so compare on
 | Same, unpinned `trio.in` (first install) | 4.89 s | 2.69 s |
 | Read trusted certificates once, retry sooner (first install) | 2.14 s | 2.04 s |
 | Lighter bytecode compile (cached install) | 545 ms | 477 ms |
+| Prefetch over HTTP/2 (first install; `uv` 1.69 s in the same rounds) | 2.38 s | 1.73 s |
 
 ## Tried and dropped
 
 - **More workers on one connection pool:** 24 took about twice as long as 6–10.
 - **A private pool per worker:** slower at every size above 6.
+- **Unpacking one wheel on several cores:** 32% faster for `babel` alone, about 11% slower for the
+  29-package set.
 - **Saving trusted certificates to disk:** would save about 200 ms, but anyone able to edit that
   file could intercept downloads. Not built.
 
@@ -66,5 +76,5 @@ Linux is built and tested in CI, but its speed has not been measured.
 ```sh
 ./bench/run_benchmarks.sh                                 # prepares the workload
 python3 bench/bench_table.py --with-pip                   # cached table
-./bench/cold_install.sh bench/trio.lock.txt 7             # first install
+./bench/cold_install.sh bench/trio.lock.txt 9             # first install
 ```

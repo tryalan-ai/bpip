@@ -76,13 +76,13 @@ Measured with `hyperfine 2.0.0` on macOS arm64 (Apple M1 Pro, APFS, Python 3.14.
 
 The table above has every package already cached. With an empty cache, `uv` is still faster:
 
-| Cold install: `trio.lock.txt` (29 pkgs) | Median of 7 | Range |
+| Cold install: `trio.lock.txt` (29 pkgs) | Median of 9 | Range |
 |---|---:|---:|
-| `uv 0.14.0` | **1.17 s** | 1.12–1.28 s |
-| `bpip` | 1.73 s | 1.62–2.63 s |
-| `pip 26.1.2` | 6.91 s | 6.78–17.37 s |
+| `uv 0.14.0` | **1.45 s** | 1.25–14.81 s |
+| `bpip` | 1.86 s | 1.57–12.76 s |
+| `pip 26.1.2` | 8.83 s | 8.26–10.49 s |
 
-Apple M1 Pro over Wi-Fi, Python 3.14.3, tools interleaved. `bpip` is 4.0x faster than `pip` and 1.5x slower than `uv` here. Cold results depend heavily on the network, so measure on your own. The latest full run is in [notes/benchmarks-2026-12-23.md](notes/benchmarks-2026-12-23.md).
+Apple M1 Pro over Wi-Fi, Python 3.14.3, tools interleaved. One round stalled for `uv` and another for `bpip`, hence the long ranges. `bpip` is 4.7x faster than `pip` and 1.3x slower than `uv` here. Cold results depend heavily on the network, so measure on your own. The latest full run is in [notes/benchmarks-2026-12-23.md](notes/benchmarks-2026-12-23.md).
 
 Reproduce locally:
 
