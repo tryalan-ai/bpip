@@ -1,0 +1,293 @@
+namespace bpip
+
+pub shareable extern service CurlNative {
+    fn get_mem(
+        url: std.ffi.CStr,
+        accept: std.ffi.CStr,
+        user_agent: std.ffi.CStr,
+        extra_headers: std.ffi.CStr,
+        proxy: std.ffi.CStr,
+        cert: std.ffi.CStr,
+        client_cert: std.ffi.CStr,
+        insecure: i32,
+        connect_timeout_ms: i64,
+        total_timeout_ms: i64,
+        max_bytes: u64,
+        mut ct_buf: [u8],
+        mut url_buf: [u8],
+        mut out_info: [u64]
+    ) -> i32 = "bpip_curl_get_mem";
+
+    fn batch_new() -> u64 = "bpip_curl_batch_new";
+
+    fn batch_submit(
+        batch_h: u64,
+        tag: u64,
+        url: std.ffi.CStr,
+        accept: std.ffi.CStr,
+        user_agent: std.ffi.CStr,
+        extra_headers: std.ffi.CStr,
+        proxy: std.ffi.CStr,
+        cert: std.ffi.CStr,
+        client_cert: std.ffi.CStr,
+        insecure: i32,
+        connect_timeout_ms: i64,
+        total_timeout_ms: i64,
+        max_bytes: u64
+    ) -> i32 = "bpip_curl_batch_submit";
+
+    fn batch_next(
+        batch_h: u64,
+        mut ct_buf: [u8],
+        mut url_buf: [u8],
+        mut out_info: [u64]
+    ) -> i32 = "bpip_curl_batch_next";
+
+    fn batch_close(batch_h: u64) -> i32 = "bpip_curl_batch_close";
+    fn batch_free(batch_h: u64) -> i32 = "bpip_curl_batch_free";
+
+    fn preconnect(
+        url: std.ffi.CStr,
+        user_agent: std.ffi.CStr,
+        proxy: std.ffi.CStr,
+        cert: std.ffi.CStr,
+        client_cert: std.ffi.CStr,
+        insecure: i32
+    ) -> i32 = "bpip_curl_preconnect";
+
+    fn copy_chunk(
+        handle: u64,
+        offset: u64,
+        mut dst: [u8]
+    ) -> i32 = "bpip_curl_copy_chunk";
+
+    fn free_buf(
+        handle: u64
+    ) -> i32 = "bpip_curl_free_buf";
+}
+
+/// Shareable HTTP/2 multiplexed transport backed by a lazy process-wide libcurl multi-handle reactor.
+/// Supports both blocking single GETs and non-blocking pipelined batch submission for unlimited
+/// HTTP/2 stream concurrency without occupying `PoolTasks` OS threads.
+pub shareable service FastHttp {
+    fn get_mem(
+        url: str,
+        accept: str,
+        user_agent: str,
+        extra_headers: str,
+        proxy: str,
+        cert: str,
+        client_cert: str,
+        insecure: bool,
+        connect_timeout_ms: i64,
+        total_timeout_ms: i64,
+        max_bytes: u64
+    ) -> (i32, str, str, Vec<u8>);
+
+    fn batch_new() -> u64;
+
+    fn batch_submit(
+        batch_h: u64,
+        tag: u64,
+        url: str,
+        accept: str,
+        user_agent: str,
+        extra_headers: str,
+        proxy: str,
+        cert: str,
+        client_cert: str,
+        insecure: bool,
+        connect_timeout_ms: i64,
+        total_timeout_ms: i64,
+        max_bytes: u64
+    ) -> i32;
+
+    fn batch_next(batch_h: u64) -> (i32, u64, str, str, Vec<u8>);
+    fn batch_close(batch_h: u64);
+    fn batch_free(batch_h: u64);
+    fn preconnect(url: str, user_agent: str, proxy: str, cert: str, client_cert: str, insecure: bool);
+}
+
+priv fn drain_c_body(handle: u64, body_len: u64) -> Vec<u8> needs { CurlNative } {
+    let buf = std.bytes.Bytes.with_capacity(body_len)
+    if body_len > 0 && handle != 0u64 {
+        let chunk: [u8; 65536] = [0u8; 65536]
+        let offset: u64 = 0
+        while offset < body_len {
+            let rem = body_len - offset
+            let take = if rem > 65536u64 { 65536u64 } else { rem }
+            let _ = CurlNative.copy_chunk(handle, offset, mut chunk[0..take])
+            buf.push_bytes(chunk[0..take])
+            offset += take
+        }
+    }
+    if handle != 0u64 {
+        let _ = CurlNative.free_buf(handle)
+    }
+    std.bytes.Bytes.into_vec(move buf)
+}
+
+pub layer FastHttp.Libcurl: FastHttp needs { CurlNative } {
+    fn get_mem(
+        url: str,
+        accept: str,
+        user_agent: str,
+        extra_headers: str,
+        proxy: str,
+        cert: str,
+        client_cert: str,
+        insecure: bool,
+        connect_timeout_ms: i64,
+        total_timeout_ms: i64,
+        max_bytes: u64
+    ) -> (i32, str, str, Vec<u8>) {
+        provide { std.mem.Arena } {
+            let cu = (try std.ffi.CStr.from_str(url)).ok()
+            let ca = (try std.ffi.CStr.from_str(accept)).ok()
+            let cua = (try std.ffi.CStr.from_str(user_agent)).ok()
+            let ceh = (try std.ffi.CStr.from_str(extra_headers)).ok()
+            let cp = (try std.ffi.CStr.from_str(proxy)).ok()
+            let cc = (try std.ffi.CStr.from_str(cert)).ok()
+            let ccc = (try std.ffi.CStr.from_str(client_cert)).ok()
+            match (cu, ca, cua, ceh, cp, cc, ccc) {
+                (.Some(su), .Some(sa), .Some(sua), .Some(seh), .Some(sp), .Some(sc), .Some(scc)) => {
+                    let ct_buf: [u8; 256] = [0u8; 256]
+                    let url_buf: [u8; 4096] = [0u8; 4096]
+                    let out_info: [u64; 5] = [0u64, 0u64, 0u64, 0u64, 0u64]
+                    let insec = if insecure { 1i32 } else { 0i32 }
+                    let st = CurlNative.get_mem(
+                        su,
+                        sa,
+                        sua,
+                        seh,
+                        sp,
+                        sc,
+                        scc,
+                        insec,
+                        connect_timeout_ms,
+                        total_timeout_ms,
+                        max_bytes,
+                        mut ct_buf,
+                        mut url_buf,
+                        mut out_info
+                    )
+                    let handle = out_info[0]
+                    let body_len = out_info[1]
+                    let ct_len = out_info[2]
+                    let url_len = out_info[3]
+                    if st < 100i32 {
+                        if handle != 0u64 {
+                            let _ = CurlNative.free_buf(handle)
+                        }
+                        (st, "", url.clone(), [])
+                    } else {
+                        let ct = if ct_len > 0 { std.text.from_utf8_lossy(ct_buf[0..ct_len]) } else { "" }
+                        let final_url = if url_len > 0 { std.text.from_utf8_lossy(url_buf[0..url_len]) } else { url.clone() }
+                        let body = drain_c_body(handle, body_len)
+                        (st, ct, final_url, body)
+                    }
+                }
+                _ => (-1002i32, "", url.clone(), [])
+            }
+        }
+    }
+
+    fn batch_new() -> u64 {
+        CurlNative.batch_new()
+    }
+
+    fn batch_submit(
+        batch_h: u64,
+        tag: u64,
+        url: str,
+        accept: str,
+        user_agent: str,
+        extra_headers: str,
+        proxy: str,
+        cert: str,
+        client_cert: str,
+        insecure: bool,
+        connect_timeout_ms: i64,
+        total_timeout_ms: i64,
+        max_bytes: u64
+    ) -> i32 {
+        provide { std.mem.Arena } {
+            let cu = (try std.ffi.CStr.from_str(url)).ok()
+            let ca = (try std.ffi.CStr.from_str(accept)).ok()
+            let cua = (try std.ffi.CStr.from_str(user_agent)).ok()
+            let ceh = (try std.ffi.CStr.from_str(extra_headers)).ok()
+            let cp = (try std.ffi.CStr.from_str(proxy)).ok()
+            let cc = (try std.ffi.CStr.from_str(cert)).ok()
+            let ccc = (try std.ffi.CStr.from_str(client_cert)).ok()
+            match (cu, ca, cua, ceh, cp, cc, ccc) {
+                (.Some(su), .Some(sa), .Some(sua), .Some(seh), .Some(sp), .Some(sc), .Some(scc)) => {
+                    let insec = if insecure { 1i32 } else { 0i32 }
+                    CurlNative.batch_submit(
+                        batch_h,
+                        tag,
+                        su,
+                        sa,
+                        sua,
+                        seh,
+                        sp,
+                        sc,
+                        scc,
+                        insec,
+                        connect_timeout_ms,
+                        total_timeout_ms,
+                        max_bytes
+                    )
+                }
+                _ => -1002i32
+            }
+        }
+    }
+
+    fn batch_next(batch_h: u64) -> (i32, u64, str, str, Vec<u8>) {
+        let ct_buf: [u8; 256] = [0u8; 256]
+        let url_buf: [u8; 4096] = [0u8; 4096]
+        let out_info: [u64; 5] = [0u64, 0u64, 0u64, 0u64, 0u64]
+        let st = CurlNative.batch_next(batch_h, mut ct_buf, mut url_buf, mut out_info)
+        let handle = out_info[0]
+        let body_len = out_info[1]
+        let ct_len = out_info[2]
+        let url_len = out_info[3]
+        let tag = out_info[4]
+        if st < 100i32 {
+            if handle != 0u64 {
+                let _ = CurlNative.free_buf(handle)
+            }
+            (st, tag, "", "", [])
+        } else {
+            let ct = if ct_len > 0 { std.text.from_utf8_lossy(ct_buf[0..ct_len]) } else { "" }
+            let final_url = if url_len > 0 { std.text.from_utf8_lossy(url_buf[0..url_len]) } else { "" }
+            let body = drain_c_body(handle, body_len)
+            (st, tag, ct, final_url, body)
+        }
+    }
+
+    fn batch_close(batch_h: u64) {
+        let _ = CurlNative.batch_close(batch_h)
+    }
+
+    fn batch_free(batch_h: u64) {
+        let _ = CurlNative.batch_free(batch_h)
+    }
+
+    fn preconnect(url: str, user_agent: str, proxy: str, cert: str, client_cert: str, insecure: bool) {
+        provide { std.mem.Arena } {
+            let cu = (try std.ffi.CStr.from_str(url)).ok()
+            let cua = (try std.ffi.CStr.from_str(user_agent)).ok()
+            let cp = (try std.ffi.CStr.from_str(proxy)).ok()
+            let cc = (try std.ffi.CStr.from_str(cert)).ok()
+            let ccc = (try std.ffi.CStr.from_str(client_cert)).ok()
+            match (cu, cua, cp, cc, ccc) {
+                (.Some(su), .Some(sua), .Some(sp), .Some(sc), .Some(scc)) => {
+                    let insec = if insecure { 1i32 } else { 0i32 }
+                    let _ = CurlNative.preconnect(su, sua, sp, sc, scc, insec)
+                }
+                _ => ()
+            }
+        }
+    }
+}

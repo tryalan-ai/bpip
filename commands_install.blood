@@ -717,12 +717,12 @@ priv fn parse_py_nodot(ver: str) -> (str, str) {
 }
 
 /// Build an effective `PythonEnv` honoring `--platform`, `--python-version`, `--implementation`, `--abi`.
-priv fn apply_cross_platform_env(base_env: PythonEnv, opts: InstallCmdOpts) -> PythonEnv {
+priv fn apply_cross_platform_env(base_env: PythonEnv, opts: InstallCmdOpts) -> PythonEnv needs { std.sys.Fs } {
     if !has_cross_platform_flags(opts) {
         return base_env.clone()
     }
 
-    let eff = base_env.clone()
+    let eff = ensure_env_with_full_tags(base_env)
     let py_short = eff.version_short.clone()
     let py_full = eff.version.clone()
     let py_nodot = py_short.replace(".", "")
@@ -1343,8 +1343,7 @@ priv fn download_candidate_archive(
     silent: bool
 ) -> Option<str> needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
-    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    std.sys.TlsRoots, http.HostLookup, http.Client, FastFetch, std.tasks.Tasks
+    std.sys.Clock, FastHttp, std.tasks.Tasks
 } fails { std.sys.IoError } {
     if cand.local_path is .Some(lp) {
         if !lp.is_empty() {
@@ -1378,8 +1377,7 @@ priv fn obtain_wheel_for_package(
     silent: bool
 ) -> Option<(str, bool)> needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
-    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    std.sys.TlsRoots, http.HostLookup, http.Client, FastFetch, std.tasks.Tasks
+    std.sys.Clock, FastHttp, std.tasks.Tasks
 } fails { std.sys.IoError } {
     // Case 1: Editable local project (-e)
     if pkg.editable_path is .Some(ep) {
@@ -1466,8 +1464,7 @@ priv fn obtain_wheel_for_package(
 /// `pip install` command implementation (100% pip 26.x compatible).
 pub fn cmd_install(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
-    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    std.sys.TlsRoots, http.HostLookup, http.Client, FastFetch, std.tasks.Tasks, FastClone
+    std.sys.Clock, FastHttp, std.tasks.Tasks, FastClone
 } fails { std.sys.IoError } {
     let eff_g = g.clone()
     let parsed_opts = parse_install_like_args(args, "install", mut eff_g)
@@ -1833,8 +1830,7 @@ pub fn cmd_install(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
 /// `pip download` command implementation (100% pip 26.x compatible).
 pub fn cmd_download(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
-    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    std.sys.TlsRoots, http.HostLookup, http.Client, FastFetch, std.tasks.Tasks
+    std.sys.Clock, FastHttp, std.tasks.Tasks
 } fails { std.sys.IoError } {
     let eff_g = g.clone()
     let parsed_opts = parse_install_like_args(args, "download", mut eff_g)
@@ -1937,8 +1933,7 @@ pub fn cmd_download(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
 /// `pip wheel` command implementation (100% pip 26.x compatible).
 pub fn cmd_wheel(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
-    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    std.sys.TlsRoots, http.HostLookup, http.Client, FastFetch, std.tasks.Tasks
+    std.sys.Clock, FastHttp, std.tasks.Tasks
 } fails { std.sys.IoError } {
     let eff_g = g.clone()
     let parsed_opts = parse_install_like_args(args, "wheel", mut eff_g)

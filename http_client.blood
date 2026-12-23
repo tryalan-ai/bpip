@@ -213,138 +213,209 @@ priv fn url_matches_trusted_host(url: str, trusted_hosts: [str]) -> bool {
     false
 }
 
-priv fn env_proxy_is_set(url: str) -> bool needs { std.sys.Env } {
-    let check_vars: Vec<str> = if url.starts_with("https://") {
-        ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
-    } else {
-        ["HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
-    }
-    for name in check_vars {
-        if std.sys.Env.var(name) is .Some(v) {
-            if !v.trim().is_empty() {
-                return true
-            }
-        }
-    }
-    false
-}
-
-priv fn must_use_curl(url: str, opts: HttpOptions) -> bool needs { std.sys.Env } {
-    if !opts.proxy.is_empty() || !opts.cert.is_empty() || !opts.client_cert.is_empty() {
-        return true
-    }
-    if url_matches_trusted_host(url, opts.trusted_hosts.view_of()) {
-        return true
-    }
-    if env_proxy_is_set(url) {
-        return true
-    }
-    false
-}
-
-priv fn decompress_gzip_bytes(data: [u8]) -> Vec<u8> fails { std.compress.gzip.Error } {
-    let dec = std.compress.gzip.Decoder.new()
-    let out: Vec<u8> = []
-    let (_, _) = dec.push_bounded(data, HTTP_MAX_RESPONSE_BYTES, mut out)?
-    let _ = dec.finish(mut out)?
-    out
-}
-
 priv fn is_retryable_http_status(status: u16) -> bool {
     status == 408u16 || status == 425u16 || status == 429u16
         || status == 500u16 || status == 502u16 || status == 503u16 || status == 504u16
 }
 
-/// Connect budgets for the first tries. A dropped SYN otherwise waits on kernel backoff for many
-/// seconds; a fresh connection almost always gets through at once.
-priv const FAST_CONNECT_MS: [u64; 4] = [400u64, 800u64, 800u64, 4_000u64]
+/// Connect budgets for the first tries. Unlike a raw TCP connect timeout, libcurl's
+/// CURLOPT_CONNECTTIMEOUT_MS covers DNS + TCP + TLS handshake + HTTP/2 pool wait,
+/// so 1.5 s avoids false kills on healthy Wi-Fi while still retrying dropped SYNs quickly.
+priv const FAST_CONNECT_MS: [u64; 2] = [1_500u64, 3_000u64]
+priv const CURL_ERR_CONNECT_TIMEOUT: i32 = -1001i32
 
-priv fn is_connect_timeout(err: http.ClientError) -> bool {
-    match err {
-        .Request { method: _, url: _, kind } => match kind {
-            .Timeout { phase } => phase == http.TimeoutPhase.Connect
-            _ => false
-        }
-        _ => false
+priv fn is_fast_connect_timeout(code: i32) -> bool {
+    code == CURL_ERR_CONNECT_TIMEOUT
+}
+
+priv fn curl_error_message(code: i32) -> str {
+    if code == CURL_ERR_CONNECT_TIMEOUT {
+        "connection timed out"
+    } else if code == -1003i32 {
+        "response exceeded maximum size limit"
+    } else if code == -6i32 {
+        "could not resolve host"
+    } else if code == -7i32 {
+        "failed to connect to server"
+    } else if code == -28i32 {
+        "request timed out"
+    } else if code == -35i32 || code == -51i32 || code == -60i32 {
+        "TLS/SSL verification failed"
+    } else if code == -56i32 {
+        "network receive error"
+    } else {
+        "HTTP transport error (curl code $code)"
     }
 }
 
-/// GET with short connect budgets first, then the caller's full timeout.
-priv fn http_get_native(req_url: str, accept: str, opts: HttpOptions) -> HttpResult
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, FastFetch }
-    fails { http.ClientError }
+priv fn join_extra_headers(headers: [(str, str)]) -> str {
+    if headers.len() == 0 {
+        return ""
+    }
+    let buf = std.bytes.Bytes.new()
+    for i in 0..headers.len() {
+        if i > 0 {
+            buf.push_byte('\n')
+        }
+        buf.push_str(sanitize_header_line(headers[i].0))
+        buf.push_str(": ")
+        buf.push_str(sanitize_header_line(headers[i].1))
+    }
+    buf.to_str() ?? ""
+}
+
+/// Single libcurl HTTP/2 GET with short connect-timeout retry schedule.
+priv fn http_get_libcurl_once(
+    req_url: str,
+    accept: str,
+    extra_hdrs: str,
+    insecure: bool,
+    connect_ms: u64,
+    total_ms: u64,
+    opts: HttpOptions
+) -> (i32, str, str, Vec<u8>) needs { FastHttp } {
+    let accept_val = if accept.is_empty() { "*/*" } else { accept.clone() }
+    FastHttp.get_mem(
+        req_url,
+        accept_val,
+        BPIP_USER_AGENT,
+        extra_hdrs,
+        opts.proxy,
+        opts.cert,
+        opts.client_cert,
+        insecure,
+        connect_ms.to_i64(),
+        total_ms.to_i64(),
+        HTTP_MAX_RESPONSE_BYTES
+    )
+}
+
+/// Perform an HTTP/2 GET via the multiplexed libcurl reactor, retrying stalled connects quickly.
+priv fn http_get_libcurl(req_url: str, accept: str, opts: HttpOptions) -> HttpResult
+    needs { FastHttp }
+    fails { HttpError }
 {
-    let t_ms = (if opts.timeout_secs > 0 { opts.timeout_secs } else { 15u64 }) * 1000u64
+    let t_secs = if opts.timeout_secs > 0 { opts.timeout_secs } else { 15u64 }
+    let t_ms = t_secs * 1000u64
+    let extra_hdrs = join_extra_headers(opts.extra_headers.view_of())
+    let insecure = url_matches_trusted_host(req_url, opts.trusted_hosts.view_of())
+
     for budget in FAST_CONNECT_MS {
         if budget >= t_ms {
             break
         }
-        let attempt = try http_get_native_once(req_url, accept, budget, opts)
-        match move attempt {
-            .Ok(res) => {
-                return res
+        let (st, ct, final_url, body) = http_get_libcurl_once(
+            req_url,
+            accept,
+            extra_hdrs,
+            insecure,
+            budget,
+            t_ms,
+            opts
+        )
+        if st >= 100i32 {
+            return HttpResult {
+                status: st.to_u16()
+                content_type: ct
+                body
+                final_url
             }
-            .Err(err) => {
-                if !is_connect_timeout(err) {
-                    fail err
-                }
+        }
+        if !is_fast_connect_timeout(st) {
+            fail HttpError {
+                url: req_url.clone()
+                message: curl_error_message(st)
             }
         }
     }
-    http_get_native_once(req_url, accept, t_ms, opts)?
+
+    let (st, ct, final_url, body) = http_get_libcurl_once(
+        req_url,
+        accept,
+        extra_hdrs,
+        insecure,
+        t_ms,
+        t_ms,
+        opts
+    )
+    if st >= 100i32 {
+        return HttpResult {
+            status: st.to_u16()
+            content_type: ct
+            body
+            final_url
+        }
+    }
+    fail HttpError {
+        url: req_url.clone()
+        message: curl_error_message(st)
+    }
 }
 
-priv fn http_get_native_once(req_url: str, accept: str, connect_ms: u64, opts: HttpOptions) -> HttpResult
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, FastFetch }
-    fails { http.ClientError }
-{
+/// Submit a non-blocking HTTP/2 request onto `batch_h` (returns immediately in <2 us).
+pub fn http_submit_batch_req(
+    batch_h: u64,
+    tag: u64,
+    req_url: str,
+    accept: str,
+    opts: HttpOptions,
+    connect_ms: u64
+) -> i32 needs { FastHttp } {
     let t_secs = if opts.timeout_secs > 0 { opts.timeout_secs } else { 15u64 }
-    let t_ms = t_secs * 1000u64
-    let req = http.ClientRequest.get(req_url)
-    req = req.with_timeout(http.ClientTimeout {
-        connect_ms
-        headers_ms: t_ms
-        // No overall limit: a big wheel on a slow link takes as long as it takes. A link that goes
-        // quiet still hits the idle limit.
-        total_ms: 0u64
-        idle_ms: t_ms
-    })
-    req = req.with_max_response_bytes(HTTP_MAX_RESPONSE_BYTES)
-    let _ = try req.headers.set("User-Agent", BPIP_USER_AGENT)
+    let idle_ms = t_secs * 1000u64
     let accept_val = if accept.is_empty() { "*/*" } else { accept.clone() }
-    let _ = try req.headers.set("Accept", accept_val)
-    let _ = try req.headers.set("Accept-Encoding", if accept == SIMPLE_API_ACCEPT { "gzip" } else { "identity" })
-    for pair in opts.extra_headers {
-        let _ = try req.headers.set(pair.0, pair.1)
-    }
+    let extra_hdrs = join_extra_headers(opts.extra_headers.view_of())
+    let insecure = url_matches_trusted_host(req_url, opts.trusted_hosts.view_of())
+    FastHttp.batch_submit(
+        batch_h,
+        tag,
+        req_url,
+        accept_val,
+        BPIP_USER_AGENT,
+        extra_hdrs,
+        opts.proxy,
+        opts.cert,
+        opts.client_cert,
+        insecure,
+        connect_ms.to_i64(),
+        idle_ms.to_i64(),
+        HTTP_MAX_RESPONSE_BYTES
+    )
+}
 
-    let resp = http.execute_with_redirects(req, http.RedirectConfig {
-        max_redirects: HTTP_MAX_REDIRECTS
-        strip_sensitive_cross_origin: true
-        allow_https_downgrade: false
-    })?
+/// Fire-and-forget HTTP/2 connection warm-up (e.g. pre-dialling `files.pythonhosted.org` at t=0).
+pub fn http_preconnect_origin(origin_url: str, opts: HttpOptions) needs { FastHttp } {
+    let insecure = url_matches_trusted_host(origin_url, opts.trusted_hosts.view_of())
+    FastHttp.preconnect(origin_url, BPIP_USER_AGENT, opts.proxy, opts.cert, opts.client_cert, insecure)
+}
 
-    let content_type = resp.headers.get("Content-Type") ?? ""
-    let content_encoding = resp.headers.get("Content-Encoding") ?? ""
-    let http.ClientResponse { status, headers: _, body: raw_body, method: _, url: resp_url } = move resp
-    let final_url = if resp_url.is_empty() { req_url.clone() } else { resp_url }
-    let body: Vec<u8> = if to_ascii_lower(content_encoding).contains("gzip") {
-        let .Some(plain) = (try decompress_gzip_bytes(raw_body.view_of())).ok() else {
-            fail http.ClientError.Request {
-                method: http.Method.Get
-                url: final_url
-                kind: http.RequestError.Transport { detail: "damaged gzip body" }
-            }
-        }
-        plain
+/// Verify in-memory downloaded archive bytes and atomically persist them into the wheel cache.
+pub fn save_verified_archive_bytes(
+    url: str,
+    data: [u8],
+    index_hashes: [(str, str)],
+    required_hashes: [(str, str)],
+    opts: HttpOptions
+) -> str needs { std.sys.Fs, std.sys.Env } fails { HttpError } {
+    let frag_hash = url_fragment_hash(url)
+    if required_hashes.len() > 0 {
+        verify_download_hashes(url, data, frag_hash, required_hashes)?
     } else {
-        raw_body
+        verify_download_hashes(url, data, frag_hash, index_hashes)?
     }
-    HttpResult {
-        status
-        content_type
-        body
-        final_url
+    let clean_url = strip_url_fragment(url)
+    let target_dir = archive_cache_dir(opts)
+    let cache_path = archive_cache_path(clean_url, target_dir)
+    let saved = try {
+        std.sys.Fs.make_dir_all(target_dir)?
+        write_cache_file(cache_path, data)?
+    }
+    if saved.is_ok() {
+        return cache_path
+    }
+    fail HttpError {
+        url: url.clone()
+        message: "failed writing archive to cache '$cache_path'"
     }
 }
 
@@ -354,135 +425,6 @@ priv fn clone_str_pairs(xs: [(str, str)]) -> Vec<(str, str)> {
         out.push((xs[i].0.clone(), xs[i].1.clone()))
     }
     out
-}
-
-priv fn parse_curl_meta(stdout_text: str, fallback_url: str) -> (u16, str, str) {
-    let lines = stdout_text.lines()
-    let n = lines.len()
-    let marker_idx: Option<u64> = .None
-    let i = n
-    while i > 0 {
-        i -= 1
-        if lines[i].trim() == "BPIP_CURL_META" {
-            marker_idx = .Some(i)
-            break
-        }
-    }
-    let .Some(m) = marker_idx else {
-        return (0u16, "", fallback_url.clone())
-    }
-    let status_str = if m + 1 < n { lines[m + 1].trim() } else { "" }
-    let status_u64 = (try std.num.parse_u64(status_str)).ok() ?? 0u64
-    let status: u16 = if status_u64 <= 65535u64 { status_u64.to_u16() } else { 0u16 }
-    let content_type = if m + 2 < n { lines[m + 2].trim() } else { "" }
-    let final_url_raw = if m + 3 < n { lines[m + 3].trim() } else { "" }
-    let final_url = if final_url_raw.is_empty() { fallback_url.clone() } else { final_url_raw }
-    (status, content_type, final_url)
-}
-
-priv fn http_get_curl(req_url: str, accept: str, opts: HttpOptions) -> HttpResult
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock }
-    fails { HttpError }
-{
-    let tmp_base = if !opts.cache_dir.is_empty() {
-        std.path.join(opts.cache_dir, "tmp")
-    } else {
-        let env_tmp = std.sys.Env.var("TMPDIR") ?? "/tmp"
-        if env_tmp.is_empty() { "/tmp" } else { env_tmp }
-    }
-    let _ = try std.sys.Fs.make_dir_all(tmp_base)
-    let pid = std.sys.Process.pid()
-    let nonce = std.sys.Clock.now()
-    let tmp_path = std.path.join(tmp_base, "bpip-curl-$pid-$nonce.tmp")
-    defer { std.sys.Fs.remove(tmp_path) ?? () }
-
-    let t_secs = if opts.timeout_secs > 0 { opts.timeout_secs } else { 15u64 }
-    let args: Vec<str> = [
-        "-fsSL",
-        "--compressed",
-        "--max-redirs", "10",
-        "--connect-timeout", "$t_secs",
-        "--speed-limit", "1",
-        "--speed-time", "$t_secs",
-        "-A", BPIP_USER_AGENT,
-    ]
-    if opts.retries > 0 {
-        args.push("--retry")
-        args.push("${opts.retries}")
-    }
-    if !accept.is_empty() {
-        args.push("-H")
-        args.push("Accept: $accept")
-    }
-    for pair in opts.extra_headers {
-        args.push("-H")
-        args.push("${pair.0}: ${pair.1}")
-    }
-    if !opts.proxy.is_empty() {
-        args.push("--proxy")
-        args.push(opts.proxy.clone())
-    }
-    if !opts.cert.is_empty() {
-        args.push("--cacert")
-        args.push(opts.cert.clone())
-    }
-    if !opts.client_cert.is_empty() {
-        args.push("--cert")
-        args.push(opts.client_cert.clone())
-    }
-    if url_matches_trusted_host(req_url, opts.trusted_hosts.view_of()) {
-        args.push("-k")
-    }
-    args.push("-o")
-    args.push(tmp_path.clone())
-    args.push("-w")
-    args.push("\nBPIP_CURL_META\n%{http_code}\n%{content_type}\n%{url_effective}\n")
-    args.push("--")
-    args.push(req_url.clone())
-
-    let cmd = std.sys.command("/usr/bin/curl")
-    cmd.args = args
-
-    try {
-        let out = std.sys.Process.run(cmd)?
-        let (status, content_type, final_url) = parse_curl_meta(out.stdout, req_url)
-        let body = (try std.sys.Fs.read(tmp_path)).ok() ?? []
-        let eff_status = if status == 0u16 { 200u16 } else { status }
-        HttpResult {
-            status: eff_status
-            content_type
-            body
-            final_url
-        }
-    } catch {
-        std.sys.Nonzero { output } => {
-            let (status, content_type, final_url) = parse_curl_meta(output.stdout, req_url)
-            // curl also reports 200 for a transfer that broke off. Only an HTTP error is an answer.
-            if status >= 400u16 && status < 600u16 {
-                let body = (try std.sys.Fs.read(tmp_path)).ok() ?? []
-                HttpResult {
-                    status
-                    content_type
-                    body
-                    final_url
-                }
-            } else {
-                let stderr_msg = output.stderr.trim()
-                let msg = if stderr_msg.is_empty() {
-                    "curl failed downloading $req_url"
-                } else {
-                    stderr_msg
-                }
-                fail HttpError { url: req_url.clone(), message: msg }
-            }
-        }
-        io_err => {
-            fail HttpError {
-                url: req_url.clone()
-                message: "failed to execute /usr/bin/curl: ${std.text.show(io_err)}"
-            }
-        }
-    }
 }
 
 /// Perform an HTTP/HTTPS GET with disk caching, native Blood HTTP/TLS + redirects,
@@ -514,7 +456,7 @@ pub fn cache_is_writable(cache_dir: str) -> bool needs { std.sys.Fs } {
 }
 
 pub fn http_get(url: str, accept: str, opts: HttpOptions) -> HttpResult
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, FastFetch, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Clock, FastHttp }
     fails { HttpError }
 {
     let req_url = strip_url_fragment(url)
@@ -525,38 +467,40 @@ pub fn http_get(url: str, accept: str, opts: HttpOptions) -> HttpResult
         }
     }
 
-    let result: Option<HttpResult> = .None
-    if opts.extra_headers.len() == 0 && !must_use_curl(req_url, opts) {
-        result = FastFetch.fetch(req_url, accept)
-    }
-    if result.is_none() && !must_use_curl(req_url, opts) {
-        let max_attempts = if opts.retries > 0 { opts.retries + 1 } else { 1u64 }
-        let native_attempts = if max_attempts > 3u64 { 3u64 } else { max_attempts }
-        let attempt: u64 = 0
-        while attempt < native_attempts {
-            let res_try = try http_get_native(req_url, accept, opts)
-            match move res_try {
-                .Ok(res) => {
-                    if is_retryable_http_status(res.status) && attempt + 1 < native_attempts {
-                        std.sys.Clock.sleep(std.time.Duration { ns: ((attempt + 1) * 250_000_000u64).to_i64() })
-                        attempt += 1
-                        continue
-                    }
-                    result = .Some(move res)
-                    break
+    let max_attempts = if opts.retries > 0 { opts.retries + 1 } else { 1u64 }
+    let attempt: u64 = 0
+    let last_err: Option<HttpError> = .None
+    let final_opt: Option<HttpResult> = .None
+    while attempt < max_attempts {
+        let res_try = try http_get_libcurl(req_url, accept, opts)
+        match move res_try {
+            .Ok(res) => {
+                if is_retryable_http_status(res.status) && attempt + 1 < max_attempts {
+                    std.sys.Clock.sleep(std.time.Duration { ns: ((attempt + 1) * 250_000_000u64).to_i64() })
+                    attempt += 1
+                    continue
                 }
-                .Err(err) => {
-                    let _ = err
-                    // Fall back immediately to curl on TLS / network / protocol error
-                    break
+                final_opt = .Some(move res)
+                break
+            }
+            .Err(err) => {
+                last_err = .Some(err)
+                if attempt + 1 < max_attempts {
+                    std.sys.Clock.sleep(std.time.Duration { ns: ((attempt + 1) * 250_000_000u64).to_i64() })
+                    attempt += 1
+                    continue
                 }
+                break
             }
         }
     }
 
-    let final_res = match move result {
+    let final_res = match move final_opt {
         .Some(r) => move r
-        .None => http_get_curl(req_url, accept, opts)?
+        .None => match move last_err {
+            .Some(e) => fail e
+            .None => fail HttpError { url: req_url.clone(), message: "HTTP request failed" }
+        }
     }
 
     if use_cache && final_res.status == 200u16 && !is_damaged_json(final_res) {
@@ -689,7 +633,7 @@ pub fn archive_is_cached(url: str, opts: HttpOptions) -> bool needs { std.sys.Fs
 /// Download a distribution artifact into the local wheel cache (with instant warm-cache hit,
 /// `file://` passthrough, pip hash verification, and fast disk write).
 pub fn download_to_cache(url: str, expected_hashes: [(str, str)], opts: HttpOptions) -> str
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, FastFetch, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, FastHttp }
     fails { HttpError }
 {
     download_to_cache_fast(url, expected_hashes, expected_hashes, opts)?
@@ -704,7 +648,7 @@ pub fn download_to_cache_fast(
     required_hashes: [(str, str)],
     opts: HttpOptions,
 ) -> str
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, FastFetch, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, FastHttp }
     fails { HttpError }
 {
     let frag_hash = url_fragment_hash(url)
@@ -795,12 +739,8 @@ pub fn download_to_cache_fast(
     tmp_path
 }
 
-priv fn failed_request(move kind: http.RequestError) -> http.ClientError {
-    http.ClientError.Request { method: http.Method.Get, url: "https://x/", kind: move kind }
-}
-
 test "only a connect-phase timeout earns a quick retry" {
-    assert is_connect_timeout(failed_request(move .Timeout { phase: .Connect }))
-    assert !is_connect_timeout(failed_request(move .Timeout { phase: .Header }))
-    assert !is_connect_timeout(failed_request(move .Insecure))
+    assert is_fast_connect_timeout(CURL_ERR_CONNECT_TIMEOUT)
+    assert !is_fast_connect_timeout(-28i32)
+    assert !is_fast_connect_timeout(-60i32)
 }

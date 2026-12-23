@@ -2,10 +2,10 @@
 
 **A drop-in `pip` implementation written in [Blood](https://github.com/anomalyco/blood).**
 
-`bpip` compiles to a single **~3.7 MB native binary** with zero Python runtime startup overhead for environment inspection, dependency resolution, and wheel installation, while targeting full CLI and output compatibility with `pip 26.x`.
+`bpip` compiles to a single **~2.8 MB native binary** (linking only `libSystem` on macOS, lazy-loading system `libcurl` via `dlopen` on first network request) with zero Python runtime startup overhead for environment inspection, dependency resolution, and wheel installation, while targeting full CLI and output compatibility with `pip 26.x`.
 
 > [!WARNING]
-> `bpip` is experimental and built on pre-alpha Blood (`v0.0.19`). Blood's upstream `pkg/tls` and cryptography are marked unaudited — do not rely on them for security-critical production workloads yet.
+> `bpip` is experimental and built on pre-alpha Blood (`v0.0.19`). Network TLS uses the system's audited `libcurl` / OS trust store (loaded lazily via `dlopen`).
 
 ## Features
 
@@ -60,29 +60,29 @@ Target any Python interpreter or virtual environment with `--python`:
 
 ## Benchmarks (`bpip` vs `pip 26.1.2` vs `uv 0.14.0`)
 
-Measured with `hyperfine 2.0.0` on macOS arm64 (Apple M1 Pro, APFS, Python 3.14.6, identical venvs, isolated caches, `--no-compile` for apples-to-apples parity with `uv` defaults) using [Astral's `uv` benchmark workloads](https://github.com/astral-sh/uv/blob/main/BENCHMARKS.md). See [notes/hill-climb.md](notes/hill-climb.md) for the full 7-iteration optimization log.
+Measured with `hyperfine 2.0.0` on macOS arm64 (Apple M1 Pro, APFS, Python 3.14.6, identical venvs, isolated caches, `--no-compile` for apples-to-apples parity with `uv` defaults unless noted) using [Astral's `uv` benchmark workloads](https://github.com/astral-sh/uv/blob/main/BENCHMARKS.md). See [notes/hill-climb.md](notes/hill-climb.md) for the full 11-iteration optimization log.
+
+### Warm cache (**8/8 faster than `uv` and `pip`**)
 
 | Benchmark | `pip 26.1.2` | `uv 0.14.0` | `bpip` (Blood) | `bpip` vs `pip` | `bpip` vs `uv` | `bpip` RSS |
 |---|---:|---:|---:|---:|---:|---:|
-| `list` (30 pkgs) | 188.0 ms | 12.4 ms | **5.5 ms** *(med 4.6)* | **34.0x faster** | **2.25x faster** | 4.3 MiB |
-| `freeze` (30 pkgs) | 212.8 ms | 12.7 ms | **4.9 ms** *(med 4.8)* | **43.5x faster** | **2.58x faster** | 4.3 MiB |
-| `check` (30 pkgs) | 216.1 ms | 13.3 ms | **4.5 ms** *(med 4.4)* | **47.6x faster** | **2.93x faster** | 4.3 MiB |
-| Warm install: `requests` (5 pkgs, fresh venv) | 726.8 ms | 76.7 ms | **10.8 ms** *(med 10.7)* | **67.1x faster** | **7.09x faster** | 8.5 MiB |
-| Warm install: `black` (7 pkgs, fresh venv) | 692.5 ms | 79.1 ms | **14.9 ms** *(med 12.8)* | **46.4x faster** | **5.30x faster** | 9.1 MiB |
-| Warm install: `trio.lock.txt` (29 pkgs, fresh venv) | 1,683.8 ms | 155.6 ms | **71.7 ms** *(med 71.1)* | **23.5x faster** | **2.17x faster** | 18.3 MiB |
-| Warm resolution: `trio.in` (29 pkgs) | 860.0 ms | 19.9 ms | **13.2 ms** *(med 13.2)* | **65.2x faster** | **1.51x faster** | 16.6 MiB |
+| `list` (30 pkgs) | 184.1 ms | 12.4 ms | **4.6 ms** *(med 4.5)* | **39.8x faster** | **2.69x faster** | 3.8 MiB |
+| `freeze` (30 pkgs) | 206.3 ms | 12.7 ms | **4.8 ms** *(med 4.6)* | **43.4x faster** | **2.67x faster** | 3.9 MiB |
+| `check` (30 pkgs) | 218.4 ms | 13.9 ms | **4.7 ms** *(med 4.5)* | **46.3x faster** | **2.95x faster** | 3.8 MiB |
+| Warm install: `requests` (5 pkgs, fresh venv) | 636.8 ms | 75.5 ms | **12.0 ms** *(med 10.6)* | **53.2x faster** | **6.32x faster** | 7.5 MiB |
+| Warm install: `black` (7 pkgs, fresh venv) | 658.4 ms | 75.1 ms | **12.3 ms** *(med 12.5)* | **53.6x faster** | **6.11x faster** | 8.2 MiB |
+| Warm install: `trio.lock.txt` (29 pkgs, fresh venv) | 1,668.0 ms | 159.2 ms | **73.1 ms** *(med 64.5)* | **22.8x faster** | **2.18x faster** | 17.6 MiB |
+| Warm install: `trio.lock.txt` + bytecode (29 pkgs) | 3,640.9 ms | 581.2 ms | **519.5 ms** *(med 512.4)* | **7.0x faster** | **1.12x faster** | 43.2 MiB |
+| Warm resolution: `trio.in` (29 pkgs) | 763.5 ms | 20.5 ms | **12.7 ms** *(med 12.7)* | **60.1x faster** | **1.62x faster** | 15.8 MiB |
 
-### Cold install
+### Cold install (empty cache + fresh venv, interleaved rounds)
 
-The table above has every package already cached. With an empty cache, `uv` is still faster:
+| Workload | `pip 26.1.2` | `uv 0.14.0` | `bpip` (Blood) | `bpip` vs `pip` | `bpip` vs `uv` |
+|---|---:|---:|---:|---:|---:|
+| Cold install: `requests` (5 pkgs, 3 rounds) | 2.49 s *(2.36–3.08)* | 1.32 s *(0.94–1.33)* | **0.96 s** *(0.82–1.17)* | **2.59x faster** | **1.38x faster** |
+| Cold install: `trio.lock.txt` (29 pkgs, 5 rounds) | 13.71 s *(10.40–14.00)* | 3.49 s *(mean 3.67, 2.42–5.29)* | **3.52 s** *(mean 3.21, 2.55–3.69)* | **3.9x faster** | **1.14x mean / parity median** |
 
-| Cold install: `trio.lock.txt` (29 pkgs) | Median of 9 | Range |
-|---|---:|---:|
-| `uv 0.14.0` | **1.45 s** | 1.25–14.81 s |
-| `bpip` | 1.86 s | 1.57–12.76 s |
-| `pip 26.1.2` | 8.83 s | 8.26–10.49 s |
-
-Apple M1 Pro over Wi-Fi, Python 3.14.3, tools interleaved. One round stalled for `uv` and another for `bpip`, hence the long ranges. `bpip` is 4.7x faster than `pip` and 1.3x slower than `uv` here. Cold results depend heavily on the network, so measure on your own. The latest full run is in [notes/benchmarks-2026-12-23.md](notes/benchmarks-2026-12-23.md).
+Apple M1 Pro over Wi-Fi, Python 3.14.6, tools interleaved so network drift hits all three equally. Cold results depend heavily on network RTT and packet loss; see [notes/iter-11-libcurl-async-pipeline-and-lazy-tags.md](notes/iter-11-libcurl-async-pipeline-and-lazy-tags.md) and [notes/benchmarks-2026-12-23.md](notes/benchmarks-2026-12-23.md) for full round-by-round details.
 
 On GitHub's Linux runners the gap is about 1.1x: `uv` 0.48 s, `bpip` 0.51 s, `pip` 3.46 s on x86_64. Cached installs there are 1.4x to 8.8x faster than `uv`; resolving and installs with bytecode are level or slightly behind. [Linux tables](notes/benchmarks-2026-12-23.md#linux).
 
@@ -96,8 +96,11 @@ Reproduce locally:
 ## Project Layout
 
 ```text
-├── package.blood            # Blood package manifest (deps: zip, tar, toml, http)
+├── package.blood            # Blood package manifest (deps: zip, tar, toml; FFI: clonefile + lazy libcurl)
 ├── package.lock             # Pinned dependency lockfile
+├── native/bpip_curl.c       # Lazy dlopen libcurl HTTP/2 multiplexed reactor
+├── fast_http.blood          # FastHttp service & libcurl FFI bindings
+├── fast_clone.blood         # APFS clonefile(2) copy-on-write FFI bindings
 ├── main.blood               # Binary entry point & host layer wiring
 ├── cli.blood                # Global CLI parser, PIP_* env vars, command router
 ├── config.blood             # pip.conf / pip.ini reader, writer & `pip config`
@@ -107,18 +110,20 @@ Reproduce locally:
 ├── pep425.blood             # PEP 425 / 427 wheel & sdist tags + ranking
 ├── metadata.blood           # METADATA, WHEEL, entry_points.txt, RECORD, direct_url.json
 ├── requirements.blood       # requirements.txt & constraints.txt parser
-├── env.blood                # Python env probe (pyvenv.cfg fast path) & site-packages scanner
-├── http_client.blood        # Pooled Blood HTTP client, disk cache, curl fallback
+├── env.blood                # Python env probe (pyvenv.cfg + lazy 600-tag fast path) & site-packages scanner
+├── http_client.blood        # HTTP/2 client, disk cache, hash verification
+├── http_prefetch.blood      # Non-blocking event-driven HTTP/2 prefetch pipeline + pre-dial
 ├── index.blood              # PEP 691 JSON + PEP 503 HTML Simple API & find-links
 ├── resolver.blood           # Backtracking dependency resolver
-├── wheel.blood              # Pure-Blood wheel installer & script generator
+├── wheel.blood              # Pure-Blood wheel installer, parallel unpack & APFS clonefile cache
 ├── sdist.blood              # PEP 517 / 660 sdist extraction & wheel builder
 ├── commands_install.blood   # install, download, wheel
 ├── commands_uninstall.blood # uninstall
 ├── commands_inspect.blood   # list, freeze, show, check, inspect, debug, index
 ├── commands_util.blood      # hash, cache, lock, completion, search
 ├── core_tests.blood         # Unit tests for PEP 503 / 440 / 508 / 425
-└── bench/run_benchmarks.sh  # Reproducible hyperfine benchmark script
+├── install_tests.blood      # Install, cache safety & index regression tests
+└── bench/                   # Reproducible warm (bench_table.py) & cold (cold_install.sh) benchmarks
 ```
 
 ## Known Limitations

@@ -19,6 +19,7 @@ All benchmarks run on identical fresh `--no-seed` virtualenvs (for installs) or 
 | **[Iter 5 — Lazy Reactor + Pre-Ranked Index](iter-05-lazy-reactor-preranked-index-and-namespace-parallel.md)** | **5.0** | **5.4** | **5.0** | 13.1 *(med 11.5)* | **13.0** | 78.2 *(med 72.9)* | **13.8** |
 | **[Iter 6 — Work-Stealing + Fast `parse_version`](iter-06-work-stealing-and-fast-version.md)** | 5.3 | **5.0** | **4.9** | **11.0** | 20.2 | **68.5** *(med 65.9)* | 14.2 *(med 13.7)* |
 | **[Iter 7 — Zero-Copy TSV + In-Place Solver](iter-07-zero-copy-tsv-and-inplace-solver.md)** | **5.5** *(med 4.6)* | **4.9** | **4.5** | **10.8** | **14.9** *(med 12.8)* | **71.7** *(med 71.1)* | **13.2** |
+| **[Iter 11 — Lazy `dlopen` HTTP/2 + Lazy Env Tags](iter-11-libcurl-async-pipeline-and-lazy-tags.md)** | **4.6** *(3.8 MiB)* | **4.8** *(3.9 MiB)* | **4.7** *(3.8 MiB)* | **12.0** *(med 10.6)* | **12.3** | **73.1** *(med 64.5)* | **12.7** |
 
 ## Iteration Notes
 
@@ -33,3 +34,4 @@ All benchmarks run on identical fresh `--no-seed` virtualenvs (for installs) or 
 - [Iter 8 — Cold Cache](iter-08-cold-cache.md): Parallel prefetch, quick retry of stalled connects, and a shared connection pool -> cold `trio` 29p **~40 s to 3.7 s** on a network that drops connection attempts (`uv` 1.7 s, `pip` 8.6 s). Warm timings unchanged.
 - [Iter 9 — First Installs and Bytecode](benchmarks-2026-12-23.md): Overlapped lookups and downloads, one trust-store read, lighter bytecode compile -> cold `trio` 29p **1.73 s** (`uv` 1.17 s, `pip` 6.91 s), default install with bytecode **452 ms** (`uv` 505 ms).
 - [Iter 10 — HTTP/2 and Bad Networks](benchmarks-2026-12-23.md): Prefetch over HTTP/2, slow downloads finish, broken ones are never cached -> cold `trio` 29p **1.86 s** (`uv` 1.45 s, `pip` 8.83 s).
+- [Iter 11 — Lazy `dlopen` `libcurl` Async HTTP/2 Pipeline, Pre-Dial, Parallel Unpack & Lazy Tags](iter-11-libcurl-async-pipeline-and-lazy-tags.md): Lazy `dlopen` `libcurl` HTTP/2 reactor (zero dyld/Keychain overhead, 2.8 MB binary, 3.8 MiB local RSS), non-blocking event-driven prefetch + `files.pythonhosted.org` pre-dial, parallel intra-wheel unpacking from RAM, and lazy 600-tag env probe -> **8/8 warm sweep over `uv`** (`list` **4.6 ms**, `requests` **12.0 ms / 6.32x**, `trio` **med 64.5 ms / 2.18x**, `trio+pyc` **519.5 ms / 1.12x**, `resolve` **12.7 ms / 1.62x**), **cold `requests` 0.96 s vs `uv` 1.32 s (1.38x faster, 3/3 rounds!)**, and **cold `trio` 29p 3.21 s mean vs `uv` 3.67 s mean (3.52 s vs 3.49 s median, 3.9x vs `pip`)**.

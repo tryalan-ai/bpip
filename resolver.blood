@@ -656,8 +656,8 @@ priv fn build_direct_url_choice(
     expected_hashes: [(str, str)],
     index_cfg: IndexConfig
 ) -> Choice needs {
-    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock,
-    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, FastFetch, std.tasks.Tasks
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock,
+    FastHttp, std.tasks.Tasks
 } fails { ResolveError } {
     let local_file = if url.starts_with("file://") {
         strip_file_url_prefix(url)
@@ -734,8 +734,8 @@ priv fn get_candidates_cached(
     require_hashes: bool,
     mut cache: ResolverCache
 ) -> Vec<DistCandidate> needs {
-    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock,
-    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, FastFetch, std.tasks.Tasks
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock,
+    FastHttp, std.tasks.Tasks
 } {
     if cache.candidates.get_view(pkg_norm) is .Some(existing) {
         let copy: Vec<DistCandidate> = Vec.with_capacity<DistCandidate>(existing.len())
@@ -787,8 +787,8 @@ priv fn get_candidate_metadata_cached(
     index_cfg: IndexConfig,
     mut cache: ResolverCache
 ) -> Option<DistMetadata> needs {
-    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock,
-    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, FastFetch, std.tasks.Tasks
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock,
+    FastHttp, std.tasks.Tasks
 } {
     let key = strip_url_fragment(cand.url)
     if cache.metadata.get_view(key) is .Some(existing) {
@@ -916,8 +916,8 @@ priv fn expand_choice_requires_dist(
     hash_map: Map<str, Vec<(str, str)>>,
     opts: ResolveOptions
 ) needs {
-    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock,
-    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, FastFetch, std.tasks.Tasks
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock,
+    FastHttp, std.tasks.Tasks
 } {
     if opts.no_deps {
         return
@@ -964,8 +964,8 @@ priv fn check_and_propagate_state(
     opts: ResolveOptions,
     mut cache: ResolverCache
 ) -> bool needs {
-    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock,
-    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, FastFetch, std.tasks.Tasks
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock,
+    FastHttp, std.tasks.Tasks
 } {
     loop {
         let changed = false
@@ -1089,8 +1089,8 @@ priv fn assign_in_place_and_solve(
     opts: ResolveOptions,
     mut cache: ResolverCache
 ) -> Option<SearchState> needs {
-    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock,
-    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, FastFetch, std.tasks.Tasks
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock,
+    FastHttp, std.tasks.Tasks
 } {
     if next_state.reqs.get_view(pkg_norm) is .Some(rc) {
         merge_extras_into(mut ch.extras, rc.extras.view_of())
@@ -1138,8 +1138,8 @@ priv fn try_assign_and_solve(
     opts: ResolveOptions,
     mut cache: ResolverCache
 ) -> Option<SearchState> needs {
-    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock,
-    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, FastFetch, std.tasks.Tasks
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock,
+    FastHttp, std.tasks.Tasks
 } {
     let next_state = clone_search_state(base_state)
     let ch = clone_choice(choice_in)
@@ -1210,8 +1210,8 @@ priv fn solve_backtrack(
     opts: ResolveOptions,
     mut cache: ResolverCache
 ) -> Option<SearchState> needs {
-    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock,
-    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, FastFetch, std.tasks.Tasks
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock,
+    FastHttp, std.tasks.Tasks
 } {
     let state = state_in
     // 1. Validate consistency & propagate newly added extras on chosen packages
@@ -1508,9 +1508,15 @@ pub fn resolve_dependencies(
     index_cfg: IndexConfig,
     opts: ResolveOptions
 ) -> Vec<ResolvedPackage> needs {
-    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock,
-    std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, FastFetch, std.tasks.Tasks
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock,
+    FastHttp, std.tasks.Tasks
 } fails { ResolveError } {
+    let eff_env = if index_cfg.find_links.len() > 0 || opts.require_hashes || index_cfg.http.no_cache || index_cfg.http.cache_dir.is_empty() {
+        ensure_env_with_full_tags(env)
+    } else {
+        env.clone()
+    }
+
     // Index installed distributions by normalized package name
     let installed_map: Map<str, InstalledDist> = Map.new()
     for dist in installed {
@@ -1685,8 +1691,16 @@ pub fn resolve_dependencies(
         }
     }
     if prefetch_names.len() >= 1 {
-        let fetched = std.tasks.par_map<str, Option<Vec<DistCandidate>>>(prefetch_names.view_of()) { pname =>
-            try_read_env_index_cache(pname, env, index_cfg, eff_opts.require_hashes)
+        let fetched: Vec<Option<Vec<DistCandidate>>> = if prefetch_names.len() >= 4 {
+            std.tasks.par_map<str, Option<Vec<DistCandidate>>>(prefetch_names.view_of()) { pname =>
+                try_read_env_index_cache(pname, eff_env, index_cfg, eff_opts.require_hashes)
+            }
+        } else {
+            let single: Vec<Option<Vec<DistCandidate>>> = Vec.with_capacity<Option<Vec<DistCandidate>>>(prefetch_names.len())
+            for pname in prefetch_names {
+                single.push(try_read_env_index_cache(pname, eff_env, index_cfg, eff_opts.require_hashes))
+            }
+            single
         }
         let any_missing = false
         for i in 0..prefetch_names.len() {
@@ -1695,6 +1709,7 @@ pub fn resolve_dependencies(
             }
         }
         if any_missing {
+            eff_env = ensure_env_with_full_tags(eff_env)
             let skip: Set<str> = Set.new()
             if !eff_opts.ignore_installed && !eff_opts.force_reinstall && !eff_opts.upgrade {
                 let have = installed_map.keys_view()
@@ -1712,7 +1727,7 @@ pub fn resolve_dependencies(
                     })
                 }
             }
-            cache.index_errors = warm_resolution_caches(move roots, move skip, env, index_cfg, eff_opts)
+            cache.index_errors = warm_resolution_caches(move roots, move skip, eff_env, index_cfg, eff_opts)
         }
         for i in 0..prefetch_names.len() {
             if fetched[i] is .Some(cs) {
@@ -1730,7 +1745,7 @@ pub fn resolve_dependencies(
         installed_map,
         constraint_map,
         hash_map,
-        env,
+        eff_env,
         index_cfg,
         eff_opts,
         mut cache

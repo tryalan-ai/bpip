@@ -3,17 +3,28 @@ Package {
     version: "0.1.0"
     entry: "bpip.main"
     ffi: Ffi {
-        symbols: ["clonefile"]
+        symbols: [
+            "clonefile",
+            "bpip_curl_get_mem",
+            "bpip_curl_batch_new",
+            "bpip_curl_batch_submit",
+            "bpip_curl_batch_next",
+            "bpip_curl_batch_close",
+            "bpip_curl_batch_free",
+            "bpip_curl_preconnect",
+            "bpip_curl_copy_chunk",
+            "bpip_curl_free_buf"
+        ]
+        common: Link {
+            c_sources: ["native/bpip_curl.c"]
+        }
+        linux: Link {
+            libs: ["dl"]
+        }
     }
     deps: [
         Dep { name: "zip", source: .Blood }
         Dep { name: "tar", source: .Blood }
         Dep { name: "toml", source: .Blood }
-        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-    ]
-    grants: [
-        Grant { via: ["http", "schedule"], caps: [.Clock] }
-        Grant { via: ["http", "tls"], caps: [.Fs] }
-        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
     ]
 }

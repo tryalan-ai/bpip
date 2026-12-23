@@ -659,7 +659,7 @@ priv fn scan_find_links_entry(
     opts: HttpOptions,
     mut out: Vec<DistCandidate>,
     mut seen: Set<str>,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, FastFetch, std.tasks.Tasks } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, FastHttp, std.tasks.Tasks } {
     let trimmed = fl.trim()
     if trimmed.is_empty() {
         return
@@ -741,7 +741,7 @@ priv fn scan_find_links_entry(
 /// Fetch all distribution candidates for `norm_name` across `index_url`, `extra_index_urls`
 /// (unless `cfg.no_index`), and `find_links` (local directories, local files, and HTML URLs).
 pub fn fetch_package_candidates(norm_name: str, cfg: IndexConfig) -> Vec<DistCandidate>
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, FastFetch, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, FastHttp, std.tasks.Tasks }
     fails { HttpError }
 {
     let target_norm = normalize_name(norm_name)
@@ -1002,6 +1002,93 @@ pub fn try_read_env_index_cache(
     read_env_index_cache(cfg.http.cache_dir, key, target_norm)
 }
 
+/// Parse a raw Simple API response, filter to `env`-compatible candidates, write `simple-env-v2`,
+/// and return the compact candidate list (pure CPU + Fs, safe to run on `PoolTasks`).
+pub fn process_raw_index_response_for_env(
+    norm_name: str,
+    final_url: str,
+    content_type: str,
+    body: [u8],
+    env: PythonEnv,
+    cfg: IndexConfig,
+) -> Vec<DistCandidate> needs { std.sys.Fs } {
+    let target_norm = normalize_name(norm_name)
+    let raw = if response_looks_like_json(content_type, body) {
+        parse_simple_json(target_norm, final_url, body)
+    } else {
+        let html = bytes_to_utf8_lossy(body)
+        parse_simple_html(target_norm, final_url, html)
+    }
+
+    let py_ver = (try parse_version(env.version)).ok()
+    let tag_ranks = ensure_env_tag_ranks(env)
+    let best_wheel_idx: Map<str, (u64, u64, str)> = Map.new()
+    let best_sdist_idx: Map<str, u64> = Map.new()
+
+    for i in 0..raw.len() {
+        let c = raw[i]
+        if c.requires_python is .Some(rp) {
+            if py_ver is .Some(pv) {
+                if !rp.contains(pv, true) {
+                    continue
+                }
+            }
+        }
+        let vkey = c.version.canonical()
+        if c.is_wheel {
+            let wf_opt: Option<WheelFilename> = match c.wheel_info {
+                .Some(w) => .Some(w.clone())
+                .None => parse_wheel_filename(c.filename)
+            }
+            let .Some(wf) = wf_opt else { continue }
+            let .Some(rank) = wheel_rank_in_map(wf, tag_ranks) else { continue }
+            match best_wheel_idx.get_view(vkey) {
+                .Some(prev) => {
+                    let prev_rank = prev.1
+                    if rank < prev_rank {
+                        best_wheel_idx.insert(vkey, (i, rank, wf.build_tag.clone()))
+                    }
+                }
+                .None => {
+                    best_wheel_idx.insert(vkey, (i, rank, wf.build_tag.clone()))
+                }
+            }
+        } else {
+            if !best_sdist_idx.contains(vkey) {
+                best_sdist_idx.insert(vkey, i)
+            }
+        }
+    }
+
+    let keep_rank: Map<u64, (u64, str)> = Map.new()
+    let wvals = best_wheel_idx.values_view()
+    for i in 0..wvals.len() {
+        keep_rank.insert(wvals[i].0, (wvals[i].1, wvals[i].2.clone()))
+    }
+    let keep_sdist: Set<u64> = Set.new()
+    let svals = best_sdist_idx.values_view()
+    for i in 0..svals.len() {
+        let _ = keep_sdist.insert(svals[i])
+    }
+
+    let compact: Vec<DistCandidate> = Vec.with_capacity<DistCandidate>(keep_rank.len() + keep_sdist.len())
+    for i in 0..raw.len() {
+        if keep_rank.get_view(i) is .Some(info) {
+            let c = raw[i].clone()
+            c.cached_tag_rank = .Some(info.0)
+            c.cached_build_tag = info.1.clone()
+            compact.push(c)
+        } else if keep_sdist.contains(i) {
+            compact.push(raw[i].clone())
+        }
+    }
+    if !cfg.http.no_cache && !cfg.http.cache_dir.is_empty() {
+        let cache_key = env_index_cache_key(target_norm, env, cfg)
+        write_env_index_cache(cfg.http.cache_dir, cache_key, compact.view_of())
+    }
+    compact
+}
+
 /// Fast environment-scoped candidate fetch: caches only env-compatible candidates (best wheel + sdist
 /// per version) in `<cache_dir>/simple-env-v1/<key>.tsv`, shrinking megabytes of PyPI JSON to ~2 KB.
 pub fn fetch_package_candidates_for_env(
@@ -1010,7 +1097,7 @@ pub fn fetch_package_candidates_for_env(
     cfg: IndexConfig,
     require_hashes: bool,
 ) -> Vec<DistCandidate>
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, FastFetch, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, FastHttp, std.tasks.Tasks }
     fails { HttpError }
 {
     let target_norm = normalize_name(norm_name)
@@ -1034,6 +1121,7 @@ pub fn fetch_package_candidates_for_env(
 
     // Filter to env-compatible candidates (Requires-Python + wheel tag) and keep best wheel + sdist per version
     let py_ver = (try parse_version(env.version)).ok()
+    let tag_ranks = ensure_env_tag_ranks(env)
     let best_wheel_idx: Map<str, (u64, u64, str)> = Map.new()
     let best_sdist_idx: Map<str, u64> = Map.new()
 
@@ -1053,7 +1141,7 @@ pub fn fetch_package_candidates_for_env(
                 .None => parse_wheel_filename(c.filename)
             }
             let .Some(wf) = wf_opt else { continue }
-            let .Some(rank) = wheel_rank_in_map(wf, env.tag_ranks) else { continue }
+            let .Some(rank) = wheel_rank_in_map(wf, tag_ranks) else { continue }
             match best_wheel_idx.get_view(vkey) {
                 .Some(prev) => {
                     let prev_rank = prev.1
@@ -1151,7 +1239,7 @@ priv fn copy_http_options_for_metadata(opts: HttpOptions) -> HttpOptions needs {
     }
 }
 
-priv fn read_compact_meta_cache(cache_dir: str, url_key: str) -> Option<DistMetadata> needs { std.sys.Fs } {
+pub fn read_compact_meta_cache(cache_dir: str, url_key: str) -> Option<DistMetadata> needs { std.sys.Fs } {
     let key = sha256_hex(std.bytes.of_str(url_key).view_of())
     let path = std.path.join(std.path.join(cache_dir, "meta-v1"), "$key.txt")
     let text_opt = (try std.sys.Fs.read_text(path)).ok()
@@ -1159,7 +1247,7 @@ priv fn read_compact_meta_cache(cache_dir: str, url_key: str) -> Option<DistMeta
     .Some(parse_metadata_headers_only(text))
 }
 
-priv fn write_compact_meta_cache(cache_dir: str, url_key: str, meta: DistMetadata) needs { std.sys.Fs } {
+pub fn write_compact_meta_cache(cache_dir: str, url_key: str, meta: DistMetadata) needs { std.sys.Fs } {
     let dir = std.path.join(cache_dir, "meta-v1")
     let _ = try std.sys.Fs.make_dir_all(dir)
     let key = sha256_hex(std.bytes.of_str(url_key).view_of())
@@ -1198,7 +1286,7 @@ priv fn write_compact_meta_cache(cache_dir: str, url_key: str, meta: DistMetadat
 /// 1. PEP 658 `.metadata` fast path (cached on disk via `http_get`)
 /// 2. Fallback: download wheel to cache (or read local wheel) and extract `*.dist-info/METADATA`
 pub fn fetch_candidate_metadata(cand: DistCandidate, cfg: IndexConfig) -> Option<DistMetadata>
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, FastFetch, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, FastHttp, std.tasks.Tasks }
 {
     let meta_cache_key = strip_url_fragment(cand.url)
     let use_meta_cache = !cfg.http.no_cache && !cfg.http.cache_dir.is_empty()

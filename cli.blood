@@ -424,8 +424,7 @@ pub fn run_cli_local(argv: [str]) -> u8 needs {
 
 pub fn run_cli(argv: [str]) -> u8 needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
-    std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
-    std.sys.TlsRoots, http.HostLookup, http.Client, FastFetch, std.tasks.Tasks, FastClone
+    std.sys.Clock, FastHttp, std.tasks.Tasks, FastClone
 } fails { std.sys.IoError } {
     let (g, cmd, cmd_args, show_help, show_version) = parse_global_and_cmd(argv)
 
@@ -441,7 +440,7 @@ pub fn run_cli(argv: [str]) -> u8 needs {
     let venv_hint = std.sys.Env.var("VIRTUAL_ENV") ?? ""
     apply_env_and_config(mut g, cmd, venv_hint)
 
-    let env_res = try detect_python_env(g.python)
+    let env_res = try detect_python_env_opts(g.python, false)
     let env = match env_res {
         .Ok(e) => e
         .Err(ioe) => {

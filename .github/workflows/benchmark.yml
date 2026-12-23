@@ -34,10 +34,10 @@ jobs:
         with:
           python-version: "3.14"
 
-      - name: Install Clang and Blood
+      - name: Install Clang, libcurl headers and Blood
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q clang
+          sudo apt-get install -y -q clang libcurl4-openssl-dev
           curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
           sh install.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"

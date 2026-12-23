@@ -833,6 +833,265 @@ pub fn install_from_cached_meta(
     }
 }
 
+/// Unpack in-memory wheel bytes directly into `unpacked-v3/<key>/` (zero disk re-read!),
+/// parallelizing entry decompression + SHA-256 across CPU cores for large wheels (e.g. babel),
+/// and returning parsed `DistMetadata` so callers can populate `meta-v1` in the same pass!
+pub fn warm_unpacked_wheel_from_bytes(
+    raw: [u8],
+    wheel_path: str,
+    cache_dir: str
+) -> Option<DistMetadata> needs { std.sys.Fs, std.tasks.Tasks } {
+    if cache_dir.is_empty() {
+        return .None
+    }
+    let .Some(key) = wheel_unpacked_cache_key(wheel_path, cache_dir) else { return .None }
+    let u_dir = std.path.join(std.path.join(cache_dir, UNPACKED_CACHE_DIR), key)
+    let (pid, nonce) = std.sys.Fs.temp_seed(u_dir)
+    let stage = "$u_dir.tmp-$pid-$nonce"
+    let unpacked = try unpack_wheel_bytes_to_par(raw, wheel_path, stage, "pip")
+    match move unpacked {
+        .Ok(.Some((_, meta))) => {
+            let published = (try std.sys.Fs.rename(stage, u_dir)).is_ok()
+            if !published {
+                remove_tree_quiet(stage)
+            }
+            .Some(meta)
+        }
+        _ => {
+            remove_tree_quiet(stage)
+            .None
+        }
+    }
+}
+
+priv fn unpack_wheel_bytes_to_par(
+    raw: [u8],
+    wheel_path: str,
+    u_dir: str,
+    installer_name: str,
+) -> Option<(CachedWheelMeta, DistMetadata)> needs { std.sys.Fs, std.tasks.Tasks } fails { WheelError } {
+    let zopts = wheel_zip_options()
+    let archive = try {
+        zip.Archive.from_bytes_with(raw, zopts)?
+    } catch {
+        err => fail WheelError {
+            path: wheel_path.clone()
+            message: "invalid wheel ZIP archive: ${std.text.show(err)}"
+        }
+    }
+    let entries = archive.entries()
+
+    let dist_info_prefix = ""
+    let meta_idx: Option<u64> = .None
+    let wheel_idx: Option<u64> = .None
+    let ep_idx: Option<u64> = .None
+    let has_data = false
+
+    for i in 0..entries.len() {
+        let p = entries[i].path.clone()
+        if split_first_segment(p) is .Some((first, rest)) {
+            if first.ends_with(".dist-info") {
+                if dist_info_prefix.is_empty() { dist_info_prefix = first.clone() }
+                if rest == "METADATA" && meta_idx.is_none() { meta_idx = .Some(i) }
+                else if rest == "WHEEL" && wheel_idx.is_none() { wheel_idx = .Some(i) }
+                else if rest == "entry_points.txt" && ep_idx.is_none() { ep_idx = .Some(i) }
+            } else if first.ends_with(".data") {
+                has_data = true
+            }
+        }
+    }
+
+    if has_data {
+        return .None
+    }
+
+    let .Some(mi) = meta_idx else { return .None }
+    let .Some(wi) = wheel_idx else { return .None }
+    let meta = parse_metadata_headers_only(decode_entry_text(archive, mi, wheel_path, zopts)?)
+    let wmeta = parse_wheel_meta(decode_entry_text(archive, wi, wheel_path, zopts)?)
+
+    let root_dir = std.path.join(u_dir, "root")
+    let dist_info_dir = std.path.join(root_dir, dist_info_prefix)
+    let created_dirs: Set<str> = Set.new()
+    ensure_dir(root_dir, mut created_dirs)?
+    ensure_dir(dist_info_dir, mut created_dirs)?
+
+    let tops: Vec<str> = []
+    let seen_tops: Set<str> = Set.new()
+    let py_rels: Vec<str> = []
+    let file_jobs: Vec<(u64, str, str, bool)> = []
+
+    for i in 0..entries.len() {
+        let p = entries[i].path.clone()
+        let vmb = entries[i].version_made_by
+        let ext_attrs = entries[i].external_attrs
+        if p.ends_with("/") { continue }
+        if !is_safe_archive_path(p) {
+            fail WheelError { path: wheel_path.clone(), message: "unsafe archive entry path '$p'" }
+        }
+        if split_first_segment(p) is .Some((first, rest)) {
+            if first == dist_info_prefix {
+                if rest == "RECORD" || rest == "RECORD.jws" || rest == "RECORD.p7s" || rest == "INSTALLER" {
+                    continue
+                }
+            }
+            if !seen_tops.contains(first) {
+                let _ = seen_tops.insert(first.clone())
+                tops.push(first)
+            }
+        } else {
+            if !seen_tops.contains(p) {
+                let _ = seen_tops.insert(p.clone())
+                tops.push(p.clone())
+            }
+        }
+
+        let dest_path = std.path.join(root_dir, p)
+        if (try std.path.parent(dest_path)).ok() is .Some(parent) {
+            ensure_dir(parent, mut created_dirs)?
+        }
+        if p.ends_with(".py") {
+            py_rels.push(p.clone())
+        }
+        let is_exec = entry_has_unix_exec_bit(vmb, ext_attrs)
+        file_jobs.push((i, p, dest_path, is_exec))
+    }
+
+    let records: Vec<RecordEntry> = Vec.with_capacity<RecordEntry>(file_jobs.len() + 2)
+    if file_jobs.len() >= 128 {
+        // Fan out large wheels (e.g. babel 1,000+ locale files, pygments, sphinx) across CPU cores!
+        let chunk_sz: u64 = 48u64
+        let ranges: Vec<(u64, u64)> = []
+        let start: u64 = 0
+        while start < file_jobs.len() {
+            let end = std.num.min<u64>(start + chunk_sz, file_jobs.len())
+            ranges.push((start, end))
+            start = end
+        }
+        let chunk_results = std.tasks.par_map_dynamic<(u64, u64), Result<Vec<RecordEntry>, WheelError>>(ranges.view_of(), 1u64) { rng =>
+            let local_arch_res: Result<zip.Archive, WheelError> = try {
+                let a = zip.Archive.from_bytes_with(raw, zopts)?
+                Result.Ok(a)
+            } catch {
+                err => Result.Err(WheelError { path: wheel_path.clone(), message: "invalid wheel ZIP archive: ${std.text.show(err)}" })
+            }
+            match move local_arch_res {
+                .Err(e) => Result.Err(e)
+                .Ok(local_arch) => {
+                    let scratch = zip.DecodeScratch.new()
+                    let buf: Vec<u8> = []
+                    let local_recs: Vec<RecordEntry> = Vec.with_capacity<RecordEntry>(rng.1 - rng.0)
+                    let failed_err: Option<WheelError> = .None
+                    for k in rng.0..rng.1 {
+                        let idx = file_jobs[k].0
+                        let rel_p = file_jobs[k].1.clone()
+                        let dest_path = file_jobs[k].2.clone()
+                        let is_exec = file_jobs[k].3
+                        buf.clear()
+                        let inf = try local_arch.bytes_at_into(idx, zopts, mut scratch, mut buf)
+                        if inf is .Err(err) {
+                            failed_err = .Some(WheelError { path: wheel_path.clone(), message: "failed to extract '$rel_p': ${std.text.show(err)}" })
+                            break
+                        }
+                        let wr = try write_file_checked(dest_path, buf.view_of(), is_exec)
+                        if wr is .Err(e) {
+                            failed_err = .Some(e)
+                            break
+                        }
+                        local_recs.push(make_record_entry(rel_p, buf.view_of()))
+                    }
+                    match move failed_err {
+                        .Some(e) => Result.Err(e)
+                        .None => Result.Ok(local_recs)
+                    }
+                }
+            }
+        }
+        for cr in move chunk_results {
+            match move cr {
+                .Ok(chunk_recs) => {
+                    for rec in move chunk_recs {
+                        records.push(rec)
+                    }
+                }
+                .Err(e) => fail e
+            }
+        }
+    } else {
+        let scratch = zip.DecodeScratch.new()
+        let buf: Vec<u8> = []
+        for k in 0..file_jobs.len() {
+            let idx = file_jobs[k].0
+            let rel_p = file_jobs[k].1.clone()
+            let dest_path = file_jobs[k].2.clone()
+            let is_exec = file_jobs[k].3
+            buf.clear()
+            try {
+                let _ = archive.bytes_at_into(idx, zopts, mut scratch, mut buf)?
+            } catch {
+                err => fail WheelError { path: wheel_path.clone(), message: "failed to extract '$rel_p': ${std.text.show(err)}" }
+            }
+            write_file_checked(dest_path, buf.view_of(), is_exec)?
+            records.push(make_record_entry(rel_p, buf.view_of()))
+        }
+    }
+
+    let installer_path = std.path.join(dist_info_dir, "INSTALLER")
+    let installer_bytes = std.bytes.of_str("$installer_name\n")
+    write_file_checked(installer_path, installer_bytes.view_of(), false)?
+    records.push(make_record_entry("$dist_info_prefix/INSTALLER", installer_bytes.view_of()))
+
+    let record_base_text = format_record(records.view_of())
+    write_file_checked(std.path.join(dist_info_dir, "RECORD"), std.bytes.of_str(record_base_text).view_of(), false)?
+
+    if py_rels.len() > 0 {
+        let py_buf = std.bytes.Bytes.new()
+        for pr in py_rels {
+            py_buf.push_str(pr)
+            py_buf.push_byte('\n')
+        }
+        write_file_checked(std.path.join(u_dir, "py_files.txt"), py_buf.view_of(), false)?
+    }
+
+    let eps: Vec<(str, str, str)> = []
+    if ep_idx is .Some(ei) {
+        let ep_text = decode_entry_text(archive, ei, wheel_path, zopts)?
+        for ep in parse_entry_points(ep_text) {
+            if (ep.group == "console_scripts" || ep.group == "gui_scripts") && !ep.name.is_empty() {
+                if parse_entry_point_value(ep.value) is .Some((mod_name, attr_name)) {
+                    eps.push((ep.name.clone(), mod_name, attr_name))
+                }
+            }
+        }
+    }
+
+    let m_buf = std.bytes.Bytes.new()
+    m_buf.push_str("name\t${meta.name}\n")
+    m_buf.push_str("version\t${meta.version}\n")
+    m_buf.push_str("dist_info\t$dist_info_prefix\n")
+    m_buf.push_str(if wmeta.root_is_purelib { "pure\t1\n" } else { "pure\t0\n" })
+    m_buf.push_str("data\t0\n")
+    for t in tops {
+        m_buf.push_str("top\t$t\n")
+    }
+    for ep in eps {
+        m_buf.push_str("ep\t${ep.0}\t${ep.1}\t${ep.2}\n")
+    }
+    write_file_checked(std.path.join(u_dir, "meta.tsv"), m_buf.view_of(), false)?
+
+    let cmeta = CachedWheelMeta {
+        name: meta.name.clone()
+        version: meta.version.clone()
+        dist_info: dist_info_prefix
+        root_is_purelib: wmeta.root_is_purelib
+        has_data: false
+        tops
+        eps
+        u_dir: u_dir.clone()
+    }
+    .Some((cmeta, meta))
+}
+
 /// Unpack `wheel_path` into the cache unless it is there already. Failures surface at install time.
 pub fn warm_unpacked_wheel(wheel_path: str, cache_dir: str) needs { std.sys.Fs } {
     if load_cached_wheel_meta(wheel_path, cache_dir).is_some() {

@@ -8,10 +8,8 @@ pub fn main() -> u8 {
                 if std.os.target() is .MacOs {
                     provide {
                         std.tasks.PoolTasks,
-                        http.DnsLookup,
-                        SystemRootsOnce,
-                        http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_per_host: PREFETCH_WIDTH }),
-                        FastFetch.Off,
+                        CurlNative,
+                        FastHttp.Libcurl,
                         DarwinClone,
                         FastClone.Darwin
                     } {
@@ -20,10 +18,8 @@ pub fn main() -> u8 {
                 } else {
                     provide {
                         std.tasks.PoolTasks,
-                        http.DnsLookup,
-                        SystemRootsOnce,
-                        http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true, max_idle_per_host: PREFETCH_WIDTH }),
-                        FastFetch.Off,
+                        CurlNative,
+                        FastHttp.Libcurl,
                         FastClone.None
                     } {
                         run_cli(args.view_of())?
