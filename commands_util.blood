@@ -450,7 +450,7 @@ pub fn cmd_cache(args: [str], g: GlobalOpts) -> u8 needs { std.sys.Fs, std.sys.E
 
         let matched: Vec<UtilCachedFile> = []
         for f in wheels {
-            if util_wheel_matches_pattern(pattern, f.name) {
+            if util_wheel_matches_pattern(pattern, cached_wheel_filename(f.name)) {
                 matched.push(f.clone())
             }
         }
@@ -466,7 +466,7 @@ pub fn cmd_cache(args: [str], g: GlobalOpts) -> u8 needs { std.sys.Fs, std.sys.E
             } else {
                 write_out_str("Cache contents:\n\n")?
                 for f in matched {
-                    write_out_str(" - ${f.name} (${util_format_cache_size(f.size)})\n")?
+                    write_out_str(" - ${cached_wheel_filename(f.name)} (${util_format_cache_size(f.size)})\n")?
                 }
             }
         }
@@ -484,9 +484,14 @@ pub fn cmd_cache(args: [str], g: GlobalOpts) -> u8 needs { std.sys.Fs, std.sys.E
 
         let removed: u64 = 0
         for f in wheels {
-            if util_wheel_matches_pattern(pattern, f.name) {
+            if util_wheel_matches_pattern(pattern, cached_wheel_filename(f.name)) {
                 if (try std.sys.Fs.remove(f.path)).is_ok() {
                     removed += 1
+                }
+                if f.name.len() > 64 {
+                    let head: view str = f.name[0..64]
+                    let key = head.to_owned()
+                    remove_tree_quiet(std.path.join(std.path.join(cache_dir, UNPACKED_CACHE_DIR), key))
                 }
             }
         }
@@ -519,6 +524,10 @@ pub fn cmd_cache(args: [str], g: GlobalOpts) -> u8 needs { std.sys.Fs, std.sys.E
         let _ = try std.sys.Fs.remove_tree(http_v2_dir)
         let _ = try std.sys.Fs.remove_tree(http_legacy_dir)
         let _ = try std.sys.Fs.remove_tree(wheels_dir)
+        // Derived caches, including those left by earlier bpip versions
+        for dir in [UNPACKED_CACHE_DIR, "unpacked-v2", "unpacked-v1", "simple-env-v2", "simple-env-v1", "meta-v1"] {
+            remove_tree_quiet(std.path.join(cache_dir, dir))
+        }
 
         write_out_str("Files removed: $total\n")?
         return 0

@@ -1958,7 +1958,7 @@ pub fn cmd_wheel(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
         let got = obtain_wheel_for_package(pkg, pkg_hashes.view_of(), opts.wheel_dir, eff_env, opts, http_opts, silent)?
         let .Some((whl_path, was_built)) = got else { return 1 }
 
-        let fname = path_basename(whl_path)
+        let fname = cached_wheel_filename(path_basename(whl_path))
         let dst_path = std.path.join(opts.wheel_dir, fname)
         if std.path.normalize(whl_path) != std.path.normalize(dst_path) {
             copy_file_bytes(whl_path, dst_path)?

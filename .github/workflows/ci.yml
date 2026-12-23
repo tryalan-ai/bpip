@@ -37,6 +37,9 @@ jobs:
       - name: Verify Blood toolchain
         run: blood --version
 
+      - name: Fetch dependencies
+        run: blood pkg fetch
+
       - name: Typecheck & ownership check
         run: blood check
 

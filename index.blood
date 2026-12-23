@@ -840,8 +840,11 @@ priv fn next_tab_span(text: str, start: u64, end: u64) -> (u64, u64) {
     (i, next)
 }
 
-priv fn read_env_index_cache(cache_dir: str, key: str, target_norm: str) -> Option<Vec<DistCandidate>> needs { std.sys.Fs } {
+priv fn read_env_index_cache(cache_dir: str, key: str, target_norm: str) -> Option<Vec<DistCandidate>> needs { std.sys.Fs, std.sys.Clock } {
     let path = std.path.join(std.path.join(cache_dir, "simple-env-v2"), "$key.tsv")
+    if !index_cache_is_fresh(path) {
+        return .None
+    }
     let text_opt = (try std.sys.Fs.read_text(path)).ok()
     let .Some(text) = text_opt else { return .None }
     let out: Vec<DistCandidate> = []
@@ -975,7 +978,7 @@ priv fn write_env_index_cache(cache_dir: str, key: str, cands: [DistCandidate]) 
         out.push_str(c.cached_build_tag)
         out.push_byte('\n')
     }
-    let _ = try write_bytes_fast(path, out.view_of())
+    let _ = try write_cache_file(path, out.view_of())
 }
 
 /// Pure-Fs cache-only read of `<cache_dir>/simple-env-v1/<key>.tsv` (shareable across `par_map` worker threads!).
@@ -984,7 +987,7 @@ pub fn try_read_env_index_cache(
     env: PythonEnv,
     cfg: IndexConfig,
     require_hashes: bool,
-) -> Option<Vec<DistCandidate>> needs { std.sys.Fs } {
+) -> Option<Vec<DistCandidate>> needs { std.sys.Fs, std.sys.Clock } {
     if cfg.http.no_cache || cfg.http.cache_dir.is_empty() || cfg.find_links.len() > 0 || cfg.no_index || require_hashes {
         return .None
     }
@@ -1181,7 +1184,7 @@ priv fn write_compact_meta_cache(cache_dir: str, url_key: str, meta: DistMetadat
         out.push_str(rd)
         out.push_byte('\n')
     }
-    let _ = try write_bytes_fast(path, out.view_of())
+    let _ = try write_cache_file(path, out.view_of())
 }
 
 /// Fetch package core metadata for a candidate:

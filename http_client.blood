@@ -89,9 +89,12 @@ priv fn http_cache_key(url: str, accept: str) -> str {
     sha256_str(raw)
 }
 
-priv fn read_http_cache(cache_dir: str, url: str, accept: str) -> Option<HttpResult> needs { std.sys.Fs } {
+priv fn read_http_cache(cache_dir: str, url: str, accept: str) -> Option<HttpResult> needs { std.sys.Fs, std.sys.Clock } {
     let key = http_cache_key(url, accept)
     let path = std.path.join(std.path.join(cache_dir, "http-v2"), key)
+    if accept.contains("html") && !index_cache_is_fresh(path) {
+        return .None
+    }
     let data = (try std.sys.Fs.read(path)).ok()
     let .Some(bytes) = data else { return .None }
     let view_bs: [u8] = bytes.view_of()
@@ -144,12 +147,29 @@ priv fn read_http_cache(cache_dir: str, url: str, accept: str) -> Option<HttpRes
     })
 }
 
-pub fn write_bytes_fast(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(path, .Truncate)?
-    defer std.sys.Fs.close_quiet(move fd)
-    if data.len() > 0 {
-        std.sys.Fs.write_all(fd, data)?
+/// Write beside `path` and rename into place: an interrupted or concurrent run never leaves a
+/// partial cache file, which later runs would trust.
+pub fn write_cache_file(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(path)
+    let tmp = "$path.tmp-$pid-$nonce"
+    errdefer { std.sys.Fs.remove(tmp) ?? () }
+    {
+        let fd = std.sys.Fs.open(tmp, .Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        if data.len() > 0 {
+            std.sys.Fs.write_all(fd, data)?
+        }
     }
+    std.sys.Fs.rename(tmp, path)?
+}
+
+/// Index and find-links pages change as releases are published, so they are reused for as long as
+/// PyPI itself allows (`max-age=600`). Every other cached URL (`.metadata` files) is immutable.
+priv const INDEX_CACHE_TTL_NS: i64 = 600_000_000_000i64
+
+pub fn index_cache_is_fresh(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let age = std.sys.Clock.wall().ns - stat_mtime_ns(path)
+    age >= 0 && age <= INDEX_CACHE_TTL_NS
 }
 
 priv fn write_http_cache(cache_dir: str, url: str, accept: str, res: HttpResult) needs { std.sys.Fs } {
@@ -167,7 +187,7 @@ priv fn write_http_cache(cache_dir: str, url: str, accept: str, res: HttpResult)
     buf.push_str(fu)
     buf.push_byte('\n')
     buf.push_bytes(res.body.view_of())
-    let _ = try write_bytes_fast(path, buf.view_of())
+    let _ = try write_cache_file(path, buf.view_of())
 }
 
 priv fn url_matches_trusted_host(url: str, trusted_hosts: [str]) -> bool {
@@ -627,15 +647,17 @@ pub fn download_to_cache_fast(
     }
     let cache_path = std.path.join(target_dir, "$url_hash-$fname")
 
-    // Instant warm cache check (0-byte read unless user explicitly supplied --hash)
+    // Warm hit: nothing is read once the wheel is unpacked, because it passed its index hash first.
+    // Until then, or with an explicit --hash, the cached bytes are checked and replaced if damaged.
     if !opts.no_cache {
         let exists = (try std.sys.Fs.exists(cache_path)).ok() ?? false
         if exists {
-            if required_hashes.len() == 0 {
+            if required_hashes.len() == 0 && (index_hashes.len() == 0 || load_cached_wheel_meta(cache_path, opts.cache_dir).is_some()) {
                 return cache_path
             }
+            let check = if required_hashes.len() > 0 { required_hashes } else { index_hashes }
             if (try std.sys.Fs.read(cache_path)).ok() is .Some(cached_bytes) {
-                let verified = try verify_download_hashes(url, cached_bytes.view_of(), frag_hash, required_hashes)
+                let verified = try verify_download_hashes(url, cached_bytes.view_of(), frag_hash, check)
                 if verified.is_ok() {
                     return cache_path
                 }
@@ -671,7 +693,7 @@ pub fn download_to_cache_fast(
 
     try {
         std.sys.Fs.make_dir_all(target_dir)?
-        write_bytes_fast(cache_path, res.body.view_of())?
+        write_cache_file(cache_path, res.body.view_of())?
     } catch {
         io_err => fail HttpError {
             url: url.clone()

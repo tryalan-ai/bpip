@@ -1,0 +1,213 @@
+namespace bpip
+
+// Install, cache and index regression tests on a real temporary directory.
+
+priv fn put_file(mut archive: zip.Archive, path: str, text: str) {
+    let bytes = std.bytes.of_str(text)
+    assert (try archive.put(path, bytes.view_of(), .Deflated)).is_ok()
+}
+
+/// A pure-Python wheel holding `files` plus valid dist-info.
+priv fn build_wheel(name: str, files: [(str, str)]) -> Vec<u8> {
+    let archive = zip.Archive.new()
+    for i in 0..files.len() {
+        put_file(mut archive, files[i].0, files[i].1)
+    }
+    put_file(mut archive, "$name-1.0.dist-info/METADATA", "Metadata-Version: 2.1\nName: $name\nVersion: 1.0\n")
+    put_file(mut archive, "$name-1.0.dist-info/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
+    put_file(mut archive, "$name-1.0.dist-info/entry_points.txt", "[console_scripts]\n$name-cli = $name:main\n")
+    archive.to_bytes()
+}
+
+priv fn write_cached_wheel(cache: str, name: str, files: [(str, str)]) -> str needs { std.sys.Fs } {
+    let dir = std.path.join(cache, "wheels")
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let path = std.path.join(dir, "$name-1.0-py3-none-any.whl")
+    assert (try std.sys.Fs.write(path, build_wheel(name, files))).is_ok()
+    path
+}
+
+priv fn text_at(root: str, rel: str) -> str needs { std.sys.Fs } {
+    (try std.sys.Fs.read_text(std.path.join(root, rel))).ok() ?? "<missing>"
+}
+
+priv fn install_to(wheel: str, target: str, cache: str) -> bool needs { std.sys.Fs, FastClone } {
+    let _ = try std.sys.Fs.make_dir_all(target)
+    let env = PythonEnv {
+        executable: "/usr/bin/python3"
+        version: "3.14.0"
+        version_short: ""
+        prefix: ""
+        base_prefix: ""
+        is_venv: false
+        purelib: ""
+        platlib: ""
+        scripts: ""
+        headers: ""
+        data: ""
+        user_site: ""
+        user_scripts: ""
+        site_dirs: []
+        marker_env: macos_arm64_env()
+        supported_tags: []
+        tag_ranks: Map.new()
+        externally_managed: false
+        default_encoding: ""
+        sys_version_full: ""
+    }
+    (try install_wheel_cached(wheel, env, WheelInstallOptions { target_dir: .Some(target.clone()), cache_dir: cache.clone() })).is_ok()
+}
+
+test "cached and direct installs write the same files" {
+    provide { std.sys.Host, DarwinClone, FastClone.Darwin } {
+        let tmp = std.r#test.TempDir.with_prefix("bpip-install")?
+        let root = tmp.path()
+        let files: Vec<(str, str)> = []
+        for i in 0..70 {
+            files.push(("pkg/m$i.py", "value = $i\n"))
+        }
+        let cache = std.path.join(root, "cache")
+        let wheel = write_cached_wheel(cache, "pkg", files.view_of())
+        let direct = std.path.join(root, "direct")
+        let first = std.path.join(root, "first")
+        let again = std.path.join(root, "again")
+        assert install_to(wheel, direct, "")
+        assert install_to(wheel, first, cache)
+        assert install_to(wheel, again, cache)
+        let record = text_at(direct, "pkg-1.0.dist-info/RECORD")
+        assert parse_record(record).len() == 77
+        for dir in [first, again] {
+            let got = text_at(dir, "pkg-1.0.dist-info/RECORD").lines()
+            let want = record.lines()
+            sort_strs(mut got)
+            sort_strs(mut want)
+            assert got == want
+            assert text_at(dir, "pkg/m69.py") == "value = 69\n"
+            assert text_at(dir, "bin/pkg-cli") == text_at(direct, "bin/pkg-cli")
+        }
+        std.r#test.TempDir.close(move tmp)?
+    }
+}
+
+test "cached installs merge namespace packages, replace files and leave the cache untouched" {
+    provide { std.sys.Host, DarwinClone, FastClone.Darwin } {
+        let tmp = std.r#test.TempDir.with_prefix("bpip-merge")?
+        let cache = std.path.join(tmp.path(), "cache")
+        let site = std.path.join(tmp.path(), "site")
+        let a = write_cached_wheel(cache, "nsa", [("ns/a.py", "a"), ("ns/shared.py", "from a")])
+        let b = write_cached_wheel(cache, "nsb", [("ns/b.py", "b"), ("ns/shared.py", "from b")])
+        assert install_to(a, site, cache)
+        assert install_to(b, site, cache)
+        assert text_at(site, "ns/a.py") == "a"
+        assert text_at(site, "ns/b.py") == "b"
+        assert text_at(site, "ns/shared.py") == "from b"
+
+        assert (try std.sys.Fs.write(std.path.join(site, "ns/a.py"), std.bytes.of_str("edited"))).is_ok()
+        assert install_to(a, site, cache)
+        assert text_at(site, "ns/a.py") == "a"
+        std.r#test.TempDir.close(move tmp)?
+    }
+}
+
+test "wheels with a .data directory install through extraction" {
+    provide { std.sys.Host, DarwinClone, FastClone.Darwin } {
+        let tmp = std.r#test.TempDir.with_prefix("bpip-data")?
+        let cache = std.path.join(tmp.path(), "cache")
+        let site = std.path.join(tmp.path(), "site")
+        let wheel = write_cached_wheel(cache, "dat", [("dat.py", "x"), ("dat-1.0.data/scripts/tool", "#!python\nprint(1)\n")])
+        assert install_to(wheel, site, cache)
+        assert text_at(site, "bin/tool") == "#!/usr/bin/python3\nprint(1)\n"
+        assert load_cached_wheel_meta(wheel, cache).is_none()
+        std.r#test.TempDir.close(move tmp)?
+    }
+}
+
+test "wheels with paths outside the target are refused" {
+    provide { std.sys.Host, DarwinClone, FastClone.Darwin } {
+        let tmp = std.r#test.TempDir.with_prefix("bpip-unsafe")?
+        let cache = std.path.join(tmp.path(), "cache")
+        let dir = std.path.join(cache, "wheels")
+        assert (try std.sys.Fs.make_dir_all(dir)).is_ok()
+        let bytes = build_wheel("evil", [("ok/abc.py", "x")])
+        // Same-length rename of the member in both ZIP headers.
+        let want = std.bytes.of_str("ok/abc.py")
+        let bad = std.bytes.of_str("../abc.py")
+        let i: u64 = 0
+        while i + want.len() <= bytes.len() {
+            let hit = true
+            for j in 0..want.len() {
+                if bytes[i + j] != want[j] { hit = false }
+            }
+            if hit {
+                for j in 0..want.len() { bytes[i + j] = bad[j] }
+            }
+            i += 1
+        }
+        let wheel = std.path.join(dir, "evil-1.0-py3-none-any.whl")
+        assert (try std.sys.Fs.write(wheel, bytes)).is_ok()
+        assert !install_to(wheel, std.path.join(tmp.path(), "site"), cache)
+        assert text_at(tmp.path(), "abc.py") == "<missing>"
+        std.r#test.TempDir.close(move tmp)?
+    }
+}
+
+test "index pages expire but published metadata does not" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bpip-http")?
+        let res = HttpResult { status: 200u16, content_type: "text/plain", body: std.bytes.of_str("hi"), final_url: "https://x/y" }
+        write_http_cache(tmp.path(), "https://x/y", SIMPLE_API_ACCEPT, res)
+        write_http_cache(tmp.path(), "https://x/y", "text/plain, */*", res)
+        assert read_http_cache(tmp.path(), "https://x/y", SIMPLE_API_ACCEPT).is_some()
+        // A clock stuck at the epoch puts the entry outside its freshness window.
+        provide { std.sys.Clock.Fixed } {
+            assert read_http_cache(tmp.path(), "https://x/y", SIMPLE_API_ACCEPT).is_none()
+            assert read_http_cache(tmp.path(), "https://x/y", "text/plain, */*").is_some()
+        }
+        std.r#test.TempDir.close(move tmp)?
+    }
+}
+
+test "pep691 JSON files, yanks, metadata flags and malformed input" {
+    let body = """
+{"meta":{"api-version":"1.1"},"files":[
+ {"filename":"demo-1.0-py3-none-any.whl","url":"https://f/demo-1.0-py3-none-any.whl","hashes":{"SHA256":"ABCD"},"requires-python":">=3.8","core-metadata":{"sha256":"x"},"yanked":false},
+ {"filename":"demo-1.1.tar.gz","url":"../demo-1.1.tar.gz","hashes":{},"requires-python":null,"yanked":"broken"},
+ {"filename":"demo-1.2-py3-none-any.whl","url":"https://f/demo-1.2-py3-none-any.whl","data-dist-info-metadata":true,"core-metadata":false},
+ {"filename":"other-1.0-py3-none-any.whl","url":"https://f/other-1.0-py3-none-any.whl"},
+ {"filename":"notes.txt","url":"https://f/notes.txt"}, 7
+],"name":"demo"}
+"""
+    let bytes = std.bytes.of_str(body)
+    let cands = parse_simple_json("Demo", "https://idx/simple/demo/", bytes.view_of())
+    assert cands.len() == 3
+    assert cands[0].hashes[0].0 == "sha256" && cands[0].hashes[0].1 == "abcd"
+    assert cands[0].requires_python.is_some() && !cands[0].yanked
+    assert (cands[0].metadata_url ?? "") == "https://f/demo-1.0-py3-none-any.whl.metadata"
+    assert cands[1].yanked && cands[1].yanked_reason == "broken"
+    assert cands[1].url == "https://idx/simple/demo-1.1.tar.gz"
+    assert !cands[2].has_core_metadata
+    let broken = std.bytes.of_str("{\"files\":[{\"url\":")
+    assert parse_simple_json("demo", "", broken.view_of()).len() == 0
+}
+
+test "a rebuilt local wheel of the same size installs its new contents" {
+    provide { std.sys.Host, DarwinClone, FastClone.Darwin } {
+        let tmp = std.r#test.TempDir.with_prefix("bpip-rebuilt")?
+        let cache = std.path.join(tmp.path(), "cache")
+        let site = std.path.join(tmp.path(), "site")
+        let wheel = std.path.join(tmp.path(), "loc-1.0-py3-none-any.whl")
+        assert (try std.sys.Fs.write(wheel, build_wheel("loc", [("loc.py", "v = 1")]))).is_ok()
+        assert install_to(wheel, site, cache)
+        assert (try std.sys.Fs.remove(wheel)).is_ok()
+        assert (try std.sys.Fs.write(wheel, build_wheel("loc", [("loc.py", "v = 2")]))).is_ok()
+        assert install_to(wheel, site, cache)
+        assert text_at(site, "loc.py") == "v = 2"
+        std.r#test.TempDir.close(move tmp)?
+    }
+}
+
+test "cached wheel names drop the URL hash" {
+    let h = "8bd5eb8b7376fc57b0d3edf8e3f09ab08e6fb6cf2b5d027791b8e79e4d9dd1fd"
+    assert cached_wheel_filename("$h-six-1.17.0-py2.py3-none-any.whl") == "six-1.17.0-py2.py3-none-any.whl"
+    assert cached_wheel_filename("six-1.17.0-py2.py3-none-any.whl") == "six-1.17.0-py2.py3-none-any.whl"
+}

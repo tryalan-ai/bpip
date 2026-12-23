@@ -670,6 +670,24 @@ priv fn parse_cached_wheel_meta(text: str, u_dir: str) -> Option<CachedWheelMeta
 
 /// Fast-path cache key: avoids `stat(2)` on cached wheels in `<cache_dir>/wheels/<sha256>-<name>`
 /// (already content-addressed by URL hash) and falls back to `stat` for arbitrary local wheel paths.
+/// `v3`: entries are published whole by rename; `v2` could hold trees raced by two processes.
+pub const UNPACKED_CACHE_DIR: str = "unpacked-v3"
+
+/// Cached wheels are stored as `<sha256 of URL>-<filename>`; answer the plain wheel filename.
+pub fn cached_wheel_filename(name: str) -> str {
+    if name.len() > 65 && name.byte(64) == '-' && name.ends_with(".whl") {
+        for i in 0..64 {
+            let b = name.byte(i)
+            if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') {
+                return name.clone()
+            }
+        }
+        let rest: view str = name[65..name.len()]
+        return rest.to_owned()
+    }
+    name.clone()
+}
+
 priv fn wheel_unpacked_cache_key(wheel_path: str, cache_dir: str) -> Option<str> needs { std.sys.Fs } {
     let wheels_prefix = std.path.join(cache_dir, "wheels")
     if wheel_path.starts_with("$wheels_prefix/") {
@@ -681,7 +699,8 @@ priv fn wheel_unpacked_cache_key(wheel_path: str, cache_dir: str) -> Option<str>
     }
     let st = (try std.sys.Fs.stat(wheel_path)).ok()
     let .Some(s) = st else { return .None }
-    let key_src = "$wheel_path\0${s.len}"
+    // A rebuilt local wheel often keeps its path and even its size.
+    let key_src = "$wheel_path\0${s.len}\0${s.modified.ns}\0${s.inode}"
     .Some(sha256_hex(std.bytes.of_str(key_src).view_of()))
 }
 
@@ -706,7 +725,7 @@ pub fn load_cached_wheel_meta(wheel_path: str, cache_dir: str) -> Option<CachedW
         return .None
     }
     let .Some(wkey) = wheel_unpacked_cache_key(wheel_path, cache_dir) else { return .None }
-    let u_dir = std.path.join(std.path.join(cache_dir, "unpacked-v2"), wkey)
+    let u_dir = std.path.join(std.path.join(cache_dir, UNPACKED_CACHE_DIR), wkey)
     let meta_path = std.path.join(u_dir, "meta.tsv")
     let text_opt = (try std.sys.Fs.read_text(meta_path)).ok()
     let .Some(text) = text_opt else { return .None }
@@ -796,7 +815,33 @@ pub fn install_from_cached_meta(
     }
 }
 
+/// Unpack a wheel into a private staging directory, then rename it to `u_dir`, so concurrent
+/// processes never clone a half-written tree.
 priv fn populate_unpacked_wheel_cache(
+    wheel_path: str,
+    u_dir: str,
+    installer_name: str,
+) -> Option<CachedWheelMeta> needs { std.sys.Fs } fails { WheelError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(u_dir)
+    let stage = "$u_dir.tmp-$pid-$nonce"
+    errdefer remove_tree_quiet(stage)
+    let staged = unpack_wheel_to(wheel_path, stage, installer_name)?
+    let .Some(cmeta) = staged else {
+        remove_tree_quiet(stage)
+        return .None
+    }
+    let published = (try std.sys.Fs.rename(stage, u_dir)).is_ok()
+    if !published {
+        // Another process got there first; otherwise fall back to a direct install.
+        remove_tree_quiet(stage)
+        let .Some(text) = (try std.sys.Fs.read_text(std.path.join(u_dir, "meta.tsv"))).ok() else { return .None }
+        return parse_cached_wheel_meta(text, u_dir)
+    }
+    cmeta.u_dir = u_dir.clone()
+    .Some(cmeta)
+}
+
+priv fn unpack_wheel_to(
     wheel_path: str,
     u_dir: str,
     installer_name: str,
@@ -926,7 +971,6 @@ priv fn populate_unpacked_wheel_cache(
         }
     }
 
-    // Write meta.tsv atomically via rename so partial unpacks are never treated as cache hits
     let m_buf = std.bytes.Bytes.new()
     m_buf.push_str("name\t${meta.name}\n")
     m_buf.push_str("version\t${meta.version}\n")
@@ -939,10 +983,7 @@ priv fn populate_unpacked_wheel_cache(
     for ep in eps {
         m_buf.push_str("ep\t${ep.0}\t${ep.1}\t${ep.2}\n")
     }
-    let meta_tmp = std.path.join(u_dir, "meta.tsv.tmp")
-    let meta_final = std.path.join(u_dir, "meta.tsv")
-    write_file_checked(meta_tmp, m_buf.view_of(), false)?
-    let _ = try std.sys.Fs.rename(meta_tmp, meta_final)
+    write_file_checked(std.path.join(u_dir, "meta.tsv"), m_buf.view_of(), false)?
 
     .Some(CachedWheelMeta {
         name: meta.name
@@ -957,7 +998,7 @@ priv fn populate_unpacked_wheel_cache(
 }
 
 /// Ultra-fast cached wheel installation:
-/// - Unpacks each `.whl` once into `<cache_dir>/unpacked-v2/<key>/`
+/// - Unpacks each `.whl` once into `<cache_dir>/unpacked-v3/<key>/`
 /// - On warm hit, clones entire top-level directories via single-syscall APFS `clonefile(2)`
 ///   with zero ZIP decoding and zero SHA-256 recomputation of wheel files!
 pub fn install_wheel_cached(
@@ -971,7 +1012,7 @@ pub fn install_wheel_cached(
     let .Some(wkey) = wheel_unpacked_cache_key(wheel_path, opts.cache_dir) else {
         return install_wheel(wheel_path, env, opts)?
     }
-    let u_dir = std.path.join(std.path.join(opts.cache_dir, "unpacked-v2"), wkey)
+    let u_dir = std.path.join(std.path.join(opts.cache_dir, UNPACKED_CACHE_DIR), wkey)
     let meta_path = std.path.join(u_dir, "meta.tsv")
 
     let cached_meta_opt: Option<CachedWheelMeta> = match (try std.sys.Fs.read_text(meta_path)).ok() {
