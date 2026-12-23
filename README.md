@@ -84,6 +84,8 @@ The table above has every package already cached. With an empty cache, `uv` is s
 
 Apple M1 Pro over Wi-Fi, Python 3.14.3, tools interleaved. One round stalled for `uv` and another for `bpip`, hence the long ranges. `bpip` is 4.7x faster than `pip` and 1.3x slower than `uv` here. Cold results depend heavily on the network, so measure on your own. The latest full run is in [notes/benchmarks-2026-12-23.md](notes/benchmarks-2026-12-23.md).
 
+On GitHub's Linux runners the gap is about 1.1x: `uv` 0.48 s, `bpip` 0.51 s, `pip` 3.46 s on x86_64. Cached installs there are 1.4x to 8.8x faster than `uv`; resolving and installs with bytecode are level or slightly behind. [Linux tables](notes/benchmarks-2026-12-23.md#linux).
+
 Reproduce locally:
 
 ```sh

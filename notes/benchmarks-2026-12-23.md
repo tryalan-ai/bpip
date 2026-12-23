@@ -1,9 +1,11 @@
 # Benchmark report — 23 December 2026
 
+The first part is macOS. [Linux](#linux) is at the end.
+
 `bpip` at `331bca4` for cached packages and `b8a432c` for first installs, `uv 0.14.0`, `pip 26.1.2`. Apple M1 Pro, APFS, Python 3.14.3, Wi-Fi.
 The machine was in normal use (load average 8–14), so small differences are not meaningful.
 
-**With packages cached, `bpip` beats `uv` in every workload. On a first install, `uv` is still 1.3x faster.**
+**On macOS with packages cached, `bpip` beats `uv` in every workload. On a first install, `uv` is still 1.3x faster.**
 
 ## Cached packages (mean)
 
@@ -69,7 +71,32 @@ Medians from interleaved runs. The network varied through the day, so compare on
 - Reading the macOS trust store takes about 200 ms before the first request.
 - Large wheels are unpacked on one thread; `babel` takes about 150 ms at the end of the install.
 
-Linux is built and tested in CI, but its speed has not been measured.
+## Linux
+
+`bpip` at `de7badc`, one run on each of GitHub's 4-core Ubuntu 24.04 runners: ext4, Python 3.14,
+`uv 0.14.0`, `pip 26.1.2`. [Full log](https://github.com/tryalan-ai/bpip/actions/runs/51365525545).
+
+**`bpip` is 1.4x to 8.8x faster than `uv` at cached installs. With bytecode the two are level, and `uv`
+is slightly ahead at resolving and first installs.**
+
+| Workload (mean) | x86_64 `pip` | `uv` | `bpip` | vs `uv` | arm64 `pip` | `uv` | `bpip` | vs `uv` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `list` (30 pkgs) | 256.1 ms | 7.4 ms | **1.5 ms** | 4.97x | 230.0 ms | 7.6 ms | **1.8 ms** | 4.28x |
+| `freeze` (30 pkgs) | 277.2 ms | 7.0 ms | **1.5 ms** | 4.83x | 250.5 ms | 7.8 ms | **2.3 ms** | 3.31x |
+| `check` (30 pkgs) | 291.5 ms | 7.7 ms | **1.5 ms** | 5.24x | 271.5 ms | 8.4 ms | **1.7 ms** | 4.84x |
+| Install `requests` (5 pkgs) | 938.3 ms | 72.1 ms | **8.2 ms** | 8.78x | 883.0 ms | 69.7 ms | **8.2 ms** | 8.53x |
+| Install `black` (7 pkgs) | 958.9 ms | 71.7 ms | **14.3 ms** | 5.02x | 901.0 ms | 69.0 ms | **9.5 ms** | 7.26x |
+| Install `trio.lock.txt` (29 pkgs) | 2,090.8 ms | 98.4 ms | **70.6 ms** | 1.39x | 2,061.0 ms | 88.9 ms | **63.0 ms** | 1.41x |
+| Same, compiling bytecode | 4,871.1 ms | 1,390.3 ms | 1,387.4 ms | 1.00x | 4,316.7 ms | **723.4 ms** | 759.3 ms | 0.95x |
+| Resolve `trio.in` (29 pkgs) | 1,304.4 ms | **12.0 ms** | 13.5 ms | 0.89x | 1,391.7 ms | **12.8 ms** | 13.5 ms | 0.95x |
+
+First install with an empty cache, 29 pinned packages, nine rounds, tools taking turns:
+
+| Tool | x86_64 median | Range | arm64 median | Range |
+|---|---:|---:|---:|---:|
+| `uv` | **0.48 s** | 0.42–0.57 s | **0.52 s** | 0.49–0.72 s |
+| `bpip` | 0.51 s | 0.45–0.61 s | 0.57 s | 0.43–0.81 s |
+| `pip` | 3.46 s | 2.35–5.01 s | 3.81 s | 3.22–5.11 s |
 
 ## Repeat it
 
@@ -77,4 +104,5 @@ Linux is built and tested in CI, but its speed has not been measured.
 ./bench/run_benchmarks.sh                                 # prepares the workload
 python3 bench/bench_table.py --with-pip                   # cached table
 ./bench/cold_install.sh bench/trio.lock.txt 9             # first install
+gh workflow run benchmark.yml                             # Linux, results in the run summary
 ```

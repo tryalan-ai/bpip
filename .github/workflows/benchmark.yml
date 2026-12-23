@@ -3,8 +3,6 @@ name: Benchmark
 # Linux timings of bpip, uv and pip. Start it from the Actions tab or with `gh workflow run`.
 on:
   workflow_dispatch:
-  push:
-    branches: [sid/linux-bench]
 
 permissions:
   contents: read
