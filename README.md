@@ -84,7 +84,7 @@ Measured with `hyperfine 2.0.0` on macOS arm64 (Apple M1 Pro, APFS, Python 3.14.
 
 Apple M1 Pro over Wi-Fi, Python 3.14.6, tools interleaved so network drift hits all three equally. Cold results depend heavily on network RTT and packet loss; see [notes/iter-11-libcurl-async-pipeline-and-lazy-tags.md](notes/iter-11-libcurl-async-pipeline-and-lazy-tags.md) and [notes/benchmarks-2026-12-23.md](notes/benchmarks-2026-12-23.md) for full round-by-round details.
 
-On GitHub's Linux runners the gap is about 1.1x: `uv` 0.48 s, `bpip` 0.51 s, `pip` 3.46 s on x86_64. Cached installs there are 1.4x to 8.8x faster than `uv`; resolving and installs with bytecode are level or slightly behind. [Linux tables](notes/benchmarks-2026-12-23.md#linux).
+On GitHub's Linux runners `uv` leads first installs of the 29 packages: 0.53 s to `bpip`'s 0.60 s on x86_64, 0.42 s to 0.61 s on arm64. Cached installs there are 1.2x to 9.1x faster than `uv`; resolving and installs with bytecode are 2–5% behind. [Linux tables](notes/benchmarks-2026-12-23.md#linux).
 
 Reproduce locally:
 

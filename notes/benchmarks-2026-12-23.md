@@ -98,6 +98,28 @@ First install with an empty cache, 29 pinned packages, nine rounds, tools taking
 | `bpip` | 0.51 s | 0.45–0.61 s | 0.57 s | 0.43–0.81 s |
 | `pip` | 3.46 s | 2.35–5.01 s | 3.81 s | 3.22–5.11 s |
 
+### Linux after iteration 11
+
+Same workflow at `d934d0f`, which moved downloads to `libcurl`. [Full log](https://github.com/tryalan-ai/bpip/actions/runs/51368045215).
+Each run gets a different machine, so compare tools within a run, not times between runs.
+
+| Workload (mean) | x86_64 `pip` | `uv` | `bpip` | vs `uv` | arm64 `pip` | `uv` | `bpip` | vs `uv` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `list` (30 pkgs) | 263.4 ms | 8.3 ms | **1.7 ms** | 4.89x | 224.8 ms | 7.1 ms | **1.5 ms** | 4.65x |
+| `freeze` (30 pkgs) | 285.9 ms | 10.7 ms | **1.8 ms** | 6.10x | 242.4 ms | 7.2 ms | **1.5 ms** | 4.69x |
+| `check` (30 pkgs) | 303.3 ms | 9.1 ms | **1.7 ms** | 5.24x | 254.9 ms | 7.8 ms | **1.5 ms** | 5.11x |
+| Install `requests` (5 pkgs) | 933.7 ms | 78.8 ms | **8.9 ms** | 8.82x | 813.9 ms | 67.6 ms | **7.5 ms** | 9.07x |
+| Install `black` (7 pkgs) | 934.6 ms | 76.2 ms | **16.4 ms** | 4.64x | 822.0 ms | 66.0 ms | **8.5 ms** | 7.77x |
+| Install `trio.lock.txt` (29 pkgs) | 2,172.2 ms | 122.0 ms | **105.3 ms** | 1.16x | 1,840.6 ms | 87.4 ms | **62.2 ms** | 1.41x |
+| Same, compiling bytecode | 5,156.1 ms | **1,475.5 ms** | 1,515.8 ms | 0.97x | 4,142.1 ms | **735.7 ms** | 747.3 ms | 0.98x |
+| Resolve `trio.in` (29 pkgs) | 1,189.3 ms | **13.6 ms** | 14.4 ms | 0.95x | 1,172.1 ms | **12.5 ms** | 13.1 ms | 0.95x |
+
+| First install | x86_64 median | Range | arm64 median | Range |
+|---|---:|---:|---:|---:|
+| `uv` | **0.53 s** | 0.46–0.56 s | **0.42 s** | 0.41–0.66 s |
+| `bpip` | 0.60 s | 0.51–0.81 s | 0.61 s | 0.40–0.81 s |
+| `pip` | 2.59 s | 2.49–3.20 s | 3.04 s | 2.86–4.56 s |
+
 ## Repeat it
 
 ```sh
