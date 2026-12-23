@@ -2,6 +2,9 @@ Package {
     name: "bpip"
     version: "0.1.0"
     entry: "bpip.main"
+    ffi: Ffi {
+        symbols: ["clonefile"]
+    }
     deps: [
         Dep { name: "zip", source: .Blood }
         Dep { name: "tar", source: .Blood }

@@ -14,9 +14,11 @@ All benchmarks run on identical fresh `--no-seed` virtualenvs (for installs) or 
 | **[Iter 0 — Baseline](iter-00-baseline.md)** | 9.2 | 9.3 | 10.0 | 59.2 | 66.9 | 710.0 | 54.4 |
 | **[Iter 1 — Lazy Startup & Fast Scan](iter-01-lazy-startup-and-fast-scan.md)** | **5.1** | **5.2** | **5.2** | *(unchanged)* | *(unchanged)* | *(unchanged)* | *(unchanged)* |
 | **[Iter 2 — Compact Index & Meta Cache](iter-02-compact-index-and-meta-cache.md)** | 5.1 | 5.2 | 5.2 | **27.3** | **56.1** | *(next)* | **15.1** |
+| **[Iter 3 — Unpacked Cache + APFS `clonefile`](iter-03-unpacked-cache-apfs-clonefile.md)** | 5.1 | 5.2 | 5.2 | **14.1** | **17.7** | **107.4** | 16.9 |
 
 ## Iteration Notes
 
 - [Iter 0 — Baseline](iter-00-baseline.md): Initial release build (`a527463`) after eliminating per-file `fsync`, wiring `http.Client.Reactor`, and adding the `pyvenv.cfg` fast path.
 - [Iter 1 — Lazy Startup & Fast Scan](iter-01-lazy-startup-and-fast-scan.md): Skip `PoolTasks`/`Client.Reactor` for local commands, skip `RECORD`/README/600-tag parsing -> `list`/`freeze`/`check` hit **5.1–5.2 ms** (**2.44x–3.04x faster than `uv`**, 4.1 MiB RSS).
 - [Iter 2 — Compact Index & Meta Cache](iter-02-compact-index-and-meta-cache.md): Env-scoped `simple-env-v1` TSV index cache + 200-byte `meta-v1` cache -> `resolve trio.in` hits **15.1 ms** (**1.59x faster than `uv`**), `install requests` hits **27.3 ms** (**2.84x faster than `uv`**, 8.7 MiB RSS).
+- [Iter 3 — Unpacked Cache + APFS `clonefile`](iter-03-unpacked-cache-apfs-clonefile.md): Single-syscall APFS `clonefile(2)` directory cloning from `unpacked-v1` cache -> **7/7 clean sweep over `uv`**: `requests` **14.1 ms (5.88x faster than `uv`)**, `black` **17.7 ms (4.68x faster)**, `trio` 29p **107.4 ms (1.50x faster)**.

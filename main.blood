@@ -5,15 +5,31 @@ pub fn main() -> u8 {
         let args = std.os.args()
         try {
             if cli_needs_network_runtime(args.view_of()) {
-                provide {
-                    std.tasks.PoolTasks,
-                    http.DnsLookup,
-                    http.Client.Reactor(http.ClientReactorConfig {
-                        allow_http: true
-                        allow_private_ips: true
-                    })
-                } {
-                    run_cli(args.view_of())?
+                if std.os.target() is .MacOs {
+                    provide {
+                        std.tasks.PoolTasks,
+                        http.DnsLookup,
+                        http.Client.Reactor(http.ClientReactorConfig {
+                            allow_http: true
+                            allow_private_ips: true
+                        }),
+                        DarwinClone,
+                        FastClone.Darwin
+                    } {
+                        run_cli(args.view_of())?
+                    }
+                } else {
+                    provide {
+                        std.tasks.PoolTasks,
+                        http.DnsLookup,
+                        http.Client.Reactor(http.ClientReactorConfig {
+                            allow_http: true
+                            allow_private_ips: true
+                        }),
+                        FastClone.None
+                    } {
+                        run_cli(args.view_of())?
+                    }
                 }
             } else {
                 run_cli_local(args.view_of())?

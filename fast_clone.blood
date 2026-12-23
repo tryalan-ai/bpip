@@ -1,0 +1,71 @@
+namespace bpip
+
+@target(os: "macos")
+pub shareable extern service DarwinClone {
+    fn clonefile(src: std.ffi.CStr, dst: std.ffi.CStr, flags: u32) -> i32 = "clonefile";
+}
+
+/// Cross-platform fast copy-on-write clone service (APFS `clonefile(2)` on macOS, no-op fallback elsewhere).
+pub shareable service FastClone {
+    fn clone_path(src: str, dst: str) -> bool;
+}
+
+pub layer FastClone.Darwin: FastClone needs { DarwinClone } {
+    fn clone_path(src: str, dst: str) -> bool {
+        if std.os.target() is .MacOs {
+            provide { std.mem.Arena } {
+                let csrc = (try std.ffi.CStr.from_str(src)).ok()
+                let cdst = (try std.ffi.CStr.from_str(dst)).ok()
+                match (csrc, cdst) {
+                    (.Some(s), .Some(d)) => DarwinClone.clonefile(s, d, 0u32) == 0i32
+                    _ => false
+                }
+            }
+        } else {
+            false
+        }
+    }
+}
+
+pub layer FastClone.None: FastClone {
+    fn clone_path(src: str, dst: str) -> bool {
+        let _ = src
+        let _ = dst
+        false
+    }
+}
+
+/// Recursively clone or copy `src` to `dst`:
+/// - On macOS APFS, clones entire directories or files in ONE kernel `clonefile(2)` syscall when `dst` does not exist.
+/// - When `dst` already exists (e.g. PEP 420 namespace packages like `sphinxcontrib/`), recurses to merge children.
+/// - On non-APFS / Linux, falls back cleanly to fast byte-for-byte copy preserving executable bits.
+pub fn clone_or_merge_entry(src: str, dst: str) needs { std.sys.Fs, FastClone } fails { std.sys.IoError } {
+    if FastClone.clone_path(src, dst) {
+        return
+    }
+    let st = std.sys.Fs.lstat(src)?
+    match st.kind {
+        .Dir => {
+            std.sys.Fs.make_dir_all(dst)?
+            let entries = std.sys.Fs.list(src)?
+            for i in 0..entries.len() {
+                let name = entries[i].name
+                let csrc = std.path.join(src, name)
+                let cdst = std.path.join(dst, name)
+                clone_or_merge_entry(csrc, cdst)?
+            }
+        }
+        _ => {
+            let data = std.sys.Fs.read(src)?
+            let is_exec = (st.mode & 73u16) != 0u16
+            let fd = std.sys.Fs.open(dst, .Truncate)?
+            defer std.sys.Fs.close_quiet(move fd)
+            if data.len() > 0 {
+                std.sys.Fs.write_all(fd, data.view_of())?
+            }
+            if is_exec {
+                let _ = try std.sys.set_file_mode(fd, 493u32)
+            }
+        }
+    }
+}
