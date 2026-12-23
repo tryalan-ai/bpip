@@ -1591,6 +1591,31 @@ pub fn resolve_dependencies(
     }
 
     let cache = ResolverCache {}
+
+    // Parallel pre-fetch of root package index candidates across CPU cores
+    let prefetch_names: Vec<str> = []
+    for k in init_state.order {
+        if init_state.reqs.get_view(k) is .Some(rc) {
+            if rc.pinned.is_none() {
+                prefetch_names.push(k.clone())
+            }
+        }
+    }
+    if prefetch_names.len() >= 2 {
+        let fetched = std.tasks.par_map<str, Option<Vec<DistCandidate>>>(prefetch_names.view_of()) { pname =>
+            try_read_env_index_cache(pname, env, index_cfg, eff_opts.require_hashes)
+        }
+        for i in 0..prefetch_names.len() {
+            if fetched[i] is .Some(cs) {
+                let copy: Vec<DistCandidate> = Vec.with_capacity<DistCandidate>(cs.len())
+                for c in cs {
+                    copy.push(c.clone())
+                }
+                cache.candidates.insert(prefetch_names[i].clone(), copy)
+            }
+        }
+    }
+
     let solved_opt = solve_backtrack(
         move init_state,
         installed_map,

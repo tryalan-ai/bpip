@@ -565,15 +565,30 @@ priv fn verify_download_hashes(
 }
 
 /// Download a distribution artifact into the local wheel cache (with instant warm-cache hit,
-/// `file://` passthrough, pip hash verification, and atomic disk write).
+/// `file://` passthrough, pip hash verification, and fast disk write).
 pub fn download_to_cache(url: str, expected_hashes: [(str, str)], opts: HttpOptions) -> str
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks }
+    fails { HttpError }
+{
+    download_to_cache_fast(url, expected_hashes, expected_hashes, opts)?
+}
+
+/// Fast cache-aware download: `index_hashes` are verified on network download before writing to cache;
+/// `required_hashes` (user `--hash=`) are also verified on warm cache hits. When `required_hashes` is
+/// empty, a warm cache hit returns immediately without re-reading and re-hashing megabytes of wheels.
+pub fn download_to_cache_fast(
+    url: str,
+    index_hashes: [(str, str)],
+    required_hashes: [(str, str)],
+    opts: HttpOptions,
+) -> str
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks }
     fails { HttpError }
 {
     let frag_hash = url_fragment_hash(url)
     if url.starts_with("file://") {
         let local = strip_file_url(url)
-        if frag_hash.is_some() || expected_hashes.len() > 0 {
+        if frag_hash.is_some() || required_hashes.len() > 0 {
             let data = try {
                 std.sys.Fs.read(local)?
             } catch {
@@ -582,7 +597,7 @@ pub fn download_to_cache(url: str, expected_hashes: [(str, str)], opts: HttpOpti
                     message: "failed to read local file $local: ${std.text.show(io_err)}"
                 }
             }
-            verify_download_hashes(url, data.view_of(), frag_hash, expected_hashes)?
+            verify_download_hashes(url, data.view_of(), frag_hash, required_hashes)?
         }
         return local
     }
@@ -605,15 +620,15 @@ pub fn download_to_cache(url: str, expected_hashes: [(str, str)], opts: HttpOpti
     }
     let cache_path = std.path.join(target_dir, "$url_hash-$fname")
 
-    // Instant warm cache check (already hash-verified when written; re-verify only if explicit --hash required)
+    // Instant warm cache check (0-byte read unless user explicitly supplied --hash)
     if !opts.no_cache {
         let exists = (try std.sys.Fs.exists(cache_path)).ok() ?? false
         if exists {
-            if expected_hashes.len() == 0 {
+            if required_hashes.len() == 0 {
                 return cache_path
             }
             if (try std.sys.Fs.read(cache_path)).ok() is .Some(cached_bytes) {
-                let verified = try verify_download_hashes(url, cached_bytes.view_of(), frag_hash, expected_hashes)
+                let verified = try verify_download_hashes(url, cached_bytes.view_of(), frag_hash, required_hashes)
                 if verified.is_ok() {
                     return cache_path
                 }
@@ -641,7 +656,11 @@ pub fn download_to_cache(url: str, expected_hashes: [(str, str)], opts: HttpOpti
         }
     }
 
-    verify_download_hashes(url, res.body.view_of(), frag_hash, expected_hashes)?
+    if required_hashes.len() > 0 {
+        verify_download_hashes(url, res.body.view_of(), frag_hash, required_hashes)?
+    } else {
+        verify_download_hashes(url, res.body.view_of(), frag_hash, index_hashes)?
+    }
 
     try {
         std.sys.Fs.make_dir_all(target_dir)?

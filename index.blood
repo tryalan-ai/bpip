@@ -926,6 +926,21 @@ priv fn write_env_index_cache(cache_dir: str, key: str, cands: [DistCandidate]) 
     let _ = try write_bytes_fast(path, out.view_of())
 }
 
+/// Pure-Fs cache-only read of `<cache_dir>/simple-env-v1/<key>.tsv` (shareable across `par_map` worker threads!).
+pub fn try_read_env_index_cache(
+    norm_name: str,
+    env: PythonEnv,
+    cfg: IndexConfig,
+    require_hashes: bool,
+) -> Option<Vec<DistCandidate>> needs { std.sys.Fs } {
+    if cfg.http.no_cache || cfg.http.cache_dir.is_empty() || cfg.find_links.len() > 0 || cfg.no_index || require_hashes {
+        return .None
+    }
+    let target_norm = normalize_name(norm_name)
+    let key = env_index_cache_key(target_norm, env, cfg)
+    read_env_index_cache(cfg.http.cache_dir, key, target_norm)
+}
+
 /// Fast environment-scoped candidate fetch: caches only env-compatible candidates (best wheel + sdist
 /// per version) in `<cache_dir>/simple-env-v1/<key>.tsv`, shrinking megabytes of PyPI JSON to ~2 KB.
 pub fn fetch_package_candidates_for_env(

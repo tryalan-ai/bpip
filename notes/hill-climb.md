@@ -15,6 +15,7 @@ All benchmarks run on identical fresh `--no-seed` virtualenvs (for installs) or 
 | **[Iter 1 — Lazy Startup & Fast Scan](iter-01-lazy-startup-and-fast-scan.md)** | **5.1** | **5.2** | **5.2** | *(unchanged)* | *(unchanged)* | *(unchanged)* | *(unchanged)* |
 | **[Iter 2 — Compact Index & Meta Cache](iter-02-compact-index-and-meta-cache.md)** | 5.1 | 5.2 | 5.2 | **27.3** | **56.1** | *(next)* | **15.1** |
 | **[Iter 3 — Unpacked Cache + APFS `clonefile`](iter-03-unpacked-cache-apfs-clonefile.md)** | 5.1 | 5.2 | 5.2 | **14.1** | **17.7** | **107.4** | 16.9 |
+| **[Iter 4 — Parallel Clone + Zero-Rehash](iter-04-parallel-clone-and-zero-rehash.md)** | 5.8 | 5.7 | **5.2** | **12.5** | **15.5** | **74.6** | 18.0 |
 
 ## Iteration Notes
 
@@ -22,3 +23,4 @@ All benchmarks run on identical fresh `--no-seed` virtualenvs (for installs) or 
 - [Iter 1 — Lazy Startup & Fast Scan](iter-01-lazy-startup-and-fast-scan.md): Skip `PoolTasks`/`Client.Reactor` for local commands, skip `RECORD`/README/600-tag parsing -> `list`/`freeze`/`check` hit **5.1–5.2 ms** (**2.44x–3.04x faster than `uv`**, 4.1 MiB RSS).
 - [Iter 2 — Compact Index & Meta Cache](iter-02-compact-index-and-meta-cache.md): Env-scoped `simple-env-v1` TSV index cache + 200-byte `meta-v1` cache -> `resolve trio.in` hits **15.1 ms** (**1.59x faster than `uv`**), `install requests` hits **27.3 ms** (**2.84x faster than `uv`**, 8.7 MiB RSS).
 - [Iter 3 — Unpacked Cache + APFS `clonefile`](iter-03-unpacked-cache-apfs-clonefile.md): Single-syscall APFS `clonefile(2)` directory cloning from `unpacked-v1` cache -> **7/7 clean sweep over `uv`**: `requests` **14.1 ms (5.88x faster than `uv`)**, `black` **17.7 ms (4.68x faster)**, `trio` 29p **107.4 ms (1.50x faster)**.
+- [Iter 4 — Parallel Clone + Zero-Rehash](iter-04-parallel-clone-and-zero-rehash.md): Zero-rehash warm wheel cache + `O_APPEND` `RECORD` + `std.tasks.par_map` multi-core APFS cloning -> `requests` **12.5 ms (7.56x faster than `uv`)**, `black` **15.5 ms (5.48x faster)**, `trio` 29p **74.6 ms (2.61x faster, 18.7 MiB RSS)**.

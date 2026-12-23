@@ -1356,18 +1356,8 @@ priv fn download_candidate_archive(
         write_out_str("Downloading ${cand.filename}\n")?
     }
 
-    let expected_hashes: Vec<(str, str)> = []
-    for h in pkg_hashes {
-        expected_hashes.push((h.0.clone(), h.1.clone()))
-    }
-    if expected_hashes.len() == 0 {
-        for h in cand.hashes {
-            expected_hashes.push((h.0.clone(), h.1.clone()))
-        }
-    }
-
-    let dl_res = try {
-        Option.Some(download_to_cache(cand.url, expected_hashes.view_of(), http_opts)?)
+    let dl_res: Option<str> = try {
+        Option.Some(download_to_cache_fast(cand.url, cand.hashes.view_of(), pkg_hashes, http_opts)?)
     } catch {
         HttpError { url, message } => {
             write_err_str("ERROR: Failed downloading $url: $message")
@@ -1627,16 +1617,9 @@ pub fn cmd_install(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
         write_out_str("Installing collected packages: $joined_names\n")?
     }
 
-    // Uninstall existing versions and install new wheels
-    let installed_labels: Vec<str> = []
-    let all_py_files: Vec<str> = []
-    let all_scripts: Vec<str> = []
-
+    // Uninstall existing versions sequentially first (if upgrading/reinstalling)
     for idx in 0..to_install.len() {
         let pkg = to_install[idx]
-        let whl_path = wheel_paths[idx]
-
-        // Uninstall existing distribution when upgrading or reinstalling
         if !opts.ignore_installed && opts.target.is_none() {
             if installed_map.get_view(pkg.normalized_name) is .Some(old_dist_v) {
                 let old_dist = old_dist_v.to_owned()
@@ -1651,8 +1634,113 @@ pub fn cmd_install(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
                 }
             }
         }
+    }
 
-        let want_compile = opts.compile_pyc && !opts.no_compile
+    let want_compile = opts.compile_pyc && !opts.no_compile
+    let wheel_cache_dir = if eff_g.no_cache_dir { "" } else { http_opts.cache_dir.clone() }
+
+    // Two-phase lock-free parallel installation:
+    // Phase 1: install all wheels with disjoint cached top-level dirs IN PARALLEL across CPU cores!
+    // Phase 2: install colliding namespace wheels (e.g. sphinxcontrib/*) or uncached wheels sequentially.
+    let top_counts: Map<str, u64> = Map.new()
+    let wheel_tops: Vec<Option<Vec<str>>> = Vec.with_capacity<Option<Vec<str>>>(to_install.len())
+    for idx in 0..to_install.len() {
+        let tops_opt: Option<Vec<str>> = if !wheel_cache_dir.is_empty() && to_install.len() >= 2 {
+            peek_cached_wheel_tops(wheel_paths[idx], wheel_cache_dir)
+        } else {
+            .None
+        }
+        if tops_opt is .Some(ts) {
+            for t in ts {
+                let cur = match top_counts.get_view(t) {
+                    .Some(c) => c.to_owned()
+                    .None => 0u64
+                }
+                top_counts.insert(t.clone(), cur + 1)
+            }
+        }
+        wheel_tops.push(tops_opt)
+    }
+
+    let par_indices: Vec<u64> = []
+    let seq_indices: Vec<u64> = []
+    for idx in 0..to_install.len() {
+        let can_par = match wheel_tops[idx] {
+            .Some(ts) => {
+                let disjoint = true
+                for t in ts {
+                    let cnt = match top_counts.get_view(t) {
+                        .Some(c) => c.to_owned()
+                        .None => 0u64
+                    }
+                    if cnt > 1 {
+                        disjoint = false
+                        break
+                    }
+                }
+                disjoint
+            }
+            .None => false
+        }
+        if can_par {
+            par_indices.push(idx)
+        } else {
+            seq_indices.push(idx)
+        }
+    }
+
+    let installed_labels: Vec<str> = []
+    let all_py_files: Vec<str> = []
+    let all_scripts: Vec<str> = []
+
+    // Phase 1: parallel multi-core APFS clonefile installation
+    if par_indices.len() >= 2 {
+        let par_results = std.tasks.par_map<u64, Result<WheelInstallResult, WheelError>>(par_indices.view_of()) { idx =>
+            let pkg = to_install[idx]
+            let whl_path = wheel_paths[idx]
+            let wopts = WheelInstallOptions {
+                target_dir: opts.target.clone()
+                prefix_dir: opts.prefix.clone()
+                root_dir: opts.root.clone()
+                user_install: opts.user
+                compile_pyc: false
+                requested: pkg.requested
+                direct_url: make_direct_url(pkg)
+                installer_name: "pip"
+                cache_dir: wheel_cache_dir.clone()
+                collect_py_files: want_compile
+            }
+            try install_wheel_cached(whl_path, eff_env, wopts)
+        }
+        for r in move par_results {
+            match move r {
+                .Ok(res) => {
+                    installed_labels.push("${res.name}-${res.version}")
+                    for fpath in res.installed_files {
+                        if fpath.ends_with(".py") {
+                            all_py_files.push(fpath.clone())
+                        }
+                    }
+                    for sc in res.script_files {
+                        all_scripts.push(path_basename(sc))
+                    }
+                }
+                .Err(WheelError { path, message }) => {
+                    write_err_str("ERROR: Failed installing wheel '$path': $message")
+                    return 1
+                }
+            }
+        }
+    } else {
+        for idx in par_indices {
+            seq_indices.push(idx)
+        }
+    }
+
+    // Phase 2: sequential install for namespace-colliding or uncached wheels
+    for idx in seq_indices {
+        let pkg = to_install[idx]
+        let whl_path = wheel_paths[idx]
         let wopts = WheelInstallOptions {
             target_dir: opts.target.clone()
             prefix_dir: opts.prefix.clone()
@@ -1662,7 +1750,7 @@ pub fn cmd_install(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
             requested: pkg.requested
             direct_url: make_direct_url(pkg)
             installer_name: "pip"
-            cache_dir: if eff_g.no_cache_dir { "" } else { http_opts.cache_dir.clone() }
+            cache_dir: wheel_cache_dir.clone()
             collect_py_files: want_compile
         }
 
