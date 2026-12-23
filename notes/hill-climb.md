@@ -1,0 +1,18 @@
+# `bpip` Performance Hill-Climb Log
+
+Tracking every optimization iteration comparing **`bpip` (Blood)** against **`pip 26.1.2`** and **`uv 0.14.0`** on macOS arm64 (Apple M1 Pro, Python 3.14.6, APFS, `hyperfine 2.0.0`).
+
+All benchmarks run on identical fresh `--no-seed` virtualenvs (for installs) or the exact same 30-package seeded virtualenv (for `list`/`freeze`/`check`), with `--no-compile` for apples-to-apples parity with `uv` defaults, and byte-for-byte `diff -u` parity verified against `pip 26.1.2` before timing.
+
+## Summary Progression (mean wall time in ms)
+
+| Iteration | `list` (30p) | `freeze` (30p) | `check` (30p) | Install `requests` (5p) | Install `black` (7p) | Install `trio` (29p) | Resolve `trio.in` (29p) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| *Reference: `pip 26.1.2`* | *273.2* | *240.9* | *238.5* | *810.3* | *857.0* | *2,488.3* | *990.0* |
+| *Reference: `uv 0.14.0` (clone)* | *15.9* | *13.5* | *15.4* | *80.1* | *85.8* | *163.9* | *24.3* |
+| *Reference: `uv 0.14.0` (copy)* | *—* | *—* | *—* | *116.1* | *148.8* | *1,158.0* | *—* |
+| **[Iter 0 — Baseline](iter-00-baseline.md)** | 9.2 | 9.3 | 10.0 | 59.2 | 66.9 | 710.0 | 54.4 |
+
+## Iteration Notes
+
+- [Iter 0 — Baseline](iter-00-baseline.md): Initial release build (`a527463`) after eliminating per-file `fsync`, wiring `http.Client.Reactor`, and adding the `pyvenv.cfg` fast path.
