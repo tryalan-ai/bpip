@@ -52,18 +52,19 @@ priv fn sdist_ensure_dir(dir: str, mut created: Set<str>) needs { std.sys.Fs } f
     let _ = created.insert(dir.clone())
 }
 
-priv fn sdist_set_executable(path: str) needs { std.sys.Fs } {
-    let opened = try {
-        std.sys.Fs.open(path, .Read)?
-    } catch {
-        std.sys.IoError { .. } => return
-    }
+/// Mark an extracted file executable. Build scripts depend on it, so a failure is reported.
+priv fn sdist_set_executable(path: str) needs { std.sys.Fs } fails { WheelError } {
     try {
-        std.sys.set_file_mode(opened, 493u32)?
+        let opened = std.sys.Fs.open(path, .Read)?
+        let changed = try std.sys.set_file_mode(opened, 493u32)
+        std.sys.Fs.close_quiet(move opened)
+        changed?
     } catch {
-        std.sys.IoError { .. } => ()
+        std.sys.IoError { kind, path: at } => fail WheelError {
+            path: at.clone()
+            message: "failed to make '$path' executable: ${kind.message()}"
+        }
     }
-    std.sys.Fs.close_quiet(move opened)
 }
 
 priv fn sdist_is_safe_path(path: str) -> bool {
@@ -88,11 +89,8 @@ priv fn remove_tree_quiet(dir: str) needs { std.sys.Fs } {
     if dir.is_empty() {
         return
     }
-    try {
-        std.sys.Fs.remove_tree(dir)?
-    } catch {
-        std.sys.IoError { .. } => ()
-    }
+    // Scratch directories only: a leftover costs disk space, not correctness.
+    let _ = try std.sys.Fs.remove_tree(dir)
 }
 
 priv fn push_header_line(mut out: std.bytes.Bytes, key: str, val: str) {
@@ -532,7 +530,10 @@ priv fn extract_tar_bytes_to_dir(tar_bytes: [u8], dest_dir: str, source_path: st
                             try {
                                 std.sys.Fs.symlink(header.link, full_path)?
                             } catch {
-                                std.sys.IoError { .. } => ()
+                                std.sys.IoError { kind, path } => fail WheelError {
+                                    path: path.clone()
+                                    message: "failed to link '$full_path': ${kind.message()}"
+                                }
                             }
                         }
                     }
@@ -560,7 +561,7 @@ priv fn extract_tar_bytes_to_dir(tar_bytes: [u8], dest_dir: str, source_path: st
                         }
                     }
                     if (cur_mode & 73u32) != 0u32 {
-                        sdist_set_executable(fp)
+                        sdist_set_executable(fp)?
                     }
                     cur_dest = .None
                 }
@@ -625,7 +626,7 @@ priv fn extract_zip_bytes_to_dir(zip_bytes: [u8], dest_dir: str, source_path: st
         let creator_os = (vmb >> 8) & 0xffu16
         let mode = (ext_attrs >> 16) & 0xffffu32
         if creator_os == 3u16 && (mode & 73u32) != 0u32 {
-            sdist_set_executable(full_path)
+            sdist_set_executable(full_path)?
         }
     }
 }

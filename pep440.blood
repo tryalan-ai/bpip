@@ -53,7 +53,7 @@ pub fn PreKind.label(k: PreKind) -> str {
 }
 
 pub fn Version.is_prerelease(v: Version) -> bool {
-    v.pre.is_some() || v.dev.is_some()
+    v.pre.is_some() || v.is_devrelease()
 }
 
 pub fn Version.is_postrelease(v: Version) -> bool {

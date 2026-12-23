@@ -42,7 +42,7 @@ pub fn to_ascii_lower(s: str) -> str {
     out.to_str() ?? s.clone()
 }
 
-pub fn to_ascii_upper(s: str) -> str {
+priv fn to_ascii_upper(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len())
     for i in 0..s.len() {
         let b = s.byte(i)

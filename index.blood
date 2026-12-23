@@ -659,7 +659,7 @@ priv fn scan_find_links_entry(
     opts: HttpOptions,
     mut out: Vec<DistCandidate>,
     mut seen: Set<str>,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks } {
     let trimmed = fl.trim()
     if trimmed.is_empty() {
         return
@@ -741,7 +741,7 @@ priv fn scan_find_links_entry(
 /// Fetch all distribution candidates for `norm_name` across `index_url`, `extra_index_urls`
 /// (unless `cfg.no_index`), and `find_links` (local directories, local files, and HTML URLs).
 pub fn fetch_package_candidates(norm_name: str, cfg: IndexConfig) -> Vec<DistCandidate>
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks }
     fails { HttpError }
 {
     let target_norm = normalize_name(norm_name)
@@ -1004,7 +1004,7 @@ pub fn fetch_package_candidates_for_env(
     cfg: IndexConfig,
     require_hashes: bool,
 ) -> Vec<DistCandidate>
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks }
     fails { HttpError }
 {
     let target_norm = normalize_name(norm_name)
@@ -1192,7 +1192,7 @@ priv fn write_compact_meta_cache(cache_dir: str, url_key: str, meta: DistMetadat
 /// 1. PEP 658 `.metadata` fast path (cached on disk via `http_get`)
 /// 2. Fallback: download wheel to cache (or read local wheel) and extract `*.dist-info/METADATA`
 pub fn fetch_candidate_metadata(cand: DistCandidate, cfg: IndexConfig) -> Option<DistMetadata>
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks }
 {
     let meta_cache_key = strip_url_fragment(cand.url)
     let use_meta_cache = !cfg.http.no_cache && !cfg.http.cache_dir.is_empty()

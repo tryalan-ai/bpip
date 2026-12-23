@@ -129,20 +129,6 @@ priv fn ensure_dir(dir: str, mut created: Set<str>) needs { std.sys.Fs } fails {
     let _ = created.insert(dir.clone())
 }
 
-priv fn set_executable(path: str) needs { std.sys.Fs } {
-    let opened = try {
-        std.sys.Fs.open(path, .Read)?
-    } catch {
-        std.sys.IoError { .. } => return
-    }
-    try {
-        std.sys.set_file_mode(opened, 493u32)?
-    } catch {
-        std.sys.IoError { .. } => ()
-    }
-    std.sys.Fs.close_quiet(move opened)
-}
-
 priv fn is_safe_archive_path(path: str) -> bool {
     if path.is_empty() || path.starts_with("/") || path.contains("\\") {
         return false

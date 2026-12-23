@@ -271,7 +271,7 @@ priv fn is_connect_timeout(err: http.ClientError) -> bool {
 
 /// GET with short connect budgets first, then the caller's full timeout.
 priv fn http_get_native(req_url: str, accept: str, opts: HttpOptions) -> HttpResult
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client }
     fails { http.ClientError }
 {
     let t_ms = (if opts.timeout_secs > 0 { opts.timeout_secs } else { 15u64 }) * 1000u64
@@ -295,7 +295,7 @@ priv fn http_get_native(req_url: str, accept: str, opts: HttpOptions) -> HttpRes
 }
 
 priv fn http_get_native_once(req_url: str, accept: str, connect_ms: u64, opts: HttpOptions) -> HttpResult
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client }
     fails { http.ClientError }
 {
     let t_secs = if opts.timeout_secs > 0 { opts.timeout_secs } else { 15u64 }
@@ -316,18 +316,11 @@ priv fn http_get_native_once(req_url: str, accept: str, connect_ms: u64, opts: H
         let _ = try req.headers.set(pair.0, pair.1)
     }
 
-    let resp = provide {
-        http.ClientFetch(http.ClientFetchConfig {
-            allow_http: true
-            allow_private_ips: true
-        })
-    } {
-        http.execute_with_redirects(req, http.RedirectConfig {
-            max_redirects: HTTP_MAX_REDIRECTS
-            strip_sensitive_cross_origin: true
-            allow_https_downgrade: false
-        })?
-    }
+    let resp = http.execute_with_redirects(req, http.RedirectConfig {
+        max_redirects: HTTP_MAX_REDIRECTS
+        strip_sensitive_cross_origin: true
+        allow_https_downgrade: false
+    })?
 
     let content_type = resp.headers.get("Content-Type") ?? ""
     let content_encoding = resp.headers.get("Content-Encoding") ?? ""
@@ -486,7 +479,7 @@ priv fn http_get_curl(req_url: str, accept: str, opts: HttpOptions) -> HttpResul
 /// Perform an HTTP/HTTPS GET with disk caching, native Blood HTTP/TLS + redirects,
 /// retries, and automatic `/usr/bin/curl -fsSL` fallback for proxies/custom CAs/TLS 1.2.
 pub fn http_get(url: str, accept: str, opts: HttpOptions) -> HttpResult
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks }
     fails { HttpError }
 {
     let req_url = strip_url_fragment(url)
@@ -658,7 +651,7 @@ pub fn archive_is_cached(url: str, opts: HttpOptions) -> bool needs { std.sys.Fs
 /// Download a distribution artifact into the local wheel cache (with instant warm-cache hit,
 /// `file://` passthrough, pip hash verification, and fast disk write).
 pub fn download_to_cache(url: str, expected_hashes: [(str, str)], opts: HttpOptions) -> str
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks }
     fails { HttpError }
 {
     download_to_cache_fast(url, expected_hashes, expected_hashes, opts)?
@@ -673,7 +666,7 @@ pub fn download_to_cache_fast(
     required_hashes: [(str, str)],
     opts: HttpOptions,
 ) -> str
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks }
     fails { HttpError }
 {
     let frag_hash = url_fragment_hash(url)

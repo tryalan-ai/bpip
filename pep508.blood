@@ -341,7 +341,7 @@ pub fn eval_marker_with_extras(expr: MarkerExpr, env: MarkerEnv, extras: [str]) 
 }
 
 /// Check if a marker expression mentions the `extra` variable anywhere.
-pub fn marker_mentions_extra(expr: MarkerExpr) -> bool {
+priv fn marker_mentions_extra(expr: MarkerExpr) -> bool {
     match expr {
         .Cmp { left, op: _, right } => {
             let l_ex = match left { .Var(v) => v == "extra", .Lit(_) => false }
