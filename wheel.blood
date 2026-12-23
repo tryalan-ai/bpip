@@ -715,7 +715,39 @@ pub fn load_cached_wheel_meta(wheel_path: str, cache_dir: str) -> Option<CachedW
     let meta_path = std.path.join(u_dir, "meta.tsv")
     let text_opt = (try std.sys.Fs.read_text(meta_path)).ok()
     let .Some(text) = text_opt else { return .None }
-    parse_cached_wheel_meta(text, u_dir)
+    let .Some(cmeta) = parse_cached_wheel_meta(text, u_dir) else { return .None }
+    let root = std.path.join(u_dir, "root")
+    for top in cmeta.tops {
+        if (try std.sys.Fs.lstat(std.path.join(root, top))).is_err() {
+            // Something deleted part of the tree. Drop the rest so that it gets unpacked again.
+            remove_tree_quiet(u_dir)
+            return .None
+        }
+    }
+    .Some(cmeta)
+}
+
+/// Decode every file in a wheel, which checks its CRCs, without writing anything.
+pub fn verify_wheel(wheel_path: str) needs { std.sys.Fs } fails { WheelError } {
+    let zopts = wheel_zip_options()
+    let archive = open_wheel_archive(wheel_path, zopts)?
+    let entries = archive.entries()
+    let scratch = zip.DecodeScratch.new()
+    let buf: Vec<u8> = []
+    for i in 0..entries.len() {
+        if entries[i].path.ends_with("/") {
+            continue
+        }
+        buf.clear()
+        try {
+            let _ = archive.bytes_at_into(i, zopts, mut scratch, mut buf)?
+        } catch {
+            err => fail WheelError {
+                path: wheel_path.clone()
+                message: "failed to extract '${entries[i].path}': ${std.text.show(err)}"
+            }
+        }
+    }
 }
 
 /// Install a wheel directly from an already-loaded `CachedWheelMeta` (zero extra `stat` or `meta.tsv` read!).
@@ -1009,11 +1041,10 @@ pub fn install_wheel_cached(
         return install_wheel(wheel_path, env, opts)?
     }
     let u_dir = std.path.join(std.path.join(opts.cache_dir, UNPACKED_CACHE_DIR), wkey)
-    let meta_path = std.path.join(u_dir, "meta.tsv")
-
-    let cached_meta_opt: Option<CachedWheelMeta> = match (try std.sys.Fs.read_text(meta_path)).ok() {
-        .Some(t) => parse_cached_wheel_meta(t, u_dir)
-        .None => populate_unpacked_wheel_cache(wheel_path, u_dir, opts.installer_name)?
+    let cached_meta_opt: Option<CachedWheelMeta> = match load_cached_wheel_meta(wheel_path, opts.cache_dir) {
+        .Some(m) => .Some(m)
+        // An unwritable cache must not stop the install; a bad wheel is reported by the direct one.
+        .None => (try populate_unpacked_wheel_cache(wheel_path, u_dir, opts.installer_name)).ok() ?? .None
     }
     let .Some(cmeta) = cached_meta_opt else {
         return install_wheel(wheel_path, env, opts)?

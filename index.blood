@@ -772,6 +772,12 @@ pub fn fetch_package_candidates(norm_name: str, cfg: IndexConfig) -> Vec<DistCan
                         any_index_ok = true
                         continue
                     }
+                    if is_damaged_json(res) {
+                        if first_err.is_none() {
+                            first_err = .Some(HttpError { url: pkg_url, message: "the reply is cut short or is not a package index" })
+                        }
+                        continue
+                    }
                     if res.status >= 200u16 && res.status < 300u16 {
                         any_index_ok = true
                         let parsed = if response_looks_like_json(res.content_type, res.body.view_of()) {

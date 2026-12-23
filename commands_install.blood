@@ -1615,25 +1615,6 @@ pub fn cmd_install(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
         write_out_str("Installing collected packages: $joined_names\n")?
     }
 
-    // Uninstall existing versions sequentially first (if upgrading/reinstalling)
-    for idx in 0..to_install.len() {
-        let pkg = to_install[idx]
-        if !opts.ignore_installed && opts.target.is_none() {
-            if installed_map.get_view(pkg.normalized_name) is .Some(old_dist_v) {
-                let old_dist = old_dist_v.to_owned()
-                if !silent {
-                    write_out_str("  Attempting uninstall: ${old_dist.name}\n")?
-                    write_out_str("    Found existing installation: ${old_dist.name} ${old_dist.version}\n")?
-                    write_out_str("    Uninstalling ${old_dist.name}-${old_dist.version}:\n")?
-                }
-                let _ = uninstall_dist(old_dist, env, true)?
-                if !silent {
-                    write_out_str("      Successfully uninstalled ${old_dist.name}-${old_dist.version}\n")?
-                }
-            }
-        }
-    }
-
     let want_compile = opts.compile_pyc && !opts.no_compile
     let wheel_cache_dir = if eff_g.no_cache_dir { "" } else { http_opts.cache_dir.clone() }
 
@@ -1653,6 +1634,55 @@ pub fn cmd_install(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
             }
         }
         out
+    }
+
+    // Unpack what the cache lacks, and check the rest, while the old versions are still in place:
+    // a damaged wheel must not cost the user a working package.
+    let unpacked: Vec<u64> = []
+    for idx in 0..to_install.len() {
+        if cached_metas[idx].is_none() {
+            unpacked.push(idx)
+        }
+    }
+    if !wheel_cache_dir.is_empty() && unpacked.len() > 0 {
+        let metas = std.tasks.par_map_dynamic<u64, Option<CachedWheelMeta>>(unpacked.view_of(), 1u64) { idx =>
+            warm_unpacked_wheel(wheel_paths[idx], wheel_cache_dir)
+            load_cached_wheel_meta(wheel_paths[idx], wheel_cache_dir)
+        }
+        for n in 0..unpacked.len() {
+            cached_metas[unpacked[n]] = metas[n].clone()
+        }
+    }
+    for idx in 0..to_install.len() {
+        if cached_metas[idx].is_none() && installed_map.contains(to_install[idx].normalized_name) {
+            try {
+                verify_wheel(wheel_paths[idx])?
+            } catch {
+                WheelError { path, message } => {
+                    write_err_str("ERROR: Failed installing wheel '$path': $message")
+                    return 1
+                }
+            }
+        }
+    }
+
+    // Uninstall existing versions sequentially first (if upgrading/reinstalling)
+    for idx in 0..to_install.len() {
+        let pkg = to_install[idx]
+        if !opts.ignore_installed && opts.target.is_none() {
+            if installed_map.get_view(pkg.normalized_name) is .Some(old_dist_v) {
+                let old_dist = old_dist_v.to_owned()
+                if !silent {
+                    write_out_str("  Attempting uninstall: ${old_dist.name}\n")?
+                    write_out_str("    Found existing installation: ${old_dist.name} ${old_dist.version}\n")?
+                    write_out_str("    Uninstalling ${old_dist.name}-${old_dist.version}:\n")?
+                }
+                let _ = uninstall_dist(old_dist, env, true)?
+                if !silent {
+                    write_out_str("      Successfully uninstalled ${old_dist.name}-${old_dist.version}\n")?
+                }
+            }
+        }
     }
 
     let par_indices: Vec<u64> = []

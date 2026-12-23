@@ -52,6 +52,8 @@ priv struct ResolverCache {
     pub metadata: Map<str, DistMetadata> = Map.new()
     pub backtrack_steps: u64 = 0
     pub last_conflict: str = ""
+    /// Index pages that could not be read, by package. They are not requested again.
+    pub index_errors: Map<str, str> = Map.new()
 }
 
 priv struct Choice {
@@ -743,11 +745,18 @@ priv fn get_candidates_cached(
         return copy
     }
 
+    if cache.index_errors.contains(pkg_norm) {
+        return []
+    }
+
     let fetched: Result<Vec<DistCandidate>, str> = try {
         let cs = fetch_package_candidates_for_env(pkg_norm, env, index_cfg, require_hashes)?
         Result.Ok(cs)
     } catch {
-        HttpError { url: _, message } => Result.Err("failed fetching index candidates for '$pkg_norm': $message")
+        HttpError { url: _, message } => {
+            cache.index_errors.insert(pkg_norm.clone(), message.clone())
+            Result.Err("failed fetching index candidates for '$pkg_norm': $message")
+        }
     }
 
     match move fetched {
@@ -1703,7 +1712,7 @@ pub fn resolve_dependencies(
                     })
                 }
             }
-            warm_resolution_caches(move roots, move skip, env, index_cfg, eff_opts)
+            cache.index_errors = warm_resolution_caches(move roots, move skip, env, index_cfg, eff_opts)
         }
         for i in 0..prefetch_names.len() {
             if fetched[i] is .Some(cs) {
@@ -1732,6 +1741,12 @@ pub fn resolve_dependencies(
             cache.last_conflict.clone()
         } else {
             "Could not resolve a compatible set of dependencies"
+        }
+        let unread = cache.index_errors.keys_view()
+        if unread.len() > 0 {
+            let name = unread[0]
+            let why = cache.index_errors.get_view(name) ?? ""
+            msg = "$msg\nERROR: The package index could not be read for $name: $why"
         }
         fail ResolveError { message: msg }
     }

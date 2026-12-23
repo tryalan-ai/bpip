@@ -485,6 +485,32 @@ priv fn http_get_curl(req_url: str, accept: str, opts: HttpOptions) -> HttpResul
 
 /// Perform an HTTP/HTTPS GET with disk caching, native Blood HTTP/TLS + redirects,
 /// retries, and automatic `/usr/bin/curl -fsSL` fallback for proxies/custom CAs/TLS 1.2.
+/// True for a JSON reply that is cut short or is not an object, such as one from a broken proxy.
+pub fn is_damaged_json(res: HttpResult) -> bool {
+    if !to_ascii_lower(res.content_type).contains("json") {
+        return false
+    }
+    let end = res.body.len()
+    while end > 0 && res.body[end - 1] <= 32u8 {
+        end -= 1
+    }
+    end == 0 || res.body[end - 1] != '}'
+}
+
+/// Whether files can be created under `cache_dir`.
+pub fn cache_is_writable(cache_dir: str) -> bool needs { std.sys.Fs } {
+    let dir = std.path.join(cache_dir, "tmp")
+    let (pid, nonce) = std.sys.Fs.temp_seed(dir)
+    let probe = std.path.join(dir, "probe-$pid-$nonce")
+    let empty: Vec<u8> = []
+    let made = try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write(probe, empty)?
+    }
+    let _ = try std.sys.Fs.remove(probe)
+    made.is_ok()
+}
+
 pub fn http_get(url: str, accept: str, opts: HttpOptions) -> HttpResult
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks }
     fails { HttpError }
@@ -528,7 +554,7 @@ pub fn http_get(url: str, accept: str, opts: HttpOptions) -> HttpResult
         .None => http_get_curl(req_url, accept, opts)?
     }
 
-    if use_cache && final_res.status == 200u16 {
+    if use_cache && final_res.status == 200u16 && !is_damaged_json(final_res) {
         write_http_cache(opts.cache_dir, req_url, accept, final_res)
     }
     final_res
@@ -741,17 +767,27 @@ pub fn download_to_cache_fast(
         verify_download_hashes(url, res.body.view_of(), frag_hash, index_hashes)?
     }
 
-    try {
+    let saved = try {
         std.sys.Fs.make_dir_all(target_dir)?
         write_cache_file(cache_path, res.body.view_of())?
+    }
+    if saved.is_ok() {
+        return cache_path
+    }
+    // The cache is read-only or full: carry on from the temporary directory, as with --no-cache-dir.
+    let tmp_dir = archive_cache_dir(dl_opts)
+    let tmp_path = archive_cache_path(clean_url, tmp_dir)
+    try {
+        std.sys.Fs.make_dir_all(tmp_dir)?
+        write_cache_file(tmp_path, res.body.view_of())?
     } catch {
         io_err => fail HttpError {
             url: url.clone()
-            message: "failed to save downloaded file to $cache_path: ${std.text.show(io_err)}"
+            message: "failed to save downloaded file to $tmp_path: ${std.text.show(io_err)}"
         }
     }
 
-    cache_path
+    tmp_path
 }
 
 priv fn failed_request(move kind: http.RequestError) -> http.ClientError {

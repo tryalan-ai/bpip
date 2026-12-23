@@ -60,6 +60,12 @@ priv enum WarmJob {
     Archive(ArchiveItem)
 }
 
+/// What one job uncovered. `index_error` says why its index page could not be read.
+priv struct WarmResult {
+    pub jobs: Vec<WarmJob> = []
+    pub index_error: Option<(str, str)> = .None
+}
+
 priv fn is_exact_pin(spec: SpecifierSet) -> bool {
     for s in spec.specs {
         if s.op == SpecOp.Equal && !s.wildcard {
@@ -70,16 +76,19 @@ priv fn is_exact_pin(spec: SpecifierSet) -> bool {
 }
 
 /// Fetch one index page and its best candidate's metadata; answer the work that brings in.
-priv fn warm_package(item: WarmItem, env: PythonEnv, cfg: IndexConfig, opts: ResolveOptions, wheel_first: bool) -> Vec<WarmJob> needs {
+priv fn warm_package(item: WarmItem, env: PythonEnv, cfg: IndexConfig, opts: ResolveOptions, wheel_first: bool) -> WarmResult needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
     std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
 } {
-    let found = (try fetch_package_candidates_for_env(item.name, env, cfg, opts.require_hashes)).ok()
-    let .Some(cands) = found else { return [] }
+    let cands: Vec<DistCandidate> = try {
+        fetch_package_candidates_for_env(item.name, env, cfg, opts.require_hashes)?
+    } catch {
+        HttpError { url: _, message } => return WarmResult { index_error: .Some((item.name.clone(), message)) }
+    }
     let ranked = filter_and_rank_candidates(cands.view_of(), item.spec, env, opts)
     if ranked.len() == 0 || ranked[0].metadata_url.is_none() {
         // Without published metadata this would download an archive that may never be chosen.
-        return []
+        return WarmResult {}
     }
     let best = ranked[0].clone()
     let jobs: Vec<WarmJob> = []
@@ -100,7 +109,7 @@ priv fn warm_package(item: WarmItem, env: PythonEnv, cfg: IndexConfig, opts: Res
             jobs.push(.Archive(archive))
         }
     }
-    let .Some(meta) = fetch_candidate_metadata(best, cfg) else { return jobs }
+    let .Some(meta) = fetch_candidate_metadata(best, cfg) else { return WarmResult { jobs } }
     if !opts.no_deps {
         for raw in meta.requires_dist {
             let .Some(req) = (try parse_requirement(raw)).ok() else { continue }
@@ -115,7 +124,7 @@ priv fn warm_package(item: WarmItem, env: PythonEnv, cfg: IndexConfig, opts: Res
             jobs.push(.Package(WarmItem { name: req.normalized_name.clone(), spec: req.specifiers.clone(), extras: req.extras.clone() }))
         }
     }
-    jobs
+    WarmResult { jobs }
 }
 
 priv fn warm_archive(item: ArchiveItem, unpack: bool, opts: HttpOptions) needs {
@@ -139,7 +148,7 @@ priv struct WarmContext {
     pub locked: bool
 }
 
-priv fn run_warm_job(job: WarmJob, ctx: WarmContext) -> Vec<WarmJob> needs {
+priv fn run_warm_job(job: WarmJob, ctx: WarmContext) -> WarmResult needs {
     std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
     std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
 } {
@@ -148,14 +157,14 @@ priv fn run_warm_job(job: WarmJob, ctx: WarmContext) -> Vec<WarmJob> needs {
             .Package(item) => warm_package(item, ctx.env, ctx.cfg, ctx.opts, ctx.locked)
             .Archive(item) => {
                 warm_archive(item, ctx.opts.will_install, ctx.cfg.http)
-                []
+                WarmResult {}
             }
         }
     }
 }
 
 /// Run one job from `todo`, which holds at least one per running task, and send back what it found.
-priv fn take_warm_job(todo: std.sync.Channel<WarmJob>, done: std.sync.Channel<Vec<WarmJob>>, ctx: WarmContext) needs {
+priv fn take_warm_job(todo: std.sync.Channel<WarmJob>, done: std.sync.Channel<WarmResult>, ctx: WarmContext) needs {
     std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
     std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
 } {
@@ -164,12 +173,13 @@ priv fn take_warm_job(todo: std.sync.Channel<WarmJob>, done: std.sync.Channel<Ve
 }
 
 /// Run `queue` and all the work it uncovers, `PREFETCH_WIDTH` jobs at a time.
-/// Each package runs once; `seen` starts with the names the solver settles without the index.
-priv fn run_warm_jobs(move queue: Vec<WarmJob>, move seen: Set<str>, ctx: WarmContext) needs {
+/// Returns why index pages could not be read, by package. Each package runs once; `seen` starts with the names the solver settles without the index.
+priv fn run_warm_jobs(move queue: Vec<WarmJob>, move seen: Set<str>, ctx: WarmContext) -> Map<str, str> needs {
     std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
     std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
 } {
-    let done: std.sync.Channel<Vec<WarmJob>> = std.sync.Channel.new(0u64)
+    let index_errors: Map<str, str> = Map.new()
+    let done: std.sync.Channel<WarmResult> = std.sync.Channel.new(0u64)
     let todo: std.sync.Channel<WarmJob> = std.sync.Channel.new(0u64)
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
@@ -186,7 +196,11 @@ priv fn run_warm_jobs(move queue: Vec<WarmJob>, move seen: Set<str>, ctx: WarmCo
             }
             let .Some(found) = (try done.recv()).ok() else { break }
             running -= 1
-            for job in move found {
+            let WarmResult { jobs, index_error } = move found
+            if index_error is .Some((name, message)) {
+                index_errors.insert(name, message)
+            }
+            for job in move jobs {
                 let fresh = match job {
                     .Package(item) => seen.insert(item.name.clone())
                     .Archive(_) => true
@@ -202,9 +216,10 @@ priv fn run_warm_jobs(move queue: Vec<WarmJob>, move seen: Set<str>, ctx: WarmCo
     }
     std.sync.Channel.release(move todo)
     std.sync.Channel.release(move done)
+    index_errors
 }
 
-/// Fill the on-disk caches for the dependency graph below `roots`.
+/// Fill the on-disk caches for the dependency graph below `roots`, and return the index errors met.
 /// `skip` names packages the solver will settle without the index.
 priv fn warm_resolution_caches(
     move roots: Vec<WarmItem>,
@@ -212,12 +227,12 @@ priv fn warm_resolution_caches(
     env: PythonEnv,
     cfg: IndexConfig,
     opts: ResolveOptions
-) needs {
+) -> Map<str, str> needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random,
     std.sys.TlsRoots, http.HostLookup, http.Client, std.tasks.Tasks
 } {
-    if cfg.no_index || cfg.http.no_cache || cfg.http.cache_dir.is_empty() {
-        return
+    if cfg.no_index || cfg.http.no_cache || cfg.http.cache_dir.is_empty() || !cache_is_writable(cfg.http.cache_dir) {
+        return Map.new()
     }
     let jobs: Vec<WarmJob> = []
     let locked = roots.len() > PREFETCH_WIDTH
@@ -262,11 +277,11 @@ priv fn warm_archive_cache(
             required_hashes: lookup_pkg_hashes(pkg.normalized_name, hash_map)
         }))
     }
-    if jobs.len() == 0 {
+    if jobs.len() == 0 || !cache_is_writable(cfg.http.cache_dir) {
         return
     }
     let ctx = WarmContext { vars: std.sys.Env.snapshot(), env: env.clone(), cfg: cfg.clone(), opts: opts.clone(), locked: false }
-    run_warm_jobs(move jobs, Set.new(), ctx)
+    let _ = run_warm_jobs(move jobs, Set.new(), ctx)
 }
 
 test "only an exact pin is downloaded before the solver runs" {

@@ -211,3 +211,63 @@ test "cached wheel names drop the URL hash" {
     assert cached_wheel_filename("$h-six-1.17.0-py2.py3-none-any.whl") == "six-1.17.0-py2.py3-none-any.whl"
     assert cached_wheel_filename("six-1.17.0-py2.py3-none-any.whl") == "six-1.17.0-py2.py3-none-any.whl"
 }
+
+test "an unpacked tree with a missing entry is unpacked again" {
+    provide { std.sys.Host, DarwinClone, FastClone.Darwin } {
+        let tmp = std.r#test.TempDir.with_prefix("bpip-damaged")?
+        let cache = std.path.join(tmp.path(), "cache")
+        let wheel = write_cached_wheel(cache, "dmg", [("dmg.py", "x")])
+        assert install_to(wheel, std.path.join(tmp.path(), "first"), cache)
+        let .Some(meta) = load_cached_wheel_meta(wheel, cache) else { assert false; return }
+        assert (try std.sys.Fs.remove(std.path.join(meta.u_dir, "root/dmg.py"))).is_ok()
+        assert load_cached_wheel_meta(wheel, cache).is_none()
+        let again = std.path.join(tmp.path(), "again")
+        assert install_to(wheel, again, cache)
+        assert text_at(again, "dmg.py") == "x"
+        std.r#test.TempDir.close(move tmp)?
+    }
+}
+
+test "an unusable cache directory does not stop an install" {
+    provide { std.sys.Host, DarwinClone, FastClone.Darwin } {
+        let tmp = std.r#test.TempDir.with_prefix("bpip-nocache")?
+        let wheel = write_cached_wheel(tmp.path(), "ncd", [("ncd.py", "x")])
+        // A file where the cache directory should be fails every write, even for root.
+        let blocked = std.path.join(tmp.path(), "blocked")
+        assert (try std.sys.Fs.write(blocked, std.bytes.of_str(""))).is_ok()
+        assert !cache_is_writable(blocked)
+        assert cache_is_writable(tmp.path())
+        let site = std.path.join(tmp.path(), "site")
+        assert install_to(wheel, site, blocked)
+        assert text_at(site, "ncd.py") == "x"
+        std.r#test.TempDir.close(move tmp)?
+    }
+}
+
+test "a wheel with damaged file data fails verification" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bpip-verify")?
+        let body = std.text.repeat("value = 12345\n", 400)
+        let wheel = write_cached_wheel(tmp.path(), "crc", [("crc.py", body)])
+        assert (try verify_wheel(wheel)).is_ok()
+        let bytes = (try std.sys.Fs.read(wheel)).ok() ?? []
+        // The first member's data starts after its 30-byte header and 6-byte name.
+        for i in 40..50 {
+            bytes[i] = 0xffu8
+        }
+        assert (try std.sys.Fs.write(wheel, bytes)).is_ok()
+        assert (try verify_wheel(wheel)).is_err()
+        std.r#test.TempDir.close(move tmp)?
+    }
+}
+
+priv fn json_reply(kind: str, body: str) -> HttpResult {
+    HttpResult { status: 200u16, content_type: kind.clone(), body: std.bytes.of_str(body), final_url: "" }
+}
+
+test "cut-short JSON replies are not trusted" {
+    assert !is_damaged_json(json_reply("application/vnd.pypi.simple.v1+json", "{\"files\": []}\n"))
+    assert is_damaged_json(json_reply("application/vnd.pypi.simple.v1+json", "{\"files\": [tru"))
+    assert is_damaged_json(json_reply("application/json", ""))
+    assert !is_damaged_json(json_reply("text/html", "<html>"))
+}
