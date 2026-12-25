@@ -633,6 +633,46 @@ test "pep508 marker version comparisons and dotted aliases" {
     assert !eval_marker(m_dot, lin, "")
 }
 
+test "pep508 marker platform_release compares as a version" {
+    let mac = macos_arm64_env()
+    let lin = linux_x86_env()
+    let win = win_py37_env()
+
+    // pyobjc gates its frameworks on the Darwin release like this
+    let ge9 = parse_marker("platform_release >= \"9.0\"")?
+    assert eval_marker(ge9, mac, "")
+    assert !eval_marker(ge9, lin, "")
+    assert eval_marker(ge9, win, "")
+
+    let lt20 = parse_marker("platform_release < \"20\"")?
+    assert !eval_marker(lt20, mac, "")
+    assert eval_marker(lt20, lin, "")
+
+    let literal_left = parse_marker("\"9.0\" <= platform_release")?
+    assert eval_marker(literal_left, mac, "")
+    assert !eval_marker(literal_left, lin, "")
+
+    // A distro kernel release is not a PEP 440 version: pip matches no version specifier
+    let distro = linux_x86_env()
+    distro.platform_release = "6.8.0-45-generic"
+    let ge20 = parse_marker("platform_release >= \"20.0\"")?
+    let ne20 = parse_marker("platform_release != \"20.0\"")?
+    let exact = parse_marker("platform_release === \"6.8.0-45-generic\"")?
+    let contains = parse_marker("\"generic\" in platform_release")?
+    assert !eval_marker(ge20, distro, "")
+    assert !eval_marker(ne20, distro, "")
+    assert eval_marker(exact, distro, "")
+    assert eval_marker(contains, distro, "")
+
+    // Untagged CPython build: `3.10.12+` still compares as a version
+    let untagged = linux_x86_env()
+    untagged.python_full_version = "3.10.12+"
+    let ge38 = parse_marker("python_full_version >= \"3.8\"")?
+    let ge311 = parse_marker("python_full_version >= \"3.11\"")?
+    assert eval_marker(ge38, untagged, "")
+    assert !eval_marker(ge311, untagged, "")
+}
+
 test "pep508 marker nested boolean expressions and precedence" {
     let mac = macos_arm64_env()
     let lin = linux_x86_env()

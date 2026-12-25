@@ -232,8 +232,12 @@ pub fn parse_marker(input: str) -> MarkerExpr fails { RequirementParseError } {
     expr
 }
 
+/// Marker variables compared as PEP 440 versions (pip's `MARKERS_REQUIRING_VERSION`).
 priv fn is_version_var(name: str) -> bool {
-    name == "python_version" || name == "python_full_version" || name == "implementation_version"
+    name == "python_version"
+        || name == "python_full_version"
+        || name == "implementation_version"
+        || name == "platform_release"
 }
 
 priv fn lookup_marker_var(name: str, env: MarkerEnv, extra: str) -> str {
@@ -247,7 +251,11 @@ priv fn lookup_marker_var(name: str, env: MarkerEnv, extra: str) -> str {
     if name == "platform_system" { return env.platform_system.clone() }
     if name == "platform_version" || name == "platform.version" { return env.platform_version.clone() }
     if name == "python_version" { return env.python_version.clone() }
-    if name == "python_full_version" { return env.python_full_version.clone() }
+    if name == "python_full_version" {
+        // Untagged CPython builds report `3.15.0a2+`; pip appends `local` to make it valid PEP 440
+        let full = env.python_full_version.clone()
+        return if full.ends_with("+") { "${full}local" } else { full }
+    }
     if name == "implementation_name" { return env.implementation_name.clone() }
     if name == "implementation_version" { return env.implementation_version.clone() }
     if name == "extra" { return extra.clone() }
@@ -293,8 +301,12 @@ priv fn eval_marker_cmp(lv: str, rv: str, op: MarkerOp, as_ver: bool, is_extra: 
         }
         let cand_res = try parse_version(lv)
         let spec_res = try parse_specifier("$spec_op$rv")
-        if cand_res is .Ok(cv) && spec_res is .Ok(sp) {
-            return sp.contains(cv)
+        if spec_res is .Ok(sp) {
+            if cand_res is .Ok(cv) {
+                return sp.contains(cv)
+            }
+            // `6.8.0-45-generic` is not a PEP 440 version: like pip, only `===` can match it
+            return op is .Arbitrary && eq_ascii_icase(lv, sp.raw_version)
         }
     }
     let ord = cmp_ascii_lex(lv, rv)
