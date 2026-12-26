@@ -192,7 +192,7 @@ priv fn format_direct_url_freeze(dist: InstalledDist, du: DirectUrl) -> str {
             out.push_str("-e ")
             out.push_str(du.vcs)
             out.push_byte('+')
-            out.push_str(du.url)
+            out.push_str(redact_auth_from_url(du.url))
             if !du.commit_id.is_empty() {
                 out.push_byte('@')
                 out.push_str(du.commit_id)
@@ -202,7 +202,7 @@ priv fn format_direct_url_freeze(dist: InstalledDist, du: DirectUrl) -> str {
             }
             out.push_str("#egg=")
             out.push_str(dist.name)
-            return out.to_str() ?? "-e ${du.url}"
+            return out.to_str() ?? "-e ${redact_auth_from_url(du.url)}"
         }
         if du.url.starts_with("file://") {
             let p = strip_file_scheme(du.url)
@@ -221,7 +221,7 @@ priv fn format_direct_url_freeze(dist: InstalledDist, du: DirectUrl) -> str {
         out.push_str(" @ ")
         out.push_str(du.vcs)
         out.push_byte('+')
-        out.push_str(du.url)
+        out.push_str(redact_auth_from_url(du.url))
         if !du.commit_id.is_empty() {
             out.push_byte('@')
             out.push_str(du.commit_id)
@@ -229,9 +229,9 @@ priv fn format_direct_url_freeze(dist: InstalledDist, du: DirectUrl) -> str {
             out.push_byte('@')
             out.push_str(du.requested_revision)
         }
-        return out.to_str() ?? "${dist.name} @ ${du.url}"
+            return out.to_str() ?? "${dist.name} @ ${redact_auth_from_url(du.url)}"
     }
-    "${dist.name} @ ${du.url}"
+    "${dist.name} @ ${redact_auth_from_url(du.url)}"
 }
 
 priv fn format_freeze_line(dist: InstalledDist) -> str {
@@ -307,7 +307,7 @@ priv fn build_index_config(
         extra_index_urls: eff_extra
         find_links: eff_find_links
         no_index: eff_no_index
-        http: make_http_options(g, [])
+        http: http_options_with_index_auth(make_http_options(g, []), eff_index, eff_extra.view_of(), eff_find_links.view_of())
     }
 }
 
@@ -1436,7 +1436,7 @@ priv fn push_json_meta_arr_field(
 priv fn push_json_direct_url(mut out: std.bytes.Bytes, du: DirectUrl) {
     out.push_str("{\n")
     out.push_str("        \"url\": ")
-    json_push_str(mut out, du.url)
+    json_push_str(mut out, redact_auth_from_url(du.url))
     if !du.vcs.is_empty() {
         out.push_str(",\n        \"vcs_info\": {\n")
         out.push_str("          \"vcs\": ")

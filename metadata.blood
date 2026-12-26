@@ -655,7 +655,7 @@ pub fn format_direct_url(du: DirectUrl) -> str {
 
     if !du.vcs.is_empty() {
         out.push_str("\"url\": ")
-        push_json_string(mut out, du.url)
+        push_json_string(mut out, redact_auth_from_url(du.url))
         out.push_str(", \"vcs_info\": {")
         let first_field = true
         if !du.commit_id.is_empty() {
@@ -697,17 +697,17 @@ pub fn format_direct_url(du: DirectUrl) -> str {
             }
         }
         out.push_str("}, \"url\": ")
-        push_json_string(mut out, du.url)
+        push_json_string(mut out, redact_auth_from_url(du.url))
     } else if du.editable || du.url.starts_with("file://") {
         if du.editable {
             out.push_str("\"dir_info\": {\"editable\": true}, \"url\": ")
         } else {
             out.push_str("\"dir_info\": {}, \"url\": ")
         }
-        push_json_string(mut out, du.url)
+        push_json_string(mut out, redact_auth_from_url(du.url))
     } else {
         out.push_str("\"archive_info\": {}, \"url\": ")
-        push_json_string(mut out, du.url)
+        push_json_string(mut out, redact_auth_from_url(du.url))
     }
 
     out.push_byte('}')

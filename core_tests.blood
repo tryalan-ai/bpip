@@ -930,3 +930,137 @@ test "pep425 build_tag_rank_map and wheel_rank_in_map priority ranking" {
     }
     assert wheel_rank_in_map(w_win, rank_map) is .None
 }
+
+// ============================================================================
+// Private index authentication
+// ============================================================================
+
+test "url userinfo parsing percent-decodes credentials" {
+    match url_userinfo("https://user:pass@host/simple/") {
+        .Some((u, p)) => {
+            assert u == "user"
+            assert p == "pass"
+        }
+        .None => assert false
+    }
+    match url_userinfo("https://token@host/simple/") {
+        .Some((u, p)) => {
+            assert u == "token"
+            assert p == ""
+        }
+        .None => assert false
+    }
+    match url_userinfo("https://:pass@host/simple/") {
+        .Some((u, p)) => {
+            assert u == ""
+            assert p == "pass"
+        }
+        .None => assert false
+    }
+    match url_userinfo("https://user%40x:p%3Ass%2F%25@host/simple/") {
+        .Some((u, p)) => {
+            assert u == "user@x"
+            assert p == "p:ss/%"
+        }
+        .None => assert false
+    }
+    assert url_userinfo("https://host/simple/").is_none()
+    assert url_has_userinfo("https://user:pass@host/simple/")
+    assert !url_has_userinfo("https://host/simple/")
+}
+
+test "redact_auth_from_url matches pip password masking" {
+    assert redact_auth_from_url("https://user:pass@host/simple/") == "https://user:****@host/simple/"
+    assert redact_auth_from_url("https://token@host/simple/") == "https://****@host/simple/"
+    assert redact_auth_from_url("https://:pass@host/simple/") == "https://:****@host/simple/"
+    assert redact_auth_from_url("https://user%40x:p%3Ass@host/simple/") == "https://user%40x:****@host/simple/"
+    assert redact_auth_from_url("http://127.0.0.1:8080/simple/") == "http://127.0.0.1:8080/simple/"
+    assert remove_auth_from_url("https://user:pass@host/simple/") == "https://host/simple/"
+    assert remove_auth_from_url("https://token@host/simple/") == "https://host/simple/"
+    let leaked = redact_auth_in_text("ERROR: Failed downloading https://user:s3cret@host/pkg.whl: boom")
+    assert !leaked.contains("s3cret")
+    assert leaked.contains("https://user:****@host/pkg.whl")
+}
+
+test "basic auth header uses padded standard base64" {
+    assert base64_encode(std.bytes.of_str("user:pass").view_of()) == "dXNlcjpwYXNz"
+    assert basic_auth_header("user", "pass") == "Basic dXNlcjpwYXNz"
+    assert basic_auth_header("token", "") == "Basic dG9rZW46"
+}
+
+test "authorization is stripped on cross-host, port, and https downgrade redirects" {
+    assert should_strip_auth_on_redirect("https://a.example/x", "https://b.example/x")
+    assert should_strip_auth_on_redirect("http://127.0.0.1:1/x", "http://127.0.0.1:2/x")
+    assert should_strip_auth_on_redirect("https://example.com/x", "http://example.com/x")
+    assert !should_strip_auth_on_redirect("https://example.com/a", "https://example.com/b")
+    assert !should_strip_auth_on_redirect("http://example.com/a", "https://example.com/b")
+}
+
+test "netrc parser handles machine, default, comments, quotes, and macdef" {
+    let text = """
+# leading comment
+machine example.com login "user name" password "p@ss word" account ignored
+machine other.com
+  login bob
+  password secret
+macdef init
+ftp login
+more
+
+default login defuser password defpass
+"""
+    let hosts = parse_netrc(text)
+    match hosts.get_cloned("example.com") {
+        .Some(e) => {
+            assert e.login == "user name"
+            assert e.password == "p@ss word"
+        }
+        .None => assert false
+    }
+    match hosts.get_cloned("other.com") {
+        .Some(e) => {
+            assert e.login == "bob"
+            assert e.password == "secret"
+        }
+        .None => assert false
+    }
+    match hosts.get_cloned("default") {
+        .Some(e) => {
+            assert e.login == "defuser"
+            assert e.password == "defpass"
+        }
+        .None => assert false
+    }
+    assert parse_netrc("not-a-valid-netrc").len() == 0
+}
+
+test "netrc search paths prefer NETRC then home files" {
+    let override_paths = netrc_search_paths(.Some("/tmp/custom-netrc"), "/home/me")
+    assert override_paths.len() == 1
+    assert override_paths[0] == "/tmp/custom-netrc"
+    let home_paths = netrc_search_paths(.None, "/home/me")
+    assert home_paths.len() == 2
+    assert home_paths[0] == "/home/me/.netrc"
+    assert home_paths[1] == "/home/me/_netrc"
+    assert netrc_search_paths(.None, "").len() == 0
+}
+
+test "missing netrc file is a graceful fallback" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bpip-netrc-miss")?
+        let missing = std.path.join(tmp.path(), "does-not-exist")
+        let patch = std.sys.EnvPatch.new()
+        let patch2 = (try patch.set("NETRC", missing)).ok() ?? std.sys.EnvPatch.new()
+        provide { std.sys.Env.Overlay(move patch2) } {
+            assert netrc_auth_for_host("example.com").is_none()
+        }
+        std.r#test.TempDir.close(move tmp)?
+    }
+}
+
+test "format_direct_url redacts embedded credentials" {
+    let du = DirectUrl { url: "https://user:s3cret@host/pkg-1.0-py3-none-any.whl" }
+    let text = format_direct_url(du)
+    assert !text.contains("s3cret")
+    assert text.contains("https://user:****@host/pkg-1.0-py3-none-any.whl")
+}

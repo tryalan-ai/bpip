@@ -16,6 +16,8 @@ pub struct HttpOptions {
     pub client_cert: str = ""
     pub trusted_hosts: Vec<str> = []
     pub extra_headers: Vec<(str, str)> = []
+    /// Index / find-links URLs whose embedded credentials apply to matching hosts.
+    pub auth_urls: Vec<str> = []
 }
 
 @derive(Eq)
@@ -85,7 +87,8 @@ priv fn sanitize_header_line(s: str) -> str {
 }
 
 priv fn http_cache_key(url: str, accept: str) -> str {
-    let raw = if accept.is_empty() { url.clone() } else { "$url\n$accept" }
+    let safe = redact_auth_from_url(url)
+    let raw = if accept.is_empty() { safe } else { "$safe\n$accept" }
     sha256_str(raw)
 }
 
@@ -143,7 +146,7 @@ priv fn read_http_cache(cache_dir: str, url: str, accept: str) -> Option<HttpRes
         status: 200u16
         content_type
         body: std.bytes.Bytes.into_vec(move body_buf)
-        final_url
+        final_url: redact_auth_from_url(final_url)
     })
 }
 
@@ -178,7 +181,7 @@ priv fn write_http_cache(cache_dir: str, url: str, accept: str, res: HttpResult)
     let key = http_cache_key(url, accept)
     let path = std.path.join(dir, key)
     let ct = sanitize_header_line(res.content_type)
-    let fu = sanitize_header_line(res.final_url)
+    let fu = sanitize_header_line(redact_auth_from_url(res.final_url))
     let cap = HTTP_CACHE_MAGIC.len() + ct.len() + 1 + fu.len() + 1 + res.body.len()
     let buf = std.bytes.Bytes.with_capacity(cap)
     buf.push_str(HTTP_CACHE_MAGIC)
@@ -292,20 +295,21 @@ priv fn http_get_libcurl_once(
 
 /// Perform an HTTP/2 GET via the multiplexed libcurl reactor, retrying stalled connects quickly.
 priv fn http_get_libcurl(req_url: str, accept: str, opts: HttpOptions) -> HttpResult
-    needs { FastHttp }
+    needs { FastHttp, std.sys.Env, std.sys.Fs }
     fails { HttpError }
 {
     let t_secs = if opts.timeout_secs > 0 { opts.timeout_secs } else { 15u64 }
     let t_ms = t_secs * 1000u64
-    let extra_hdrs = join_extra_headers(opts.extra_headers.view_of())
-    let insecure = url_matches_trusted_host(req_url, opts.trusted_hosts.view_of())
+    let (wire_url, auth_headers) = prepare_request_auth(req_url, opts)
+    let extra_hdrs = join_extra_headers(auth_headers.view_of())
+    let insecure = url_matches_trusted_host(wire_url, opts.trusted_hosts.view_of())
 
     for budget in FAST_CONNECT_MS {
         if budget >= t_ms {
             break
         }
         let (st, ct, final_url, body) = http_get_libcurl_once(
-            req_url,
+            wire_url,
             accept,
             extra_hdrs,
             insecure,
@@ -318,19 +322,19 @@ priv fn http_get_libcurl(req_url: str, accept: str, opts: HttpOptions) -> HttpRe
                 status: st.to_u16()
                 content_type: ct
                 body
-                final_url
+                final_url: redact_auth_from_url(final_url)
             }
         }
         if !is_fast_connect_timeout(st) {
             fail HttpError {
-                url: req_url.clone()
+                url: redact_auth_from_url(req_url)
                 message: curl_error_message(st)
             }
         }
     }
 
     let (st, ct, final_url, body) = http_get_libcurl_once(
-        req_url,
+        wire_url,
         accept,
         extra_hdrs,
         insecure,
@@ -343,11 +347,11 @@ priv fn http_get_libcurl(req_url: str, accept: str, opts: HttpOptions) -> HttpRe
             status: st.to_u16()
             content_type: ct
             body
-            final_url
+            final_url: redact_auth_from_url(final_url)
         }
     }
     fail HttpError {
-        url: req_url.clone()
+        url: redact_auth_from_url(req_url)
         message: curl_error_message(st)
     }
 }
@@ -360,16 +364,17 @@ pub fn http_submit_batch_req(
     accept: str,
     opts: HttpOptions,
     connect_ms: u64
-) -> i32 needs { FastHttp } {
+) -> i32 needs { FastHttp, std.sys.Env, std.sys.Fs } {
     let t_secs = if opts.timeout_secs > 0 { opts.timeout_secs } else { 15u64 }
     let idle_ms = t_secs * 1000u64
     let accept_val = if accept.is_empty() { "*/*" } else { accept.clone() }
-    let extra_hdrs = join_extra_headers(opts.extra_headers.view_of())
-    let insecure = url_matches_trusted_host(req_url, opts.trusted_hosts.view_of())
+    let (wire_url, auth_headers) = prepare_request_auth(req_url, opts)
+    let extra_hdrs = join_extra_headers(auth_headers.view_of())
+    let insecure = url_matches_trusted_host(wire_url, opts.trusted_hosts.view_of())
     FastHttp.batch_submit(
         batch_h,
         tag,
-        req_url,
+        wire_url,
         accept_val,
         BPIP_USER_AGENT,
         extra_hdrs,
@@ -385,8 +390,9 @@ pub fn http_submit_batch_req(
 
 /// Fire-and-forget HTTP/2 connection warm-up (e.g. pre-dialling `files.pythonhosted.org` at t=0).
 pub fn http_preconnect_origin(origin_url: str, opts: HttpOptions) needs { FastHttp } {
-    let insecure = url_matches_trusted_host(origin_url, opts.trusted_hosts.view_of())
-    FastHttp.preconnect(origin_url, BPIP_USER_AGENT, opts.proxy, opts.cert, opts.client_cert, insecure)
+    let wire = remove_auth_from_url(origin_url)
+    let insecure = url_matches_trusted_host(wire, opts.trusted_hosts.view_of())
+    FastHttp.preconnect(wire, BPIP_USER_AGENT, opts.proxy, opts.cert, opts.client_cert, insecure)
 }
 
 /// Verify in-memory downloaded archive bytes and atomically persist them into the wheel cache.
@@ -414,7 +420,7 @@ pub fn save_verified_archive_bytes(
         return cache_path
     }
     fail HttpError {
-        url: url.clone()
+        url: redact_auth_from_url(url)
         message: "failed writing archive to cache '$cache_path'"
     }
 }
@@ -456,7 +462,7 @@ pub fn cache_is_writable(cache_dir: str) -> bool needs { std.sys.Fs } {
 }
 
 pub fn http_get(url: str, accept: str, opts: HttpOptions) -> HttpResult
-    needs { std.sys.Fs, std.sys.Clock, FastHttp }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, FastHttp }
     fails { HttpError }
 {
     let req_url = strip_url_fragment(url)
@@ -499,7 +505,7 @@ pub fn http_get(url: str, accept: str, opts: HttpOptions) -> HttpResult
         .Some(r) => move r
         .None => match move last_err {
             .Some(e) => fail e
-            .None => fail HttpError { url: req_url.clone(), message: "HTTP request failed" }
+            .None => fail HttpError { url: redact_auth_from_url(req_url), message: "HTTP request failed" }
         }
     }
 
@@ -565,7 +571,7 @@ priv fn verify_download_hashes(
         if got_opt is .Some(got) {
             if !eq_ascii_icase(got, want) {
                 fail HttpError {
-                    url: url.clone()
+                    url: redact_auth_from_url(url)
                     message: "THESE PACKAGES DO NOT MATCH THE HASHES: expected $norm_alg=$want, got $got"
                 }
             }
@@ -597,9 +603,10 @@ priv fn verify_download_hashes(
             }
         }
         if supported_seen && !matched {
+            let safe_url = redact_auth_from_url(url)
             fail HttpError {
-                url: url.clone()
-                message: "THESE PACKAGES DO NOT MATCH THE HASHES for $url"
+                url: safe_url.clone()
+                message: "THESE PACKAGES DO NOT MATCH THE HASHES for $safe_url"
             }
         }
     }
@@ -621,8 +628,9 @@ priv fn archive_cache_dir(opts: HttpOptions) -> str needs { std.sys.Env } {
 }
 
 priv fn archive_cache_path(clean_url: str, dir: str) -> str {
-    let fname = sanitize_cache_filename(url_filename(clean_url))
-    std.path.join(dir, "${sha256_str(clean_url)}-$fname")
+    let safe = redact_auth_from_url(clean_url)
+    let fname = sanitize_cache_filename(url_filename(safe))
+    std.path.join(dir, "${sha256_str(safe)}-$fname")
 }
 
 pub fn archive_is_cached(url: str, opts: HttpOptions) -> bool needs { std.sys.Fs, std.sys.Env } {
@@ -659,7 +667,7 @@ pub fn download_to_cache_fast(
                 std.sys.Fs.read(local)?
             } catch {
                 io_err => fail HttpError {
-                    url: url.clone()
+                    url: redact_auth_from_url(url)
                     message: "failed to read local file $local: ${std.text.show(io_err)}"
                 }
             }
@@ -701,12 +709,14 @@ pub fn download_to_cache_fast(
         client_cert: opts.client_cert.clone()
         trusted_hosts: opts.trusted_hosts.clone()
         extra_headers: clone_str_pairs(opts.extra_headers.view_of())
+        auth_urls: clone_auth_urls(opts.auth_urls.view_of())
     }
     let res = http_get(clean_url, "*/*", dl_opts)?
     if res.status < 200u16 || res.status >= 300u16 {
+        let safe_url = redact_auth_from_url(clean_url)
         fail HttpError {
-            url: url.clone()
-            message: "HTTP ${res.status} error downloading $clean_url"
+            url: redact_auth_from_url(url)
+            message: "HTTP ${res.status} error downloading $safe_url"
         }
     }
 
@@ -731,7 +741,7 @@ pub fn download_to_cache_fast(
         write_cache_file(tmp_path, res.body.view_of())?
     } catch {
         io_err => fail HttpError {
-            url: url.clone()
+            url: redact_auth_from_url(url)
             message: "failed to save downloaded file to $tmp_path: ${std.text.show(io_err)}"
         }
     }
