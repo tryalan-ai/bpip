@@ -51,12 +51,14 @@ static int ficlone_cache_lookup(dev_t src_dev, dev_t dst_dev) {
         if (state == FICLONE_UNKNOWN) {
             return FICLONE_UNKNOWN;
         }
-        if (atomic_load_explicit(&slot->src_dev, memory_order_relaxed) == (unsigned long long)src_dev &&
+        /* A probing writer may still be storing src_dev/dst_dev. Do not read them. */
+        if (state == FICLONE_PROBING) {
+            continue;
+        }
+        if ((state == FICLONE_SUPPORTED || state == FICLONE_UNSUPPORTED) &&
+            atomic_load_explicit(&slot->src_dev, memory_order_relaxed) == (unsigned long long)src_dev &&
             atomic_load_explicit(&slot->dst_dev, memory_order_relaxed) == (unsigned long long)dst_dev) {
-            if (state == FICLONE_SUPPORTED || state == FICLONE_UNSUPPORTED) {
-                return state;
-            }
-            return FICLONE_UNKNOWN;
+            return state;
         }
     }
     return FICLONE_UNKNOWN;
@@ -79,7 +81,11 @@ static void ficlone_cache_store(dev_t src_dev, dev_t dst_dev, int state) {
             }
             cur = atomic_load_explicit(&slot->state, memory_order_acquire);
         }
-        if ((cur == FICLONE_SUPPORTED || cur == FICLONE_UNSUPPORTED || cur == FICLONE_PROBING) &&
+        /* Never read src_dev/dst_dev while another thread is still publishing them. */
+        if (cur == FICLONE_PROBING) {
+            continue;
+        }
+        if ((cur == FICLONE_SUPPORTED || cur == FICLONE_UNSUPPORTED) &&
             atomic_load_explicit(&slot->src_dev, memory_order_relaxed) == (unsigned long long)src_dev &&
             atomic_load_explicit(&slot->dst_dev, memory_order_relaxed) == (unsigned long long)dst_dev) {
             atomic_store_explicit(&slot->state, state, memory_order_release);
@@ -107,13 +113,19 @@ static int copy_single_file(const char *src, const char *dst, const struct stat 
 #endif
 
 #if defined(__linux__)
-    /* Unlink first so replacing dest never writes through a previous inode
-     * (including a hardlink back into the unpacked cache). */
-    if (unlink(dst) != 0 && errno != ENOENT) {
-        return -errno;
-    }
+    /* Fresh venvs have no dest yet: try link(2) first and only unlink on EEXIST,
+     * matching the macOS clonefile replace path. A later open/copy still unlinks
+     * dest so a failed hardlink never writes through an existing inode. */
     if (link(src, dst) == 0) {
         return 0;
+    }
+    if (errno == EEXIST) {
+        if (unlink(dst) != 0 && errno != ENOENT) {
+            return -errno;
+        }
+        if (link(src, dst) == 0) {
+            return 0;
+        }
     }
 #endif
 

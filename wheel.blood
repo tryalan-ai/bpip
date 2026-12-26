@@ -378,8 +378,23 @@ priv fn parse_entry_point_value(value: str) -> Option<(str, str)> {
     .Some((mod_name, attr_name))
 }
 
+priv fn unlink_if_present(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let removed = try std.sys.Fs.remove(path)
+    match removed {
+        .Ok(_) => {},
+        .Err(err) => {
+            if !(err.kind is .NotFound) {
+                fail err
+            }
+        },
+    }
+}
+
 priv fn write_file_checked(dest_path: str, data: [u8], executable: bool) needs { std.sys.Fs } fails { WheelError } {
     try {
+        // Unlink first so a hardlinked cache file (REQUESTED, direct_url.json, RECORD)
+        // is never truncated in place.
+        unlink_if_present(dest_path)?
         let fd = std.sys.Fs.open(dest_path, .Truncate)?
         defer std.sys.Fs.close_quiet(move fd)
         if data.len() > 0 {
@@ -695,8 +710,20 @@ priv fn append_file_checked(dest_path: str, data: [u8]) needs { std.sys.Fs } fai
     try {
         // Copy-on-write: Linux warm installs hardlink cache files, so an in-place
         // append would mutate the unpacked cache RECORD. Rewrite a private inode.
-        let existing = std.sys.Fs.read(dest_path)?
-        std.sys.Fs.remove(dest_path)?
+        // A missing dest is treated as empty so a damaged cache RECORD cannot
+        // crash the rewrite; the subsequent create still produces a private file.
+        let existing = match (try std.sys.Fs.read(dest_path)) {
+            .Ok(bytes) => bytes,
+            .Err(err) => {
+                if err.kind is .NotFound {
+                    let empty: Vec<u8> = []
+                    empty
+                } else {
+                    fail err
+                }
+            },
+        }
+        unlink_if_present(dest_path)?
         let fd = std.sys.Fs.open(dest_path, .Truncate)?
         defer std.sys.Fs.close_quiet(move fd)
         if existing.len() > 0 {
@@ -824,7 +851,7 @@ pub fn install_from_cached_meta(
         }
     }
 
-    // Single O_APPEND write to finish RECORD (zero read of base RECORD, zero SHA-256 recomputation!)
+    // Finish RECORD on a private inode so a hardlinked cache RECORD is never mutated.
     extra_records.push(RecordEntry { path: "${cmeta.dist_info}/RECORD", hash: "", size: "" })
     let extra_csv = format_record(extra_records.view_of())
     append_file_checked(std.path.join(dist_info_dir, "RECORD"), std.bytes.of_str(extra_csv).view_of())?
@@ -1334,7 +1361,7 @@ priv const COMPILE_BATCH: u64 = 64u64
 /// asks for hash-based files, which only `compileall` writes.
 priv const COMPILE_SCRIPT: str = "import os, sys\nsys.dont_write_bytecode = False\nif 'SOURCE_DATE_EPOCH' in os.environ:\n    import compileall\n    for p in sys.argv[1:]:\n        compileall.compile_file(p, quiet=2)\nelse:\n    import gc\n    from importlib.machinery import SourceFileLoader\n    gc.disable()\n    for p in sys.argv[1:]:\n        try:\n            SourceFileLoader('m', p).get_code('m')\n        except Exception:\n            pass\n"
 
-priv const COMPILE_STAGED_SCRIPT: str = "import gc, os, sys\nimport importlib._bootstrap_external as _be\nsys.pycache_prefix = None\ngc.disable()\nargs = sys.argv[1:]\nfor i in range(0, len(args), 2):\n    p, d = args[i], args[i + 1]\n    try:\n        st = os.stat(p)\n        with open(p, 'rb') as f:\n            src = f.read()\n        code = compile(src, d, 'exec', dont_inherit=True)\n        data = _be._code_to_timestamp_pyc(code, int(st.st_mtime), st.st_size)\n        cpath = _be.cache_from_source(p)\n        os.makedirs(os.path.dirname(cpath), exist_ok=True)\n        with open(cpath, 'wb') as out:\n            out.write(data)\n    except Exception:\n        pass\n"
+priv const COMPILE_STAGED_SCRIPT: str = "import gc, os, sys\nimport importlib._bootstrap_external as _be\nsys.pycache_prefix = None\ngc.disable()\nargs = sys.argv[1:]\nfor i in range(0, len(args), 2):\n    p, d = args[i], args[i + 1]\n    try:\n        st = os.stat(p)\n        with open(p, 'rb') as f:\n            src = f.read()\n        code = compile(src, d, 'exec', dont_inherit=True)\n        data = _be._code_to_timestamp_pyc(code, int(st.st_mtime), st.st_size)\n        cpath = _be.cache_from_source(p)\n        os.makedirs(os.path.dirname(cpath), exist_ok=True)\n        tmp = cpath + '.tmp'\n        with open(tmp, 'wb') as out:\n            out.write(data)\n        os.replace(tmp, cpath)\n    except Exception:\n        pass\n"
 
 /// Pre-compile `.pyc` bytecode inside `<u_dir>/root-pyc-<env.pyc_tag>/` once per `(wheel, python_magic)`
 /// so subsequent warm installs clone both `.py` and `__pycache__/*.pyc` in 1 syscall with zero Python spawns!

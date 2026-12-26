@@ -418,3 +418,22 @@ test "cached install rewrites RECORD without mutating the unpacked cache" {
         std.r#test.TempDir.close(move tmp)?
     }
 }
+
+test "cached install rewrites REQUESTED and direct_url without mutating the cache" {
+    provide { std.sys.Host, NativeClone, FastClone.Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bpip-meta")?
+        let cache = std.path.join(tmp.path(), "cache")
+        let site = std.path.join(tmp.path(), "site")
+        let wheel = write_cached_wheel(cache, "meta", [
+            ("meta.py", "x = 1\n"),
+            ("meta-1.0.dist-info/REQUESTED", "from-wheel\n"),
+            ("meta-1.0.dist-info/direct_url.json", "{\"url\":\"https://example.invalid/meta.whl\"}")
+        ])
+        assert install_to(wheel, site, cache)
+        let .Some(meta) = load_cached_wheel_meta(wheel, cache) else { assert false; return }
+        assert text_at(meta.u_dir, "root/meta-1.0.dist-info/REQUESTED") == "from-wheel\n"
+        assert text_at(meta.u_dir, "root/meta-1.0.dist-info/direct_url.json") == "{\"url\":\"https://example.invalid/meta.whl\"}"
+        assert text_at(site, "meta-1.0.dist-info/REQUESTED") == ""
+        std.r#test.TempDir.close(move tmp)?
+    }
+}
