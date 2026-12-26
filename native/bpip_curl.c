@@ -130,6 +130,17 @@ typedef struct CurlJob {
     int32_t status;
     char content_type[256];
     char final_url[4096];
+    char req_url[4096];
+    char accept[256];
+    char user_agent[256];
+    char extra_headers[4096];
+    char proxy[512];
+    char cert[512];
+    char client_cert[512];
+    int32_t insecure;
+    int64_t connect_timeout_ms;
+    int64_t total_timeout_ms;
+    int redirect_count;
 
     /* Sync mode (batch == NULL) */
     pthread_mutex_t mu;
@@ -151,6 +162,26 @@ struct CurlBatch {
     CurlJob *done_tail;
     int closed;
 };
+
+static void copy_str_safe(char *dst, size_t cap, const char *src) {
+    if (!dst || cap == 0 || dst == src) return;
+    snprintf(dst, cap, "%s", src ? src : "");
+}
+
+static int setup_easy_for_job(
+    CurlJob *job,
+    const char *url,
+    const char *accept,
+    const char *user_agent,
+    const char *extra_headers,
+    const char *proxy,
+    const char *cert,
+    const char *client_cert,
+    int32_t insecure,
+    int64_t connect_timeout_ms,
+    int64_t total_timeout_ms,
+    uint64_t max_bytes
+);
 
 static pthread_once_t g_reactor_once = PTHREAD_ONCE_INIT;
 static CURLM *g_multi = NULL;
@@ -185,6 +216,138 @@ static void finish_job(CurlJob *j, int32_t status) {
         pthread_cond_signal(&j->cond);
         pthread_mutex_unlock(&j->mu);
     }
+}
+
+static int ascii_ieq(const char *a, const char *b) {
+    if (!a || !b) return 0;
+    while (*a && *b) {
+        unsigned char ca = (unsigned char)*a++;
+        unsigned char cb = (unsigned char)*b++;
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + 32);
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + 32);
+        if (ca != cb) return 0;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static int ascii_istarts(const char *s, const char *prefix) {
+    if (!s || !prefix) return 0;
+    while (*prefix) {
+        unsigned char ca = (unsigned char)*s++;
+        unsigned char cb = (unsigned char)*prefix++;
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + 32);
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + 32);
+        if (ca != cb) return 0;
+    }
+    return 1;
+}
+
+/* Parse scheme/host/port from an absolute URL. Returns 0 on success. */
+static int url_origin(const char *url, char *scheme, size_t scheme_cap,
+                      char *host, size_t host_cap, int *port) {
+    if (!url || !scheme || !host || !port) return -1;
+    scheme[0] = '\0';
+    host[0] = '\0';
+    *port = 0;
+    const char *p = strstr(url, "://");
+    if (!p) return -1;
+    size_t slen = (size_t)(p - url);
+    if (slen == 0 || slen + 1 > scheme_cap) return -1;
+    memcpy(scheme, url, slen);
+    scheme[slen] = '\0';
+    p += 3;
+    const char *auth_end = p;
+    while (*auth_end && *auth_end != '/' && *auth_end != '?' && *auth_end != '#') auth_end++;
+    const char *at = NULL;
+    for (const char *q = p; q < auth_end; q++) {
+        if (*q == '@') at = q;
+    }
+    const char *host_start = at ? at + 1 : p;
+    if (host_start >= auth_end) return -1;
+    if (*host_start == '[') {
+        const char *rb = host_start + 1;
+        while (rb < auth_end && *rb != ']') rb++;
+        size_t hlen = (size_t)(rb - host_start + (rb < auth_end ? 1 : 0));
+        if (hlen + 1 > host_cap) hlen = host_cap - 1;
+        memcpy(host, host_start, hlen);
+        host[hlen] = '\0';
+        if (rb < auth_end && rb + 1 < auth_end && rb[1] == ':') {
+            *port = atoi(rb + 2);
+        }
+    } else {
+        const char *colon = NULL;
+        for (const char *q = host_start; q < auth_end; q++) {
+            if (*q == ':') colon = q;
+        }
+        const char *hend = colon ? colon : auth_end;
+        size_t hlen = (size_t)(hend - host_start);
+        if (hlen + 1 > host_cap) hlen = host_cap - 1;
+        memcpy(host, host_start, hlen);
+        host[hlen] = '\0';
+        if (colon && colon + 1 < auth_end) {
+            *port = atoi(colon + 1);
+        }
+    }
+    for (char *h = host; *h; h++) {
+        if (*h >= 'A' && *h <= 'Z') *h = (char)(*h + 32);
+    }
+    for (char *s = scheme; *s; s++) {
+        if (*s >= 'A' && *s <= 'Z') *s = (char)(*s + 32);
+    }
+    if (*port == 0) {
+        if (strcmp(scheme, "http") == 0) *port = 80;
+        else if (strcmp(scheme, "https") == 0) *port = 443;
+    }
+    return host[0] ? 0 : -1;
+}
+
+static int should_strip_auth_redirect(const char *old_url, const char *new_url) {
+    char oscheme[16], nscheme[16], ohost[256], nhost[256];
+    int oport = 0, nport = 0;
+    if (url_origin(old_url, oscheme, sizeof(oscheme), ohost, sizeof(ohost), &oport) != 0) return 1;
+    if (url_origin(new_url, nscheme, sizeof(nscheme), nhost, sizeof(nhost), &nport) != 0) return 1;
+    if (!ascii_ieq(ohost, nhost)) return 1;
+    if (strcmp(oscheme, "http") == 0 && strcmp(nscheme, "https") == 0 && oport == 80 && nport == 443) {
+        return 0;
+    }
+    if (strcmp(oscheme, nscheme) != 0) return 1;
+    if (oport != nport) return 1;
+    return 0;
+}
+
+static void strip_authorization_headers(char *headers, size_t cap) {
+    if (!headers || cap == 0 || !headers[0]) return;
+    char out[4096];
+    size_t o = 0;
+    const char *p = headers;
+    while (*p) {
+        const char *nl = strchr(p, '\n');
+        size_t l = nl ? (size_t)(nl - p) : strlen(p);
+        int drop = (l >= 14 && ascii_istarts(p, "authorization:"));
+        if (!drop && l > 0) {
+            if (o > 0 && o + 1 < sizeof(out)) out[o++] = '\n';
+            if (o + l >= sizeof(out)) l = sizeof(out) - 1 - o;
+            memcpy(out + o, p, l);
+            o += l;
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+    out[o] = '\0';
+    snprintf(headers, cap, "%s", out);
+}
+
+static int is_redirect_status(long code) {
+    return code == 301 || code == 302 || code == 303 || code == 307 || code == 308;
+}
+
+static void reset_job_body(CurlJob *j) {
+    free(j->mem.data);
+    j->mem.data = NULL;
+    j->mem.len = 0;
+    j->mem.cap = 0;
+    j->mem.overflow = 0;
+    j->content_type[0] = '\0';
 }
 
 static void *reactor_thread_main(void *arg) {
@@ -246,9 +409,44 @@ static void *reactor_thread_main(void *arg) {
                         long code = 0;
                         char *ct = NULL;
                         char *eff = NULL;
+                        char *redir = NULL;
                         p_curl_easy_getinfo(e, CURLINFO_RESPONSE_CODE, &code);
                         p_curl_easy_getinfo(e, CURLINFO_CONTENT_TYPE, &ct);
                         p_curl_easy_getinfo(e, CURLINFO_EFFECTIVE_URL, &eff);
+                        p_curl_easy_getinfo(e, CURLINFO_REDIRECT_URL, &redir);
+                        if (is_redirect_status(code) && redir && redir[0] && j->redirect_count < 10) {
+                            char next_url[4096];
+                            snprintf(next_url, sizeof(next_url), "%s", redir);
+                            int strip = should_strip_auth_redirect(j->req_url, next_url);
+                            p_curl_multi_remove_handle(g_multi, e);
+                            if (j->headers) {
+                                p_curl_slist_free_all(j->headers);
+                                j->headers = NULL;
+                            }
+                            p_curl_easy_cleanup(e);
+                            j->easy = NULL;
+                            reset_job_body(j);
+                            if (strip) {
+                                strip_authorization_headers(j->extra_headers, sizeof(j->extra_headers));
+                            }
+                            j->redirect_count += 1;
+                            if (setup_easy_for_job(
+                                    j, next_url, j->accept, j->user_agent, j->extra_headers,
+                                    j->proxy, j->cert, j->client_cert, j->insecure,
+                                    j->connect_timeout_ms, j->total_timeout_ms, j->mem.max_bytes) == 0) {
+                                CURLMcode mc2 = p_curl_multi_add_handle(g_multi, j->easy);
+                                if (mc2 == CURLM_OK) {
+                                    continue;
+                                }
+                            }
+                            if (j->easy) {
+                                p_curl_easy_cleanup(j->easy);
+                                j->easy = NULL;
+                            }
+                            finish_job(j, -1002);
+                            if (active > 0) active--;
+                            continue;
+                        }
                         final_status = (int32_t)code;
                         if (ct) snprintf(j->content_type, sizeof(j->content_type), "%s", ct);
                         if (eff) snprintf(j->final_url, sizeof(j->final_url), "%s", eff);
@@ -334,11 +532,25 @@ static int setup_easy_for_job(
 
     job->easy = easy;
     job->mem.max_bytes = max_bytes;
-    snprintf(job->final_url, sizeof(job->final_url), "%s", url ? url : "");
+    copy_str_safe(job->final_url, sizeof(job->final_url), url);
+    copy_str_safe(job->req_url, sizeof(job->req_url), url);
+    copy_str_safe(job->accept, sizeof(job->accept), accept);
+    copy_str_safe(job->user_agent, sizeof(job->user_agent), user_agent);
+    copy_str_safe(job->extra_headers, sizeof(job->extra_headers), extra_headers);
+    copy_str_safe(job->proxy, sizeof(job->proxy), proxy);
+    copy_str_safe(job->cert, sizeof(job->cert), cert);
+    copy_str_safe(job->client_cert, sizeof(job->client_cert), client_cert);
+    job->insecure = insecure;
+    job->connect_timeout_ms = connect_timeout_ms;
+    job->total_timeout_ms = total_timeout_ms;
 
     p_curl_easy_setopt(easy, CURLOPT_URL, url);
-    p_curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 1L);
+    /* Follow redirects in the reactor so Authorization can be stripped on
+     * cross-host / cross-port / https→http hops. Custom headers are otherwise
+     * replayed by libcurl even when the host changes. */
+    p_curl_easy_setopt(easy, CURLOPT_FOLLOWLOCATION, 0L);
     p_curl_easy_setopt(easy, CURLOPT_MAXREDIRS, 10L);
+    p_curl_easy_setopt(easy, CURLOPT_UNRESTRICTED_AUTH, 0L);
     p_curl_easy_setopt(easy, CURLOPT_ACCEPT_ENCODING, "");
     p_curl_easy_setopt(easy, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2_0);
     // Multiplex small API/metadata requests onto 1 warm HTTP/2 connection (PIPEWAIT=1),

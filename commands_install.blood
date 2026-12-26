@@ -1048,11 +1048,11 @@ priv fn install_build_index_config(opts: InstallCmdOpts, http_opts: HttpOptions)
         .None => "https://pypi.org/simple"
     }
     IndexConfig {
-        index_url: idx_url
+        index_url: idx_url.clone()
         extra_index_urls: opts.extra_index_urls.clone()
         find_links: opts.find_links.clone()
         no_index: opts.no_index
-        http: http_opts.clone()
+        http: http_options_with_index_auth(http_opts, idx_url, opts.extra_index_urls.view_of(), opts.find_links.view_of())
     }
 }
 
@@ -1240,7 +1240,7 @@ priv fn build_install_report_json(pkgs: [ResolvedPackage], env: PythonEnv) -> st
                 }
             }
         }
-        out.push_str("        \"url\": \"${json_escape_str(dl_url)}\"")
+        out.push_str("        \"url\": \"${json_escape_str(redact_auth_from_url(dl_url))}\"")
         if is_editable {
             out.push_str(",\n        \"dir_info\": {\n          \"editable\": true\n        }\n")
         } else if pkg.candidate is .Some(c) {
@@ -1359,7 +1359,7 @@ priv fn download_candidate_archive(
         Option.Some(download_to_cache_fast(cand.url, cand.hashes.view_of(), pkg_hashes, http_opts)?)
     } catch {
         HttpError { url, message } => {
-            write_err_str("ERROR: Failed downloading $url: $message")
+            write_err_str("ERROR: Failed downloading ${redact_auth_from_url(url)}: ${redact_auth_in_text(message)}")
             Option.None
         }
     }
@@ -1502,6 +1502,7 @@ pub fn cmd_install(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
     let eff_env = apply_cross_platform_env(env, opts)
     let http_opts = make_http_options(eff_g, opts.trusted_hosts.view_of())
     let index_cfg = install_build_index_config(opts, http_opts.clone())
+    let http_opts = index_cfg.http.clone()
     let hash_map = build_required_hashes_map(reqs.view_of())
     let res_opts = build_resolve_options(opts, constraints, hash_map.clone(), opts.target.is_some())
     res_opts.will_install = !opts.dry_run
@@ -1541,7 +1542,7 @@ pub fn cmd_install(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
         )?)
     } catch {
         ResolveError { message } => {
-            write_err_str("ERROR: $message")
+            write_err_str("ERROR: ${redact_auth_in_text(message)}")
             Option.None
         }
     }
@@ -1870,6 +1871,7 @@ pub fn cmd_download(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
     let eff_env = apply_cross_platform_env(env, opts)
     let http_opts = make_http_options(eff_g, opts.trusted_hosts.view_of())
     let index_cfg = install_build_index_config(opts, http_opts.clone())
+    let http_opts = index_cfg.http.clone()
     let hash_map = build_required_hashes_map(reqs.view_of())
     let res_opts = build_resolve_options(opts, constraints, hash_map.clone(), true)
 
@@ -1884,7 +1886,7 @@ pub fn cmd_download(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
         )?)
     } catch {
         ResolveError { message } => {
-            write_err_str("ERROR: $message")
+            write_err_str("ERROR: ${redact_auth_in_text(message)}")
             Option.None
         }
     }
@@ -1973,6 +1975,7 @@ pub fn cmd_wheel(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
     let eff_env = apply_cross_platform_env(env, opts)
     let http_opts = make_http_options(eff_g, opts.trusted_hosts.view_of())
     let index_cfg = install_build_index_config(opts, http_opts.clone())
+    let http_opts = index_cfg.http.clone()
     let hash_map = build_required_hashes_map(reqs.view_of())
     let res_opts = build_resolve_options(opts, constraints, hash_map.clone(), true)
 
@@ -1987,7 +1990,7 @@ pub fn cmd_wheel(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
         )?)
     } catch {
         ResolveError { message } => {
-            write_err_str("ERROR: $message")
+            write_err_str("ERROR: ${redact_auth_in_text(message)}")
             Option.None
         }
     }

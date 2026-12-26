@@ -974,7 +974,7 @@ pub fn fetch_package_candidates(norm_name: str, cfg: IndexConfig) -> Vec<DistCan
                     }
                     if is_damaged_json(res) {
                         if first_err.is_none() {
-                            first_err = .Some(HttpError { url: pkg_url, message: "the reply is cut short or is not a package index" })
+                            first_err = .Some(HttpError { url: redact_auth_from_url(pkg_url), message: "the reply is cut short or is not a package index" })
                         }
                         continue
                     }
@@ -989,7 +989,7 @@ pub fn fetch_package_candidates(norm_name: str, cfg: IndexConfig) -> Vec<DistCan
                         append_unique_candidates(mut out, move parsed, mut seen)
                     } else if first_err.is_none() {
                         first_err = .Some(HttpError {
-                            url: pkg_url
+                            url: redact_auth_from_url(pkg_url)
                             message: "HTTP ${res.status} fetching package index for $target_norm"
                         })
                     }
@@ -1021,10 +1021,10 @@ priv fn env_index_cache_key(target_norm: str, env: PythonEnv, cfg: IndexConfig) 
     buf.push_str("simple-env-v3\n")
     buf.push_str(target_norm)
     buf.push_byte('\n')
-    buf.push_str(cfg.index_url)
+    buf.push_str(redact_auth_from_url(cfg.index_url))
     buf.push_byte('\n')
     for u in cfg.extra_index_urls {
-        buf.push_str(u)
+        buf.push_str(redact_auth_from_url(u))
         buf.push_byte('\n')
     }
     buf.push_str(env.version)
@@ -1211,7 +1211,7 @@ priv fn write_env_index_cache(cache_dir: str, key: str, cands: [DistCandidate]) 
         out.push_byte('\t')
         out.push_str(c.filename)
         out.push_byte('\t')
-        out.push_str(c.url)
+        out.push_str(redact_auth_from_url(c.url))
         out.push_byte('\t')
         out.push_str(if c.yanked { "1\t" } else { "0\t" })
         out.push_str(if c.has_core_metadata { "1\t" } else { "0\t" })
@@ -1642,6 +1642,7 @@ priv fn copy_http_options_for_metadata(opts: HttpOptions) -> HttpOptions needs {
         client_cert: opts.client_cert.clone()
         trusted_hosts: opts.trusted_hosts.clone()
         extra_headers: extra
+        auth_urls: clone_auth_urls(opts.auth_urls.view_of())
     }
 }
 
@@ -1694,7 +1695,7 @@ pub fn write_compact_meta_cache(cache_dir: str, url_key: str, meta: DistMetadata
 pub fn fetch_candidate_metadata(cand: DistCandidate, cfg: IndexConfig) -> Option<DistMetadata>
     needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, FastHttp, std.tasks.Tasks }
 {
-    let meta_cache_key = strip_url_fragment(cand.url)
+    let meta_cache_key = redact_auth_from_url(strip_url_fragment(cand.url))
     let use_meta_cache = !cfg.http.no_cache && !cfg.http.cache_dir.is_empty()
     if use_meta_cache {
         if read_compact_meta_cache(cfg.http.cache_dir, meta_cache_key) is .Some(cached_meta) {

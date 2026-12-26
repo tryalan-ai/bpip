@@ -1,0 +1,590 @@
+namespace bpip
+
+/// Standard Base64 with `=` padding, matching RFC 7617 Basic credentials.
+pub fn base64_encode(bytes: [u8]) -> str {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out = std.bytes.Bytes.with_capacity(((bytes.len() + 2) / 3) * 4)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b0 = bytes[i].to_u64()
+        let rem = bytes.len() - i
+        if rem >= 3 {
+            let b1 = bytes[i + 1].to_u64()
+            let b2 = bytes[i + 2].to_u64()
+            let n = (b0 << 16) | (b1 << 8) | b2
+            out.push_byte(alphabet.byte((n >> 18) & 63))
+            out.push_byte(alphabet.byte((n >> 12) & 63))
+            out.push_byte(alphabet.byte((n >> 6) & 63))
+            out.push_byte(alphabet.byte(n & 63))
+            i += 3
+        } else if rem == 2 {
+            let b1 = bytes[i + 1].to_u64()
+            let n = (b0 << 16) | (b1 << 8)
+            out.push_byte(alphabet.byte((n >> 18) & 63))
+            out.push_byte(alphabet.byte((n >> 12) & 63))
+            out.push_byte(alphabet.byte((n >> 6) & 63))
+            out.push_byte('=')
+            i += 2
+        } else {
+            let n = b0 << 16
+            out.push_byte(alphabet.byte((n >> 18) & 63))
+            out.push_byte(alphabet.byte((n >> 12) & 63))
+            out.push_byte('=')
+            out.push_byte('=')
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// `Authorization` header value for HTTP Basic (`Basic <base64(user:pass)>`).
+pub fn basic_auth_header(user: str, password: str) -> str {
+    let raw = std.bytes.Bytes.with_capacity(user.len() + 1 + password.len())
+    raw.push_str(user)
+    raw.push_byte(':')
+    raw.push_str(password)
+    "Basic ${base64_encode(raw.view_of())}"
+}
+
+priv fn url_authority_bounds(url: str) -> Option<(u64, u64)> {
+    let scheme_end = (try url.find("://")).ok()
+    let .Some(sep) = scheme_end else { return .None }
+    let start = sep + 3
+    if start >= url.len() {
+        return .None
+    }
+    let end = url.len()
+    for i in start..url.len() {
+        let b = url.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            end = i
+            break
+        }
+    }
+    .Some((start, end))
+}
+
+priv fn url_userinfo_at(url: str) -> Option<(u64, u64)> {
+    let .Some((start, end)) = url_authority_bounds(url) else { return .None }
+    let at: Option<u64> = .None
+    for i in start..end {
+        if url.byte(i) == '@' {
+            at = .Some(i)
+        }
+    }
+    match at {
+        .Some(pos) => .Some((start, pos))
+        .None => .None
+    }
+}
+
+/// True when `url` carries `userinfo@` in the authority.
+pub fn url_has_userinfo(url: str) -> bool {
+    url_userinfo_at(url).is_some()
+}
+
+/// Username and password embedded in `url`, percent-decoded. Token-only
+/// (`token@host`) yields an empty password; password-only (`:pass@host`) yields
+/// an empty username. Returns `.None` when the URL has no userinfo.
+pub fn url_userinfo(url: str) -> Option<(str, str)> {
+    let .Some((start, at)) = url_userinfo_at(url) else { return .None }
+    let info_view: view str = url[start..at]
+    let info = info_view.to_owned()
+    if info.is_empty() {
+        return .None
+    }
+    match (try info.find(":")).ok() {
+        .Some(colon) => {
+            let u_view: view str = info[0..colon]
+            let p_view: view str = info[colon + 1..info.len()]
+            .Some((url_percent_decode(u_view.to_owned()), url_percent_decode(p_view.to_owned())))
+        }
+        .None => .Some((url_percent_decode(info), ""))
+    }
+}
+
+/// Copy of `url` with `username:password@` removed from the authority.
+pub fn remove_auth_from_url(url: str) -> str {
+    let .Some((start, at)) = url_userinfo_at(url) else { return url.clone() }
+    let out = std.bytes.Bytes.with_capacity(url.len())
+    let head: view str = url[0..start]
+    out.push_str(head.to_owned())
+    let tail: view str = url[at + 1..url.len()]
+    out.push_str(tail.to_owned())
+    out.to_str() ?? url.clone()
+}
+
+/// Replace the password in `url` with `****`, matching pip's `redact_auth_from_url`.
+/// Token-only userinfo (`token@host`) becomes `****@host`.
+pub fn redact_auth_from_url(url: str) -> str {
+    let .Some((start, at)) = url_userinfo_at(url) else { return url.clone() }
+    let info_view: view str = url[start..at]
+    let info = info_view.to_owned()
+    let out = std.bytes.Bytes.with_capacity(url.len() + 4)
+    let head: view str = url[0..start]
+    out.push_str(head.to_owned())
+    match (try info.find(":")).ok() {
+        .Some(colon) => {
+            let user_view: view str = info[0..colon]
+            out.push_str(user_view.to_owned())
+            out.push_str(":****")
+        }
+        .None => out.push_str("****")
+    }
+    let tail: view str = url[at..url.len()]
+    out.push_str(tail.to_owned())
+    out.to_str() ?? url.clone()
+}
+
+/// Redact credentials in every URL-looking span of `text` (errors, logs).
+pub fn redact_auth_in_text(text: str) -> str {
+    if !text.contains("@") {
+        return text.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let rest_view: view str = text[i..text.len()]
+        let rest = rest_view.to_owned()
+        let http = (try rest.find("http://")).ok()
+        let https = (try rest.find("https://")).ok()
+        let next: Option<u64> = match (http, https) {
+            (.Some(a), .Some(b)) => .Some(if a < b { a } else { b })
+            (.Some(a), .None) => .Some(a)
+            (.None, .Some(b)) => .Some(b)
+            (.None, .None) => .None
+        }
+        match next {
+            .None => {
+                out.push_str(rest)
+                break
+            }
+            .Some(off) => {
+                if off > 0 {
+                    let prefix: view str = rest[0..off]
+                    out.push_str(prefix.to_owned())
+                }
+                let url_start = i + off
+                let url_end = url_start
+                while url_end < text.len() {
+                    let b = text.byte(url_end)
+                    if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\'' || b == '"' || b == ')' || b == '>' {
+                        break
+                    }
+                    url_end += 1
+                }
+                let url_view: view str = text[url_start..url_end]
+                out.push_str(redact_auth_from_url(url_view.to_owned()))
+                i = url_end
+            }
+        }
+    }
+    out.to_str() ?? text.clone()
+}
+
+priv fn default_port_for_scheme(scheme: str) -> Option<u16> {
+    let low = to_ascii_lower(scheme)
+    if low == "http" {
+        .Some(80u16)
+    } else if low == "https" {
+        .Some(443u16)
+    } else {
+        .None
+    }
+}
+
+priv fn url_effective_port(u: std.url.Url) -> Option<u16> {
+    match u.port {
+        .Some(p) => .Some(p)
+        .None => default_port_for_scheme(u.scheme)
+    }
+}
+
+/// Host of `url`, lowercased, without port or userinfo. Empty when unparsable.
+pub fn url_hostname(url: str) -> str {
+    match (try std.url.parse(remove_auth_from_url(url))).ok() {
+        .Some(u) => to_ascii_lower(u.host)
+        .None => ""
+    }
+}
+
+/// Decide whether `Authorization` must be dropped when redirecting from `old_url` to `new_url`.
+/// Matches pip/requests: strip on host change, port change, or scheme change, except the
+/// historic `http://host` → `https://host` upgrade on the default ports.
+priv fn should_strip_auth_on_redirect(old_url: str, new_url: str) -> bool {
+    let old_clean = remove_auth_from_url(old_url)
+    let new_clean = remove_auth_from_url(new_url)
+    let old_parsed = (try std.url.parse(old_clean)).ok()
+    let new_parsed = (try std.url.parse(new_clean)).ok()
+    let .Some(old_u) = old_parsed else { return true }
+    let .Some(new_u) = new_parsed else { return true }
+    if to_ascii_lower(old_u.host) != to_ascii_lower(new_u.host) {
+        return true
+    }
+    let old_scheme = to_ascii_lower(old_u.scheme)
+    let new_scheme = to_ascii_lower(new_u.scheme)
+    if old_scheme == "http" && new_scheme == "https" {
+        let old_default = old_u.port.is_none() || old_u.port is .Some(80u16)
+        let new_default = new_u.port.is_none() || new_u.port is .Some(443u16)
+        if old_default && new_default {
+            return false
+        }
+    }
+    if old_scheme != new_scheme {
+        return true
+    }
+    url_effective_port(old_u) != url_effective_port(new_u)
+}
+
+// ============================================================================
+// .netrc (Python netrc module lexer: comments, quoted tokens, macdef blocks)
+// ============================================================================
+
+priv struct NetrcLex {
+    pub text: str
+    pub pos: u64
+    pub lineno: u64
+    pub pushback: Vec<str>
+}
+
+priv fn netrc_lex_new(text: str) -> NetrcLex {
+    NetrcLex { text: text.clone(), pos: 0, lineno: 1, pushback: [] }
+}
+
+priv fn netrc_is_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn netrc_read_char(mut lex: NetrcLex) -> Option<u8> {
+    if lex.pos >= lex.text.len() {
+        return .None
+    }
+    let b = lex.text.byte(lex.pos)
+    lex.pos += 1
+    if b == '\n' {
+        lex.lineno += 1
+    }
+    .Some(b)
+}
+
+priv fn netrc_skip_rest_of_line(mut lex: NetrcLex) {
+    while lex.pos < lex.text.len() {
+        let b = lex.text.byte(lex.pos)
+        lex.pos += 1
+        if b == '\n' {
+            lex.lineno += 1
+            break
+        }
+    }
+}
+
+priv fn netrc_get_token(mut lex: NetrcLex) -> str {
+    if lex.pushback.len() > 0 {
+        let last = lex.pushback.len() - 1
+        let tok = lex.pushback[last].clone()
+        let popped = try lex.pushback.pop()
+        match popped {
+            .Ok(v) => {
+                let _keep = v
+                return tok
+            }
+            .Err(e) => {
+                let _keep = e
+                return tok
+            }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    loop {
+        let .Some(ch) = netrc_read_char(mut lex) else {
+            return out.to_str() ?? ""
+        }
+        if netrc_is_space(ch) {
+            continue
+        }
+        if ch == '"' {
+            loop {
+                let .Some(c2) = netrc_read_char(mut lex) else { break }
+                if c2 == '"' {
+                    break
+                }
+                if c2 == '\\' {
+                    if netrc_read_char(mut lex) is .Some(esc) {
+                        out.push_byte(esc)
+                    }
+                } else {
+                    out.push_byte(c2)
+                }
+            }
+            return out.to_str() ?? ""
+        }
+        if ch == '\\' {
+            if netrc_read_char(mut lex) is .Some(esc) {
+                out.push_byte(esc)
+            }
+        } else {
+            out.push_byte(ch)
+        }
+        loop {
+            if lex.pos >= lex.text.len() {
+                break
+            }
+            let c3 = lex.text.byte(lex.pos)
+            if netrc_is_space(c3) {
+                break
+            }
+            lex.pos += 1
+            if c3 == '\n' {
+                lex.lineno += 1
+            }
+            if c3 == '\\' {
+                if netrc_read_char(mut lex) is .Some(esc) {
+                    out.push_byte(esc)
+                }
+            } else {
+                out.push_byte(c3)
+            }
+        }
+        return out.to_str() ?? ""
+    }
+}
+
+priv fn netrc_push_token(mut lex: NetrcLex, tok: str) {
+    lex.pushback.push(tok.clone())
+}
+
+@derive(Eq)
+pub struct NetrcEntry {
+    pub login: str
+    pub password: str
+}
+
+/// Parse `.netrc` text into host → (login, password). `default` is stored under `"default"`.
+/// Parse errors yield an empty map so a broken file never blocks installs (requests/pip).
+pub fn parse_netrc(text: str) -> Map<str, NetrcEntry> {
+    let hosts: Map<str, NetrcEntry> = Map.new()
+    let lex = netrc_lex_new(text)
+    loop {
+        let saved_lineno = lex.lineno
+        let tt = netrc_get_token(mut lex)
+        if tt.is_empty() {
+            break
+        }
+        if tt.byte(0) == '#' {
+            if lex.lineno == saved_lineno && tt.len() == 1 {
+                netrc_skip_rest_of_line(mut lex)
+            }
+            continue
+        }
+        let entryname = if tt == "machine" {
+            netrc_get_token(mut lex)
+        } else if tt == "default" {
+            "default"
+        } else if tt == "macdef" {
+            let _ = netrc_get_token(mut lex)
+            // Python netrc uses readline() after the macro name, which drops the rest of
+            // that line, then keeps lines until a blank line.
+            netrc_skip_rest_of_line(mut lex)
+            loop {
+                if lex.pos >= lex.text.len() {
+                    break
+                }
+                let line_start = lex.pos
+                netrc_skip_rest_of_line(mut lex)
+                let line_len = if lex.pos > line_start { lex.pos - line_start } else { 0u64 }
+                if line_len == 0 || (line_len == 1 && lex.text.byte(line_start) == '\n')
+                    || (line_len == 2 && lex.text.byte(line_start) == '\r' && lex.text.byte(line_start + 1) == '\n') {
+                    break
+                }
+            }
+            continue
+        } else {
+            return Map.new()
+        }
+        if entryname.is_empty() {
+            return Map.new()
+        }
+        let login = ""
+        let password = ""
+        loop {
+            let prev_lineno = lex.lineno
+            let ft = netrc_get_token(mut lex)
+            if !ft.is_empty() && ft.byte(0) == '#' {
+                if lex.lineno == prev_lineno && ft.len() == 1 {
+                    netrc_skip_rest_of_line(mut lex)
+                }
+                continue
+            }
+            if ft.is_empty() || ft == "machine" || ft == "default" || ft == "macdef" {
+                hosts.insert(entryname.clone(), NetrcEntry { login: login.clone(), password: password.clone() })
+                netrc_push_token(mut lex, ft)
+                break
+            } else if ft == "login" || ft == "user" {
+                login = netrc_get_token(mut lex)
+            } else if ft == "account" {
+                let _ = netrc_get_token(mut lex)
+            } else if ft == "password" {
+                password = netrc_get_token(mut lex)
+            } else {
+                return Map.new()
+            }
+        }
+    }
+    hosts
+}
+
+/// Candidate netrc paths: `$NETRC` if set, otherwise `$HOME/.netrc` then `$HOME/_netrc`.
+pub fn netrc_search_paths(netrc_env: Option<str>, home: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if netrc_env is .Some(p) {
+        let t = p.trim()
+        if !t.is_empty() {
+            out.push(t)
+            return out
+        }
+    }
+    if !home.is_empty() {
+        out.push(std.path.join(home, ".netrc"))
+        out.push(std.path.join(home, "_netrc"))
+    }
+    out
+}
+
+priv fn netrc_lookup_in_map(hosts: Map<str, NetrcEntry>, host: str) -> Option<(str, str)> {
+    let key = to_ascii_lower(host)
+    let entry_opt: Option<NetrcEntry> = match hosts.get_cloned(host) {
+        .Some(e) => .Some(e)
+        .None => match hosts.get_cloned(key) {
+            .Some(e) => .Some(e)
+            .None => match hosts.get_cloned("default") {
+                .Some(e) => .Some(e)
+                .None => .None
+            }
+        }
+    }
+    let .Some(entry) = entry_opt else { return .None }
+    if entry.login.is_empty() && entry.password.is_empty() {
+        return .None
+    }
+    .Some((entry.login.clone(), entry.password.clone()))
+}
+
+/// Look up netrc credentials for `host`. Missing or unreadable files are ignored.
+pub fn netrc_auth_for_host(host: str) -> Option<(str, str)> needs { std.sys.Env, std.sys.Fs } {
+    if host.is_empty() {
+        return .None
+    }
+    let netrc_env = std.sys.Env.var("NETRC")
+    let home = std.sys.Env.var("HOME") ?? ""
+    let paths = netrc_search_paths(netrc_env, home)
+    for p in paths {
+        let exists = (try std.sys.Fs.exists(p)).ok() ?? false
+        if !exists {
+            continue
+        }
+        let text_opt = (try std.sys.Fs.read_text(p)).ok()
+        let .Some(text) = text_opt else { return .None }
+        return netrc_lookup_in_map(parse_netrc(text), host)
+    }
+    .None
+}
+
+priv fn same_auth_host(a: str, b: str) -> bool {
+    let ha = url_hostname(a)
+    let hb = url_hostname(b)
+    !ha.is_empty() && ha == hb
+}
+
+/// Credentials for an HTTP request: URL userinfo wins, then matching index/find-links
+/// URLs, then `.netrc`. Usernames and passwords are percent-decoded.
+pub fn credentials_for_url(url: str, auth_urls: [str]) -> Option<(str, str)> needs { std.sys.Env, std.sys.Fs } {
+    if url_userinfo(url) is .Some(pair) {
+        return .Some(pair)
+    }
+    for i in 0..auth_urls.len() {
+        if same_auth_host(url, auth_urls[i]) {
+            if url_userinfo(auth_urls[i]) is .Some(pair) {
+                return .Some(pair)
+            }
+        }
+    }
+    netrc_auth_for_host(url_hostname(url))
+}
+
+priv fn headers_without_authorization(headers: [(str, str)]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for i in 0..headers.len() {
+        if !eq_ascii_icase(headers[i].0, "Authorization") {
+            out.push((headers[i].0.clone(), headers[i].1.clone()))
+        }
+    }
+    out
+}
+
+/// Prepare a request URL and headers: strip userinfo from the wire URL and attach
+/// `Authorization: Basic …` when credentials are available.
+pub fn prepare_request_auth(url: str, opts: HttpOptions) -> (str, Vec<(str, str)>) needs { std.sys.Env, std.sys.Fs } {
+    let wire = remove_auth_from_url(url)
+    let headers = headers_without_authorization(opts.extra_headers.view_of())
+    if credentials_for_url(url, opts.auth_urls.view_of()) is .Some((user, pass)) {
+        headers.push(("Authorization", basic_auth_header(user, pass)))
+    }
+    (wire, headers)
+}
+
+/// Copy `HttpOptions`, replacing extra headers.
+pub fn http_options_with_headers(opts: HttpOptions, move headers: Vec<(str, str)>) -> HttpOptions {
+    HttpOptions {
+        timeout_secs: opts.timeout_secs
+        retries: opts.retries
+        cache_dir: opts.cache_dir.clone()
+        no_cache: opts.no_cache
+        proxy: opts.proxy.clone()
+        cert: opts.cert.clone()
+        client_cert: opts.client_cert.clone()
+        trusted_hosts: opts.trusted_hosts.clone()
+        extra_headers: headers
+        auth_urls: clone_auth_urls(opts.auth_urls.view_of())
+    }
+}
+
+pub fn clone_auth_urls(xs: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..xs.len() {
+        out.push(xs[i].clone())
+    }
+    out
+}
+
+/// Attach index / extra-index / find-links URLs so later file downloads on the same
+/// host still send the credentials embedded in `--index-url`.
+pub fn http_options_with_index_auth(opts: HttpOptions, index_url: str, extra: [str], find_links: [str]) -> HttpOptions {
+    let urls = clone_auth_urls(opts.auth_urls.view_of())
+    if !index_url.trim().is_empty() {
+        urls.push(index_url.trim())
+    }
+    for i in 0..extra.len() {
+        let t = extra[i].trim()
+        if !t.is_empty() {
+            urls.push(t)
+        }
+    }
+    for i in 0..find_links.len() {
+        let t = find_links[i].trim()
+        if t.starts_with("http://") || t.starts_with("https://") {
+            urls.push(t)
+        }
+    }
+    HttpOptions {
+        timeout_secs: opts.timeout_secs
+        retries: opts.retries
+        cache_dir: opts.cache_dir.clone()
+        no_cache: opts.no_cache
+        proxy: opts.proxy.clone()
+        cert: opts.cert.clone()
+        client_cert: opts.client_cert.clone()
+        trusted_hosts: opts.trusted_hosts.clone()
+        extra_headers: opts.extra_headers.clone()
+        auth_urls: urls
+    }
+}

@@ -44,6 +44,7 @@ pub fn make_http_options(g: GlobalOpts, extra_trusted: [str]) -> HttpOptions nee
         client_cert: g.client_cert.clone()
         trusted_hosts: trusted
         extra_headers: []
+        auth_urls: []
     }
 }
 
