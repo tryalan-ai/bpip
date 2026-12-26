@@ -756,12 +756,15 @@ priv fn read_build_system(project_dir: str) -> BuildSystemConfig needs { std.sys
     let cfg = BuildSystemConfig {}
     let pyproject_path = std.path.join(project_dir, "pyproject.toml")
     let .Some(text) = (try std.sys.Fs.read_text(pyproject_path)).ok() else {
+        cfg.build_requires = default_pep517_build_requires()
         return cfg
     }
     let .Some(doc) = (try toml.parse(text)).ok() else {
+        cfg.build_requires = default_pep517_build_requires()
         return cfg
     }
     let .Some(bs) = doc.get_table("build-system") else {
+        cfg.build_requires = default_pep517_build_requires()
         return cfg
     }
     if bs.get_str("build-backend") is .Some(b) {
@@ -832,14 +835,18 @@ priv fn pep517_runner_script() -> str {
 
 /// Build a wheel from a source directory or sdist archive using PEP 517 (`build_wheel`)
 /// or PEP 660 (`build_editable` when `editable == true`). Returns the path of the built `.whl`.
+/// When `isolation.no_build_isolation` is false, `[build-system].requires` are installed into a
+/// temporary venv created with `python -m venv --without-pip`.
 pub fn build_wheel_from_source(
     source_path: str,
     out_wheel_dir: str,
     env: PythonEnv,
-    no_build_isolation: bool,
+    isolation: BuildIsolationOpts,
     editable: bool,
     quiet: bool,
-) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { WheelError } {
+) -> str needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, FastHttp, std.tasks.Tasks
+} fails { WheelError } {
     try {
         std.sys.Fs.make_dir_all(out_wheel_dir)?
     } catch {
@@ -856,7 +863,30 @@ pub fn build_wheel_from_source(
     let bs = read_build_system(project_dir)
     let before_wheels = list_wheel_names(abs_out_dir)
 
-    let cmd = std.sys.command(env.executable)
+    let isolate = !isolation.no_build_isolation
+    let build_env = env.clone()
+    let iso_cleanup = ""
+    if isolate {
+        let (iso_env, iso_dir) = provision_isolated_build_env(
+            project_dir,
+            bs.backend,
+            bs.backend_paths.view_of(),
+            bs.build_requires.view_of(),
+            env,
+            isolation,
+            editable,
+            source_path,
+        )?
+        build_env = iso_env
+        iso_cleanup = iso_dir
+    }
+    defer {
+        if !iso_cleanup.is_empty() {
+            remove_tree_quiet(iso_cleanup)
+        }
+    }
+
+    let cmd = std.sys.command(build_env.executable)
     std.sys.arg(mut cmd, "-c")
     std.sys.arg(mut cmd, pep517_runner_script())
     std.sys.arg(mut cmd, abs_out_dir)
@@ -866,6 +896,7 @@ pub fn build_wheel_from_source(
         std.sys.arg(mut cmd, bp)
     }
     std.sys.in_dir(mut cmd, project_dir)
+    apply_build_isolation_to_command(mut cmd, isolate, build_scripts_dir(build_env))
     cmd.stdout = .Capture
     cmd.stderr = .Capture
 
@@ -888,8 +919,10 @@ pub fn build_wheel_from_source(
         } else {
             out.stdout.trim()
         }
-        let hint = if !no_build_isolation && bs.build_requires.len() > 0 {
+        let hint = if isolate && bs.build_requires.len() > 0 {
             " (build-system.requires: ${std.text.join(bs.build_requires, ", ")})"
+        } else if isolation.no_build_isolation && bs.build_requires.len() > 0 {
+            " (build-system.requires: ${std.text.join(bs.build_requires, ", ")}; --no-build-isolation)"
         } else {
             ""
         }
