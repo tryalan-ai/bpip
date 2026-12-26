@@ -693,8 +693,15 @@ priv fn wheel_unpacked_cache_key(wheel_path: str, cache_dir: str) -> Option<str>
 
 priv fn append_file_checked(dest_path: str, data: [u8]) needs { std.sys.Fs } fails { WheelError } {
     try {
-        let fd = std.sys.Fs.open(dest_path, .Append)?
+        // Copy-on-write: Linux warm installs hardlink cache files, so an in-place
+        // append would mutate the unpacked cache RECORD. Rewrite a private inode.
+        let existing = std.sys.Fs.read(dest_path)?
+        std.sys.Fs.remove(dest_path)?
+        let fd = std.sys.Fs.open(dest_path, .Truncate)?
         defer std.sys.Fs.close_quiet(move fd)
+        if existing.len() > 0 {
+            std.sys.Fs.write_all(fd, existing.view_of())?
+        }
         if data.len() > 0 {
             std.sys.Fs.write_all(fd, data)?
         }
