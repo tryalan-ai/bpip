@@ -302,3 +302,182 @@ test "cached bytecode pre-compiles once and clones pyc files with intact cache" 
         std.r#test.TempDir.close(move tmp)?
     }
 }
+
+priv fn first_simple_env_tsv(cache: str) -> str needs { std.sys.Fs } {
+    let dir = std.path.join(cache, "simple-env-v3")
+    let entries = (try std.sys.Fs.list(dir)).ok() ?? []
+    for i in 0..entries.len() {
+        if entries[i].name.ends_with(".tsv") {
+            return std.path.join(dir, entries[i].name)
+        }
+    }
+    ""
+}
+
+test "warm env index prefix returns the newest compatible candidate" {
+    provide { std.sys.Host } {
+        let env = detect_python_env_opts(.None, true)?
+        let pinned = parse_specifier_set("==1.0.0")?
+        let tmp = std.r#test.TempDir.with_prefix("bpip-env-top")?
+        let cache = std.path.join(tmp.path(), "cache")
+        let cfg = IndexConfig { http: HttpOptions { cache_dir: cache.clone() } }
+        let body = """
+{"meta":{"api-version":"1.1"},"files":[
+ {"filename":"demo-1.0.0-py3-none-any.whl","url":"https://f/demo-1.0.0-py3-none-any.whl","hashes":{"sha256":"aa"},"yanked":false},
+ {"filename":"demo-2.0.0-py3-none-any.whl","url":"https://f/demo-2.0.0-py3-none-any.whl","hashes":{"sha256":"bb"},"yanked":false}
+],"name":"demo"}
+"""
+        let bytes = std.bytes.of_str(body)
+        let written = process_raw_index_response_for_env("demo", "https://idx/simple/demo/", "application/vnd.pypi.simple.v1+json", bytes.view_of(), env, cfg)
+        assert written.len() >= 2
+        let opts = ResolveOptions {}
+        let .Some(best) = try_read_best_env_candidate("demo", SpecifierSet.empty(), env, cfg, opts) else { assert false; return }
+        assert best.version_str == "2.0.0"
+        let .Some(old) = try_read_best_env_candidate("demo", pinned, env, cfg, opts) else { assert false; return }
+        assert old.version_str == "1.0.0"
+        std.r#test.TempDir.close(move tmp)?
+    }
+}
+
+test "warm env index prefix falls back when the match sits past the first bytes" {
+    provide { std.sys.Host } {
+        let env = detect_python_env_opts(.None, true)?
+        let pinned = parse_specifier_set("==1.0.0")?
+        let tmp = std.r#test.TempDir.with_prefix("bpip-env-prefix")?
+        let cache = std.path.join(tmp.path(), "cache")
+        let cfg = IndexConfig { http: HttpOptions { cache_dir: cache.clone() } }
+        let body = """
+{"meta":{"api-version":"1.1"},"files":[
+ {"filename":"demo-1.0.0-py3-none-any.whl","url":"https://f/demo-1.0.0-py3-none-any.whl","hashes":{"sha256":"aa"},"yanked":false}
+],"name":"demo"}
+"""
+        let bytes = std.bytes.of_str(body)
+        let _ = process_raw_index_response_for_env("demo", "https://idx/simple/demo/", "application/vnd.pypi.simple.v1+json", bytes.view_of(), env, cfg)
+        let path = first_simple_env_tsv(cache)
+        assert !path.is_empty()
+        let orig = (try std.sys.Fs.read_text(path)).ok() ?? ""
+        assert orig.contains("1.0.0")
+        let padded = std.bytes.Bytes.new()
+        for i in 0..40 {
+            padded.push_str("1\t9.")
+            padded.push_u64(i)
+            padded.push_str(".0\tdemo-9.")
+            padded.push_u64(i)
+            padded.push_str(".0-py3-none-any.whl\thttps://f/demo-9.")
+            padded.push_u64(i)
+            padded.push_str(".0-py3-none-any.whl\t0\t0\tcc\t0\t\n")
+        }
+        padded.push_str(orig)
+        assert padded.len() > 2048
+        assert (try std.sys.Fs.write(path, padded.into_vec())).is_ok()
+        let opts = ResolveOptions {}
+        let .Some(old) = try_read_best_env_candidate("demo", pinned, env, cfg, opts) else { assert false; return }
+        assert old.version_str == "1.0.0"
+        std.r#test.TempDir.close(move tmp)?
+    }
+}
+
+test "stale env index cache is ignored by the greedy top-match reader" {
+    provide { std.sys.Host } {
+        let env = detect_python_env_opts(.None, true)?
+        let tmp = std.r#test.TempDir.with_prefix("bpip-env-stale")?
+        let cache = std.path.join(tmp.path(), "cache")
+        let cfg = IndexConfig { http: HttpOptions { cache_dir: cache.clone() } }
+        let body = """
+{"meta":{"api-version":"1.1"},"files":[
+ {"filename":"demo-1.0.0-py3-none-any.whl","url":"https://f/demo-1.0.0-py3-none-any.whl","hashes":{"sha256":"aa"},"yanked":false}
+],"name":"demo"}
+"""
+        let bytes = std.bytes.of_str(body)
+        let _ = process_raw_index_response_for_env("demo", "https://idx/simple/demo/", "application/vnd.pypi.simple.v1+json", bytes.view_of(), env, cfg)
+        let opts = ResolveOptions {}
+        assert try_read_best_env_candidate("demo", SpecifierSet.empty(), env, cfg, opts).is_some()
+        provide { std.sys.Clock.Fixed } {
+            assert try_read_best_env_candidate("demo", SpecifierSet.empty(), env, cfg, opts).is_none()
+        }
+        std.r#test.TempDir.close(move tmp)?
+    }
+}
+
+test "yanked newest env-index row is skipped unless the specifier pins it" {
+    provide { std.sys.Host } {
+        let env = detect_python_env_opts(.None, true)?
+        let pinned = parse_specifier_set("==2.0.0")?
+        let tmp = std.r#test.TempDir.with_prefix("bpip-env-yank")?
+        let cache = std.path.join(tmp.path(), "cache")
+        let cfg = IndexConfig { http: HttpOptions { cache_dir: cache.clone() } }
+        let body = """
+{"meta":{"api-version":"1.1"},"files":[
+ {"filename":"demo-1.0.0-py3-none-any.whl","url":"https://f/demo-1.0.0-py3-none-any.whl","hashes":{"sha256":"aa"},"yanked":false},
+ {"filename":"demo-2.0.0-py3-none-any.whl","url":"https://f/demo-2.0.0-py3-none-any.whl","hashes":{"sha256":"bb"},"yanked":true}
+],"name":"demo"}
+"""
+        let bytes = std.bytes.of_str(body)
+        let _ = process_raw_index_response_for_env("demo", "https://idx/simple/demo/", "application/vnd.pypi.simple.v1+json", bytes.view_of(), env, cfg)
+        let opts = ResolveOptions {}
+        let .Some(best) = try_read_best_env_candidate("demo", SpecifierSet.empty(), env, cfg, opts) else { assert false; return }
+        assert best.version_str == "1.0.0"
+        let .Some(yanked) = try_read_best_env_candidate("demo", pinned, env, cfg, opts) else { assert false; return }
+        assert yanked.version_str == "2.0.0"
+        assert yanked.yanked
+        std.r#test.TempDir.close(move tmp)?
+    }
+}
+
+test "bytecode cache is keyed by python tag and ignored when the marker is missing" {
+    provide { std.sys.Host, std.tasks.PoolTasks, NativeClone, FastClone.Native } {
+        let env = detect_python_env_opts(.None, false)?
+        assert !env.pyc_tag.is_empty()
+        let tmp = std.r#test.TempDir.with_prefix("bpip-pyc-tag")?
+        let cache = std.path.join(tmp.path(), "cache")
+        let site = std.path.join(tmp.path(), "site")
+        let site_other = std.path.join(tmp.path(), "site-other")
+        let site_missing = std.path.join(tmp.path(), "site-missing")
+        assert (try std.sys.Fs.make_dir_all(site)).is_ok()
+        assert (try std.sys.Fs.make_dir_all(site_other)).is_ok()
+        assert (try std.sys.Fs.make_dir_all(site_missing)).is_ok()
+        let wheel = write_cached_wheel(cache, "pycdemo", [("pycdemo/__init__.py", "ANSWER = 42\n")])
+        warm_unpacked_wheel(wheel, cache)
+        let .Some(cmeta) = load_cached_wheel_meta(wheel, cache) else { assert false; return }
+        warm_pyc_caches(env, [cmeta.clone()])
+
+        let tagged = try install_from_cached_meta(cmeta, env, WheelInstallOptions {
+            target_dir: .Some(site.clone())
+            cache_dir: cache.clone()
+            collect_py_files: true
+            use_pyc_tag: env.pyc_tag.clone()
+        })
+        match move tagged {
+            .Ok(r) => assert r.installed_files.len() == 0
+            .Err(_) => assert false
+        }
+        assert ((try std.sys.Fs.list(std.path.join(site, "pycdemo/__pycache__"))).ok() ?? []).len() >= 1
+
+        let other = try install_from_cached_meta(cmeta, env, WheelInstallOptions {
+            target_dir: .Some(site_other.clone())
+            cache_dir: cache.clone()
+            collect_py_files: true
+            use_pyc_tag: "cpython-000-deadbeef"
+        })
+        match move other {
+            .Ok(r) => assert r.installed_files.len() >= 1
+            .Err(_) => assert false
+        }
+        assert !((try std.sys.Fs.exists(std.path.join(site_other, "pycdemo/__pycache__"))).ok() ?? false)
+
+        let pyc_ok = std.path.join(std.path.join(cmeta.u_dir, "root-pyc-${env.pyc_tag}"), ".pyc_ok")
+        assert (try std.sys.Fs.remove(pyc_ok)).is_ok()
+        let missing = try install_from_cached_meta(cmeta, env, WheelInstallOptions {
+            target_dir: .Some(site_missing.clone())
+            cache_dir: cache.clone()
+            collect_py_files: true
+            use_pyc_tag: env.pyc_tag.clone()
+        })
+        match move missing {
+            .Ok(r) => assert r.installed_files.len() >= 1
+            .Err(_) => assert false
+        }
+        assert !((try std.sys.Fs.exists(std.path.join(site_missing, "pycdemo/__pycache__"))).ok() ?? false)
+        std.r#test.TempDir.close(move tmp)?
+    }
+}

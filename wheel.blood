@@ -1383,6 +1383,7 @@ pub fn warm_pyc_caches(env: PythonEnv, metas: [CachedWheelMeta]) needs { std.sys
         let _ = std.tasks.par_map_dynamic(starts.view_of(), 1u64, { start =>
             let end = std.num.min<u64>(start + COMPILE_BATCH, all_pairs.len())
             let cmd = std.sys.command(env.executable)
+            std.sys.arg(mut cmd, "-I")
             std.sys.arg(mut cmd, "-S")
             std.sys.arg(mut cmd, "-c")
             std.sys.arg(mut cmd, COMPILE_STAGED_SCRIPT)
@@ -1424,6 +1425,7 @@ pub fn compile_pyc_files(env: PythonEnv, py_files: [str]) needs { std.sys.Proces
     let _ = std.tasks.par_map_dynamic(starts.view_of(), 1u64, { start =>
         let end = std.num.min<u64>(start + COMPILE_BATCH, py_files.len())
         let cmd = std.sys.command(env.executable)
+        std.sys.arg(mut cmd, "-I")
         std.sys.arg(mut cmd, "-S")
         std.sys.arg(mut cmd, "-c")
         std.sys.arg(mut cmd, COMPILE_SCRIPT)
