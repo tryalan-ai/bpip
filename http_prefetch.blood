@@ -543,7 +543,7 @@ priv fn warm_package(item: WarmItem, env: PythonEnv, cfg: IndexConfig, opts: Res
 }
 
 priv fn warm_archive(item: ArchiveItem, unpack: bool, opts: HttpOptions) needs {
-    std.sys.Fs, std.sys.Env, std.sys.Clock, FastHttp
+    std.sys.Fs, std.sys.Env, std.sys.Clock, FastHttp, std.tasks.Tasks
 } {
     let got = (try download_to_cache_fast(item.url, item.index_hashes.view_of(), item.required_hashes.view_of(), opts)).ok()
     if got is .Some(path) && unpack && path.ends_with(".whl") {
