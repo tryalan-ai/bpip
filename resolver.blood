@@ -32,6 +32,7 @@ pub struct ResolvedPackage {
     pub editable_path: Option<str> = .None
     pub local_path: Option<str> = .None
     pub requires_dist: Vec<str> = []
+    pub vcs_clone_root: str = ""
 }
 
 @derive(Eq, Show)
@@ -70,6 +71,7 @@ priv struct Choice {
     pub local_path: Option<str> = .None
     pub requires_dist: Vec<str> = []
     pub deps: Vec<str> = []
+    pub vcs_clone_root: str = ""
 }
 
 priv struct ReqConstraint {
@@ -461,6 +463,7 @@ priv fn clone_choice(c: Choice) -> Choice {
         local_path: match c.local_path { .Some(v) => .Some(v.clone()), .None => .None }
         requires_dist: reqs
         deps
+        vcs_clone_root: c.vcs_clone_root.clone()
     }
 }
 
@@ -659,6 +662,72 @@ priv fn build_local_choice(
     }
 }
 
+priv fn vcs_error_to_resolve(err: VcsError) -> ResolveError {
+    ResolveError { message: err.message.clone() }
+}
+
+/// Clone a `git+...` requirement and pin it as a local source directory.
+priv fn build_git_vcs_choice(
+    url: str,
+    name_hint: str,
+    extra_hints: [str]
+) -> Choice needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { ResolveError } {
+    let spec_res = try parse_git_vcs_url(url)
+    let spec = match spec_res {
+        .Ok(s) => s
+        .Err(err) => fail vcs_error_to_resolve(err)
+    }
+    let checkout_res = try checkout_git_vcs(move spec)
+    let got = match checkout_res {
+        .Ok(c) => c
+        .Err(err) => fail vcs_error_to_resolve(err)
+    }
+
+    let meta = inspect_local_metadata(got.project_dir)?
+    let hint = if !name_hint.is_empty() {
+        name_hint.clone()
+    } else {
+        got.spec.egg_name.clone()
+    }
+    let name = if !meta.name.is_empty() {
+        meta.name.clone()
+    } else if !hint.is_empty() {
+        hint
+    } else {
+        url_filename(got.spec.pep610_url)
+    }
+    let norm = normalize_name(name)
+    let ver_str = if !meta.version.is_empty() { meta.version.clone() } else { "0.0.0" }
+    let ver = parse_version_or_zero(ver_str)
+
+    let extras: Vec<str> = []
+    merge_extras_into(mut extras, extra_hints)
+    merge_extras_into(mut extras, got.spec.extras.view_of())
+
+    let reqs: Vec<str> = []
+    for r in meta.requires_dist {
+        reqs.push(r.clone())
+    }
+
+    let durl = direct_url_from_git_checkout(got.clone())
+    Choice {
+        name
+        normalized_name: norm
+        version: ver
+        version_str: ver_str
+        candidate: .None
+        extras
+        requested: true
+        already_installed: false
+        direct_url: .Some(durl)
+        editable_path: .None
+        local_path: .Some(got.project_dir.clone())
+        requires_dist: reqs
+        deps: []
+        vcs_clone_root: got.clone_root.clone()
+    }
+}
+
 /// Build a pinned `Choice` from a direct URL (PEP 508 `pkg @ url` or bare URL item).
 priv fn build_direct_url_choice(
     url: str,
@@ -670,6 +739,9 @@ priv fn build_direct_url_choice(
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock,
     FastHttp, std.tasks.Tasks
 } fails { ResolveError } {
+    if is_git_vcs_url(url) {
+        return build_git_vcs_choice(url, name_hint, extra_hints)?
+    }
     let local_file = if url.starts_with("file://") {
         strip_file_url_prefix(url)
     } else {
@@ -1581,6 +1653,7 @@ priv fn choice_to_resolved(c: Choice) -> ResolvedPackage {
         editable_path: match c.editable_path { .Some(v) => .Some(v.clone()), .None => .None }
         local_path: match c.local_path { .Some(v) => .Some(v.clone()), .None => .None }
         requires_dist: reqs
+        vcs_clone_root: c.vcs_clone_root.clone()
     }
 }
 
@@ -1640,6 +1713,7 @@ pub fn resolve_dependencies(
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock,
     FastHttp, std.tasks.Tasks
 } fails { ResolveError } {
+    errdefer cleanup_stale_vcs_clones()
     let eff_env = if index_cfg.find_links.len() > 0 || opts.require_hashes || index_cfg.http.no_cache || index_cfg.http.cache_dir.is_empty() {
         ensure_env_with_full_tags(env)
     } else {
@@ -1719,6 +1793,11 @@ pub fn resolve_dependencies(
                 }
             }
             .Editable(path) => {
+                if editable_target_is_git_vcs(path) {
+                    fail ResolveError {
+                        message: "editable VCS installs are not supported; install without -e (got '$path')"
+                    }
+                }
                 let empty_ex: Vec<str> = []
                 let pin = build_local_choice(path, true, empty_ex.view_of())?
                 if item.hashes.len() > 0 {

@@ -118,6 +118,7 @@ Reproduce locally:
 ├── resolver.blood           # Backtracking dependency resolver
 ├── wheel.blood              # Pure-Blood wheel installer, parallel unpack & APFS clonefile cache
 ├── sdist.blood              # PEP 517 / 660 sdist extraction & wheel builder
+├── vcs.blood                # pip-compatible git+ VCS URL parsing, clone & checkout
 ├── commands_install.blood   # install, download, wheel
 ├── commands_uninstall.blood # uninstall
 ├── commands_inspect.blood   # list, freeze, show, check, inspect, debug, index
@@ -130,7 +131,8 @@ Reproduce locally:
 ## Known Limitations
 
 - Isolated PEP 517 build environments (auto-provisioning `[build-system].requires` into a temporary venv for sdists without pre-installed build tools) are not yet implemented; wheels install without Python build tools.
-- VCS (`git+https://...`) cloning is not yet implemented.
+- Editable VCS installs (`pip install -e git+...`) are not yet implemented; non-editable `git+` installs are supported.
+- Other VCS backends (`hg+`, `svn+`, `bzr+`) are not yet implemented.
 - On macOS APFS, warm installs use single-syscall `clonefile(2)` directory cloning from the unpacked wheel cache; Linux falls back to parallel file copies (reflink/`FICLONE` support can be added similarly).
 
 ## Contributing

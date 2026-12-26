@@ -1,0 +1,456 @@
+namespace bpip
+
+/// Parsed `git+...` VCS requirement URL (pip-compatible).
+@derive(Eq, Show)
+pub struct GitVcsSpec {
+    /// URL passed to `git clone` (scheme without `git+`, credentials kept, `@rev` and fragment stripped).
+    pub clone_url: str
+    /// PEP 610 `direct_url.json` URL: no `git+`, `@rev`, fragment, or userinfo.
+    pub pep610_url: str
+    pub requested_revision: str = ""
+    pub egg_name: str = ""
+    pub extras: Vec<str> = []
+    pub subdirectory: str = ""
+}
+
+/// Result of cloning and checking out a Git VCS requirement.
+@derive(Eq, Show)
+pub struct GitCheckout {
+    pub clone_root: str
+    pub project_dir: str
+    pub commit_id: str
+    pub spec: GitVcsSpec
+}
+
+@derive(Eq, Show)
+pub struct VcsError {
+    pub message: str
+}
+
+/// True when `url` uses a `git+...` VCS scheme.
+pub fn is_git_vcs_url(url: str) -> bool {
+    to_ascii_lower(url.trim()).starts_with("git+")
+}
+
+/// True when an editable target is a VCS URL or a PEP 508 `name @ git+...` reference.
+pub fn editable_target_is_git_vcs(target: str) -> bool {
+    let t = target.trim()
+    if is_git_vcs_url(t) {
+        return true
+    }
+    let parsed = try parse_requirement(t)
+    match parsed {
+        .Ok(req) => match req.url {
+            .Some(u) => is_git_vcs_url(u)
+            .None => false
+        }
+        .Err(_) => t.contains("git+")
+    }
+}
+
+priv fn find_byte_from(s: str, b: u8, start: u64) -> Option<u64> {
+    let i = start
+    while i < s.len() {
+        if s.byte(i) == b {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn last_byte_in(s: str, b: u8, start: u64, end: u64) -> Option<u64> {
+    if end <= start {
+        return .None
+    }
+    let i = end
+    while i > start {
+        i -= 1
+        if s.byte(i) == b {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn slice_owned(s: str, start: u64, end: u64) -> str {
+    if start >= end || start >= s.len() {
+        return ""
+    }
+    let stop = if end > s.len() { s.len() } else { end }
+    let v: view str = s[start..stop]
+    v.to_owned()
+}
+
+/// Split `url` into `(scheme, rest_after_scheme_colon)`.
+priv fn split_scheme(url: str) -> Option<(str, str)> {
+    match (try url.find(":")).ok() {
+        .Some(idx) => .Some((slice_owned(url, 0, idx), slice_owned(url, idx + 1, url.len())))
+        .None => .None
+    }
+}
+
+priv fn strip_userinfo(netloc: str) -> str {
+    match last_byte_in(netloc, '@', 0, netloc.len()) {
+        .Some(at) => slice_owned(netloc, at + 1, netloc.len())
+        .None => netloc.clone()
+    }
+}
+
+/// Reject absolute paths and `..` segments that would escape the cloned repository.
+pub fn is_safe_vcs_subdirectory(subdir: str) -> bool {
+    let s = url_percent_decode(subdir.trim())
+    if s.is_empty() {
+        return true
+    }
+    if s.starts_with("/") || s.starts_with("\\") {
+        return false
+    }
+    if s.len() >= 2 && s.byte(1) == ':' {
+        return false
+    }
+    if s.contains("\\") {
+        return false
+    }
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 {
+            return false
+        }
+    }
+    let parts = s.split("/")
+    for seg in parts {
+        if seg == ".." {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_egg_fragment_value(val: str) -> (str, Vec<str>) {
+    let extras: Vec<str> = []
+    let decoded = url_percent_decode(val.trim())
+    if decoded.ends_with("]") {
+        match last_byte_in(decoded, '[', 0, decoded.len()) {
+            .Some(lb) => {
+                if lb > 0 {
+                    let name = slice_owned(decoded, 0, lb)
+                    let inner = slice_owned(decoded, lb + 1, decoded.len() - 1)
+                    for part in inner.split(",") {
+                        let ex = normalize_name(part.trim())
+                        if !ex.is_empty() {
+                            extras.push(ex)
+                        }
+                    }
+                    return (name.trim(), extras)
+                }
+            }
+            .None => {}
+        }
+    }
+    (decoded, extras)
+}
+
+priv fn parse_git_fragment(frag: str, move spec: GitVcsSpec) -> GitVcsSpec fails { VcsError } {
+    if frag.is_empty() {
+        return spec
+    }
+    for part in frag.split("&") {
+        let item = part.trim()
+        if item.is_empty() {
+            continue
+        }
+        match (try item.find("=")).ok() {
+            .Some(eq) => {
+                let key = to_ascii_lower(slice_owned(item, 0, eq).trim())
+                let val = slice_owned(item, eq + 1, item.len())
+                if key == "egg" {
+                    let (name, extras) = parse_egg_fragment_value(val)
+                    spec.egg_name = name
+                    for ex in extras {
+                        spec.extras.push(ex.clone())
+                    }
+                } else if key == "subdirectory" {
+                    let decoded = url_percent_decode(val.trim())
+                    if !is_safe_vcs_subdirectory(decoded) {
+                        fail VcsError { message: "unsafe subdirectory '$decoded' in VCS URL (absolute paths and '..' are not allowed)" }
+                    }
+                    spec.subdirectory = decoded
+                }
+            }
+            .None => {}
+        }
+    }
+    spec
+}
+
+/// Parse a pip-compatible `git+...` URL, including `@rev` in the path and `#egg=` / `#subdirectory=`.
+pub fn parse_git_vcs_url(input: str) -> GitVcsSpec fails { VcsError } {
+    let raw = input.trim()
+    if !is_git_vcs_url(raw) {
+        fail VcsError { message: "not a git VCS URL: '$raw'" }
+    }
+
+    let frag_idx = (try raw.find("#")).ok()
+    let without_frag = match frag_idx {
+        .Some(i) => slice_owned(raw, 0, i)
+        .None => raw.clone()
+    }
+    let frag = match frag_idx {
+        .Some(i) => slice_owned(raw, i + 1, raw.len())
+        .None => ""
+    }
+
+    let .Some((scheme, after_scheme)) = split_scheme(without_frag) else {
+        fail VcsError { message: "malformed VCS URL '$raw': expected git+<scheme>://..." }
+    }
+    let scheme_low = to_ascii_lower(scheme)
+    if !scheme_low.starts_with("git+") || scheme_low.len() <= 4 {
+        fail VcsError { message: "malformed VCS URL '$raw': expected git+<scheme>://..." }
+    }
+    let vcs_scheme = slice_owned(scheme_low, 4, scheme_low.len())
+    if vcs_scheme != "http" && vcs_scheme != "https" && vcs_scheme != "ssh" && vcs_scheme != "file" && vcs_scheme != "git" {
+        fail VcsError { message: "unsupported git VCS scheme '$scheme_low'" }
+    }
+    if !after_scheme.starts_with("//") {
+        fail VcsError { message: "malformed VCS URL '$raw': expected git+<scheme>://..." }
+    }
+
+    let rest = slice_owned(after_scheme, 2, after_scheme.len())
+    // Authority ends at the first `/` or `?` after `://`. `git+file:///path` has an empty authority.
+    let auth_end = rest.len()
+    if find_byte_from(rest, '/', 0) is .Some(slash) {
+        auth_end = slash
+    }
+    if find_byte_from(rest, '?', 0) is .Some(q) {
+        if q < auth_end {
+            auth_end = q
+        }
+    }
+    let netloc = slice_owned(rest, 0, auth_end)
+    let path_and_query = slice_owned(rest, auth_end, rest.len())
+
+    let query_idx = (try path_and_query.find("?")).ok()
+    let path = match query_idx {
+        .Some(q) => slice_owned(path_and_query, 0, q)
+        .None => path_and_query.clone()
+    }
+    let query = match query_idx {
+        .Some(q) => slice_owned(path_and_query, q, path_and_query.len())
+        .None => ""
+    }
+
+    let requested_revision = ""
+    let path_no_rev = path.clone()
+    if last_byte_in(path, '@', 0, path.len()) is .Some(at) {
+        let rev = slice_owned(path, at + 1, path.len())
+        if rev.is_empty() {
+            fail VcsError { message: "VCS URL '$raw' has an empty revision after '@'" }
+        }
+        requested_revision = url_percent_decode(rev)
+        path_no_rev = slice_owned(path, 0, at)
+    }
+
+    let clone_url = "$vcs_scheme://$netloc$path_no_rev$query"
+    let pep_netloc = strip_userinfo(netloc)
+    let pep610_url = "$vcs_scheme://$pep_netloc$path_no_rev$query"
+
+    let spec = GitVcsSpec {
+        clone_url
+        pep610_url
+        requested_revision
+    }
+    parse_git_fragment(frag, move spec)?
+}
+
+priv fn git_exit_ok(out: std.sys.Output) -> bool {
+    match out.status {
+        .Code { code } => code == 0u8
+        _ => false
+    }
+}
+
+priv fn run_git(args: [str], cwd: str) -> std.sys.Output needs { std.sys.Process } fails { VcsError } {
+    let cmd = std.sys.command("git")
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    if !cwd.is_empty() {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out_res = try std.sys.Process.run_status(cmd)
+    match out_res {
+        .Ok(out) => out
+        .Err(err) => fail VcsError {
+            message: "git executable not found or failed to start: ${std.text.show(err)}"
+        }
+    }
+}
+
+priv fn git_failure_detail(out: std.sys.Output) -> str {
+    let err = out.stderr.trim()
+    if !err.is_empty() {
+        return err
+    }
+    out.stdout.trim()
+}
+
+priv fn vcs_temp_root() -> str needs { std.sys.Env } {
+    std.sys.Env.var("TMPDIR") ?? "/tmp"
+}
+
+priv fn vcs_pid_prefix() -> str needs { std.sys.Fs } {
+    let (pid, _) = std.sys.Fs.temp_seed("bpip-vcs")
+    "bpip-vcs-$pid-"
+}
+
+/// Remove leftover VCS clone directories created by this process.
+pub fn cleanup_stale_vcs_clones() needs { std.sys.Fs, std.sys.Env } {
+    let root = vcs_temp_root()
+    let prefix = vcs_pid_prefix()
+    let entries = (try std.sys.Fs.list(root)).ok() ?? []
+    for e in entries {
+        if e.name.starts_with(prefix) {
+            remove_tree_quiet(std.path.join(root, e.name))
+        }
+    }
+}
+
+priv fn cleanup_vcs_clone(clone_root: str) needs { std.sys.Fs } {
+    remove_tree_quiet(clone_root)
+}
+
+pub fn cleanup_resolved_vcs_clones(pkgs: [ResolvedPackage]) needs { std.sys.Fs } {
+    for pkg in pkgs {
+        if !pkg.vcs_clone_root.is_empty() {
+            remove_tree_quiet(pkg.vcs_clone_root)
+        }
+    }
+}
+
+priv fn checkout_revision(clone_root: str, rev: str) needs { std.sys.Process } fails { VcsError } {
+    if rev.is_empty() {
+        return
+    }
+    let co_args: Vec<str> = ["checkout", "--quiet", rev.clone()]
+    let co = run_git(co_args.view_of(), clone_root)?
+    if git_exit_ok(co) {
+        return
+    }
+    // Full clones omit some SHAs/refs; fetch the requested revision and retry.
+    let fetch_args: Vec<str> = ["fetch", "--quiet", "origin", rev.clone()]
+    let fetched = run_git(fetch_args.view_of(), clone_root)?
+    if git_exit_ok(fetched) {
+        let co2 = run_git(co_args.view_of(), clone_root)?
+        if git_exit_ok(co2) {
+            return
+        }
+        let fetch_head: Vec<str> = ["checkout", "--quiet", "FETCH_HEAD"]
+        let co3 = run_git(fetch_head.view_of(), clone_root)?
+        if git_exit_ok(co3) {
+            return
+        }
+        fail VcsError {
+            message: "failed to checkout git revision '$rev': ${git_failure_detail(co3)}"
+        }
+    }
+    fail VcsError {
+        message: "failed to checkout git revision '$rev': ${git_failure_detail(co)}"
+    }
+}
+
+priv fn resolve_head_commit(clone_root: str) -> str needs { std.sys.Process } fails { VcsError } {
+    let args: Vec<str> = ["rev-parse", "HEAD"]
+    let out = run_git(args.view_of(), clone_root)?
+    if !git_exit_ok(out) {
+        fail VcsError { message: "git rev-parse HEAD failed: ${git_failure_detail(out)}" }
+    }
+    let sha = out.stdout.trim()
+    if sha.len() != 40 {
+        fail VcsError { message: "git rev-parse HEAD returned unexpected commit id '$sha'" }
+    }
+    sha
+}
+
+priv fn project_dir_for_checkout(clone_root: str, subdirectory: str) -> str needs { std.sys.Fs } fails { VcsError } {
+    if subdirectory.is_empty() {
+        return clone_root.clone()
+    }
+    if !is_safe_vcs_subdirectory(subdirectory) {
+        fail VcsError { message: "unsafe subdirectory '$subdirectory' in VCS URL (absolute paths and '..' are not allowed)" }
+    }
+    let joined = std.path.join(clone_root, subdirectory)
+    let resolved_root = (try std.sys.Fs.resolve(clone_root)).ok() ?? clone_root.clone()
+    let resolved_proj = (try std.sys.Fs.resolve(joined)).ok() ?? joined.clone()
+    if resolved_proj != resolved_root && !resolved_proj.starts_with("$resolved_root/") {
+        fail VcsError { message: "subdirectory '$subdirectory' escapes the cloned repository" }
+    }
+    let st_res = try std.sys.Fs.stat(resolved_proj)
+    match st_res {
+        .Ok(info) => {
+            if !(info.kind is .Dir) {
+                fail VcsError { message: "subdirectory '$subdirectory' is not a directory in the cloned repository" }
+            }
+        }
+        .Err(_) => fail VcsError { message: "subdirectory '$subdirectory' does not exist in the cloned repository" }
+    }
+    resolved_proj
+}
+
+/// Clone `spec.clone_url` into a temporary directory, check out `@rev` if requested, and resolve HEAD.
+pub fn checkout_git_vcs(move spec: GitVcsSpec) -> GitCheckout needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process
+} fails { VcsError } {
+    if !spec.subdirectory.is_empty() && !is_safe_vcs_subdirectory(spec.subdirectory) {
+        fail VcsError { message: "unsafe subdirectory '${spec.subdirectory}' in VCS URL (absolute paths and '..' are not allowed)" }
+    }
+
+    let tmp_root = vcs_temp_root()
+    let prefix = vcs_pid_prefix()
+    let (_, nonce) = std.sys.Fs.temp_seed("bpip-vcs")
+    let clone_root = std.path.join(tmp_root, "$prefix$nonce")
+    try {
+        std.sys.Fs.make_dir_all(tmp_root)?
+    } catch {
+        std.sys.IoError { kind, path } => fail VcsError {
+            message: "failed to create temp directory '$tmp_root': ${kind.message()}"
+        }
+    }
+    errdefer remove_tree_quiet(clone_root)
+
+    let clone_args: Vec<str> = []
+    clone_args.push("clone")
+    clone_args.push("--quiet")
+    clone_args.push(spec.clone_url.clone())
+    clone_args.push(clone_root.clone())
+    let cloned = run_git(clone_args.view_of(), "")?
+    if !git_exit_ok(cloned) {
+        fail VcsError {
+            message: "git clone failed for '${spec.clone_url}': ${git_failure_detail(cloned)}"
+        }
+    }
+
+    checkout_revision(clone_root, spec.requested_revision)?
+    let commit_id = resolve_head_commit(clone_root)?
+    let project_dir = project_dir_for_checkout(clone_root, spec.subdirectory)?
+
+    GitCheckout {
+        clone_root
+        project_dir
+        commit_id
+        spec
+    }
+}
+
+/// Build a PEP 610 `DirectUrl` for a completed Git checkout.
+pub fn direct_url_from_git_checkout(got: GitCheckout) -> DirectUrl {
+    DirectUrl {
+        url: got.spec.pep610_url.clone()
+        editable: false
+        vcs: "git"
+        commit_id: got.commit_id.clone()
+        requested_revision: got.spec.requested_revision.clone()
+        subdirectory: got.spec.subdirectory.clone()
+    }
+}

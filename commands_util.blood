@@ -676,6 +676,7 @@ pub fn cmd_lock(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
     std.sys.Clock, FastHttp, std.tasks.Tasks
 } fails { std.sys.IoError } {
+    defer cleanup_stale_vcs_clones()
     let output_path = "pylock.toml"
     let req_files: Vec<str> = []
     let constraint_files: Vec<str> = []
