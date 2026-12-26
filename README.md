@@ -26,6 +26,21 @@
 - [Blood `v0.0.19`](https://github.com/anomalyco/blood) (`curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh`)
 - Clang 16+ (macOS 15+ arm64 or Linux x86-64-v3 / arm64)
 
+### Prebuilt binaries
+
+GitHub Releases publish `bpip-<tag>-linux-x86_64.tar.gz`, `bpip-<tag>-linux-aarch64.tar.gz`, and `bpip-<tag>-macos-arm64.tar.gz`, plus `SHA256SUMS.txt`. After downloading a matching tarball:
+
+```sh
+# Linux
+sha256sum -c --ignore-missing SHA256SUMS.txt
+# macOS
+grep ' bpip-<tag>-macos-arm64.tar.gz$' SHA256SUMS.txt | shasum -a 256 -c
+tar xzf bpip-<tag>-linux-x86_64.tar.gz
+./bpip --version
+```
+
+Use the `linux-aarch64` archive on Linux ARM64 hosts and the `macos-arm64` archive on Apple Silicon. Each tarball contains `bpip`, `LICENSE`, and `README.md`.
+
 ### Build & Test
 
 ```sh

@@ -1,0 +1,195 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.tarball_os }} ${{ matrix.tarball_arch }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            uname: x86_64
+            tarball_os: linux
+            tarball_arch: x86_64
+            file_substr: x86-64
+          - os: ubuntu-24.04-arm
+            uname: aarch64
+            tarball_os: linux
+            tarball_arch: aarch64
+            file_substr: aarch64
+          - os: macos-15
+            uname: arm64
+            tarball_os: macos
+            tarball_arch: arm64
+            file_substr: arm64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Clang & libcurl (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libcurl4-openssl-dev
+
+      - name: Install Blood v0.0.19
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh --version 0.0.19
+          rm -f install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Verify Blood toolchain
+        run: blood --version
+
+      - name: Fetch dependencies
+        run: blood pkg fetch
+
+      - name: Typecheck & ownership check
+        run: blood check
+
+      - name: Run unit test suite
+        run: blood test
+
+      - name: Lint
+        run: blood lint
+
+      - name: Build release binary
+        run: blood build bpip.main -o ./bpip
+
+      - name: Smoke test CLI
+        env:
+          EXPECT_UNAME: ${{ matrix.uname }}
+          EXPECT_FILE: ${{ matrix.file_substr }}
+        run: |
+          ./bpip --version
+          ./bpip --help > /dev/null
+          ./bpip hash package.blood
+          ./bpip list > /dev/null
+          ./bpip freeze > /dev/null
+          host="$(uname -m)"
+          test "$host" = "$EXPECT_UNAME"
+          file_out="$(file -b ./bpip)"
+          printf '%s\n' "$file_out"
+          printf '%s\n' "$file_out" | grep -F -q "$EXPECT_FILE"
+          if [ "$(uname -s)" = Darwin ]; then
+            otool -L ./bpip
+          else
+            ldd ./bpip
+          fi
+
+      - name: Package release tarball
+        env:
+          GIT_REF: ${{ github.ref }}
+          GIT_REF_NAME: ${{ github.ref_name }}
+          TARBALL_OS: ${{ matrix.tarball_os }}
+          TARBALL_ARCH: ${{ matrix.tarball_arch }}
+        run: |
+          if [[ "$GIT_REF" == refs/tags/v* ]]; then
+            tag="$GIT_REF_NAME"
+          else
+            tag="dev"
+          fi
+          stage="$RUNNER_TEMP/bpip-stage"
+          rm -rf "$stage" dist
+          mkdir -p "$stage" dist
+          install -m 0755 ./bpip "$stage/bpip"
+          cp README.md "$stage/README.md"
+          files=(bpip README.md)
+          if [ -f LICENSE ]; then
+            cp LICENSE "$stage/LICENSE"
+            files+=(LICENSE)
+          fi
+          archive="bpip-${tag}-${TARBALL_OS}-${TARBALL_ARCH}.tar.gz"
+          if tar --version 2>/dev/null | grep -q 'GNU tar'; then
+            tar --sort=name --owner=0 --group=0 --numeric-owner --mtime='UTC 1970-01-01' \
+              -C "$stage" -cf - "${files[@]}" | gzip -n > "dist/${archive}"
+          else
+            # BSD tar on macOS lacks GNU deterministic flags; pack with Python instead.
+            python3 - "$stage" "dist/${archive}" "${files[@]}" <<'PY'
+          import gzip
+          import os
+          import sys
+          import tarfile
+
+          stage, archive, *names = sys.argv[1:]
+          with open(archive, "wb") as raw:
+              with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as gz:
+                  with tarfile.open(fileobj=gz, mode="w") as tar:
+                      for name in sorted(names):
+                          path = os.path.join(stage, name)
+                          info = tar.gettarinfo(path, arcname=name)
+                          info.uid = 0
+                          info.gid = 0
+                          info.uname = ""
+                          info.gname = ""
+                          info.mtime = 0
+                          with open(path, "rb") as fh:
+                              tar.addfile(info, fh)
+          PY
+          fi
+          tar -tzf "dist/${archive}"
+          test -x "$stage/bpip"
+
+      - name: Upload release tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: bpip-${{ matrix.tarball_os }}-${{ matrix.tarball_arch }}
+          path: dist/bpip-*-${{ matrix.tarball_os }}-${{ matrix.tarball_arch }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download matrix artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate and verify SHA256SUMS
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          test -f "bpip-${TAG}-linux-x86_64.tar.gz"
+          test -f "bpip-${TAG}-linux-aarch64.tar.gz"
+          test -f "bpip-${TAG}-macos-arm64.tar.gz"
+          sha256sum *.tar.gz > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          assets=(dist/*.tar.gz dist/SHA256SUMS.txt)
+          extra=()
+          if [[ "$TAG" == *-* ]]; then
+            extra+=(--prerelease)
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --clobber
+            if [[ "$TAG" == *-* ]]; then
+              gh release edit "$TAG" --prerelease
+            fi
+          else
+            gh release create "$TAG" "${assets[@]}" --generate-notes --title "$TAG" "${extra[@]}"
+          fi
