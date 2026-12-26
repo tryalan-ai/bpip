@@ -159,12 +159,12 @@ priv fn build_required_by(dists: [InstalledDist], marker_env: MarkerEnv) -> Map<
                     .Some(existing) => existing.to_owned()
                     .None => []
                 }
-                let already = false
-                for ex in list {
+                let already = for ex in list {
                     if eq_ascii_icase(ex, d.name) {
-                        already = true
-                        break
+                        break true
                     }
+                } else {
+                    false
                 }
                 if !already {
                     list.push(d.name.clone())
@@ -357,8 +357,8 @@ Package Index Options:
 }
 
 pub fn cmd_list(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
-    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
-    std.sys.Clock, FastHttp, std.tasks.Tasks
+    std.sys.Fs, std.sys.Env, std.sys.Stdio,
+    std.sys.Clock, FastHttp
 } fails { std.sys.IoError } {
     let format = "columns"
     let outdated = false
@@ -644,12 +644,12 @@ priv fn render_list_rows(rows: [ListEntry], format: str, outdated: bool) needs {
         return
     }
 
-    let has_editable = false
-    for r in rows {
+    let has_editable = for r in rows {
         if !r.editable_location.is_empty() {
-            has_editable = true
-            break
+            break true
         }
+    } else {
+        false
     }
 
     let headers: Vec<str> = ["Package", "Version"]
@@ -1022,8 +1022,7 @@ pub fn cmd_freeze(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
                         continue
                     }
                 }
-                let matched_edit = false
-                for idx in kept_indices {
+                let matched_edit = for idx in kept_indices {
                     let d = all_dists[idx]
                     if dist_is_editable(d) {
                         let loc = dist_editable_location(d)
@@ -1033,10 +1032,11 @@ pub fn cmd_freeze(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
                                 out.push_byte('\n')
                                 emitted.insert(d.normalized_name.clone())
                             }
-                            matched_edit = true
-                            break
+                            break true
                         }
                     }
+                } else {
+                    false
                 }
                 if !matched_edit {
                     write_err_str("WARNING: Requirement file [$req_file] contains $trimmed, but package is not installed")
@@ -1340,7 +1340,7 @@ pub fn cmd_check(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
                         if (try parse_version(inst.version)).ok() is .Some(inst_ver) {
                             if !req.specifiers.contains(inst_ver, true) {
                                 let extras_part = if req.extras.len() > 0 {
-                                    let joined_ex = std.text.join(req.extras.clone(), ",")
+                                    let joined_ex = std.text.join(req.extras, ",")
                                     "[$joined_ex]"
                                 } else {
                                     ""
@@ -1806,8 +1806,8 @@ priv fn unique_cand_indices_desc(cands: [DistCandidate]) -> Vec<u64> {
 }
 
 pub fn cmd_index(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
-    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
-    std.sys.Clock, FastHttp, std.tasks.Tasks
+    std.sys.Fs, std.sys.Env, std.sys.Stdio,
+    std.sys.Clock, FastHttp
 } fails { std.sys.IoError } {
     let include_pre = false
     let json_out = false

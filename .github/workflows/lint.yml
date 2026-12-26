@@ -1,0 +1,105 @@
+name: Lint
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: blood lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Clang & libcurl
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libcurl4-openssl-dev
+
+      - name: Install Blood from package.lock
+        run: |
+          REF=$(python3 -c 'import re; text=open("package.lock", encoding="utf-8").read(); m=re.search(r"ref: \"refs/tags/(v[0-9]+\.[0-9]+\.[0-9]+)\"", text); assert m, "package.lock is missing a refs/tags/vX.Y.Z pin"; print(m.group(1))')
+          VER="${REF#v}"
+          curl -fsSLO "https://github.com/anomalyco/blood/raw/refs/tags/${REF}/tools/install/install.sh"
+          sh install.sh --version "$VER"
+          rm -f install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Verify Blood toolchain
+        run: blood --version
+
+      - name: Fetch dependencies
+        run: blood pkg fetch
+
+      - name: Typecheck & ownership check
+        run: blood check
+
+      - name: Lint
+        run: |
+          set -euo pipefail
+          # blood lint currently exits 0 even when it emits advice findings, so
+          # fail the job from the JSON report rather than the exit code alone.
+          set +e
+          blood lint --json --format=json > "$RUNNER_TEMP/blood-lint.json"
+          lint_status=$?
+          set -e
+          if [ "$lint_status" -ne 0 ]; then
+            echo "blood lint exited $lint_status"
+            cat "$RUNNER_TEMP/blood-lint.json"
+            exit "$lint_status"
+          fi
+          python3 - <<'PY'
+          import json, os, sys
+
+          path = os.path.join(os.environ["RUNNER_TEMP"], "blood-lint.json")
+          with open(path, encoding="utf-8") as fh:
+              data = json.load(fh)
+
+          findings = data.get("findings") or []
+          local = []
+          locked = []
+          for finding in findings:
+              name = finding.get("def_name") or ""
+              span = finding.get("span") or {}
+              file = span.get("file") or ""
+              in_local_file = bool(file) and file.endswith(".blood") and not file.startswith(".blood/")
+              if name.startswith("bpip.") or in_local_file:
+                  local.append(finding)
+              else:
+                  locked.append(finding)
+
+          print(
+              "blood lint findings: "
+              f"total={data.get('count', len(findings))} "
+              f"local={len(local)} "
+              f"locked_deps={len(locked)}"
+          )
+          for finding in findings:
+              site = finding.get("span") or {}
+              loc = ""
+              if site.get("file"):
+                  loc = f"{site['file']}:{site.get('line', '?')}: "
+              print(f"{loc}{finding.get('def_name')}: {finding.get('rule')}: {finding.get('message')}")
+
+          if local:
+              print("local package lint findings must be zero")
+              sys.exit(1)
+          if locked:
+              # Blood 0.0.19 reports two Copy structs from the locked tar/zip
+              # packages. Those sources live in the gitignored .blood/ store and
+              # cannot be edited in this repository.
+              allowed = {("tar.Options", "large_copy_struct"), ("zip.CdEntryMeta", "large_copy_struct")}
+              unexpected = [
+                  finding for finding in locked
+                  if (finding.get("def_name"), finding.get("rule")) not in allowed
+              ]
+              if unexpected:
+                  print("unexpected locked-dependency lint findings")
+                  sys.exit(1)
+          PY
+          blood lint bpip

@@ -957,7 +957,7 @@ priv fn merge_req_file_options(mut opts: InstallCmdOpts, file_opts: ReqFileOptio
 priv fn collect_requirements_and_constraints(
     mut opts: InstallCmdOpts,
     cmd_name: str
-) -> Option<(Vec<ParsedReqItem>, Vec<Requirement>)> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+) -> Option<(Vec<ParsedReqItem>, Vec<Requirement>)> needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let reqs: Vec<ParsedReqItem> = []
     let constraints: Vec<Requirement> = []
 
@@ -1342,8 +1342,8 @@ priv fn download_candidate_archive(
     http_opts: HttpOptions,
     silent: bool
 ) -> Option<str> needs {
-    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
-    std.sys.Clock, FastHttp, std.tasks.Tasks
+    std.sys.Fs, std.sys.Env, std.sys.Stdio,
+    std.sys.Clock, FastHttp
 } fails { std.sys.IoError } {
     if cand.local_path is .Some(lp) {
         if !lp.is_empty() {
@@ -1377,7 +1377,7 @@ priv fn obtain_wheel_for_package(
     silent: bool
 ) -> Option<(str, bool)> needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
-    std.sys.Clock, FastHttp, std.tasks.Tasks
+    std.sys.Clock, FastHttp
 } fails { std.sys.IoError } {
     // Case 1: Editable local project (-e)
     if pkg.editable_path is .Some(ep) {
@@ -1489,7 +1489,7 @@ pub fn cmd_install(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
         return 1
     }
 
-    let collected = collect_requirements_and_constraints(mut opts, "install")?
+    let collected = collect_requirements_and_constraints(mut opts, "install")
     let .Some((reqs, constraints)) = collected else { return 1 }
 
     let report_to_stdout = match opts.report_path {
@@ -1501,9 +1501,9 @@ pub fn cmd_install(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
     let scheme = compute_cmd_install_scheme(env, opts)
     let eff_env = apply_cross_platform_env(env, opts)
     let http_opts = make_http_options(eff_g, opts.trusted_hosts.view_of())
-    let index_cfg = install_build_index_config(opts, http_opts.clone())
+    let index_cfg = install_build_index_config(opts, http_opts)
     let hash_map = build_required_hashes_map(reqs.view_of())
-    let res_opts = build_resolve_options(opts, constraints, hash_map.clone(), opts.target.is_some())
+    let res_opts = build_resolve_options(opts, constraints, hash_map, opts.target.is_some())
     res_opts.will_install = !opts.dry_run
 
     // Scan existing installed distributions in target site-packages
@@ -1711,9 +1711,9 @@ pub fn cmd_install(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
         let k = shared_keys[i]
         if top_counts.get_view(k) is .Some(c) {
             if c.to_owned() > 1 {
-                let _ = try std.sys.Fs.make_dir_all(std.path.join(scheme.purelib, k))
+                std.sys.Fs.make_dir_all(std.path.join(scheme.purelib, k)) ?? ()
                 if scheme.platlib != scheme.purelib {
-                    let _ = try std.sys.Fs.make_dir_all(std.path.join(scheme.platlib, k))
+                    std.sys.Fs.make_dir_all(std.path.join(scheme.platlib, k)) ?? ()
                 }
             }
         }
@@ -1863,15 +1863,15 @@ pub fn cmd_download(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
     let venv_hint = if env.is_venv { env.prefix.clone() } else { "" }
     apply_install_env_and_config(mut opts, eff_g, "download", venv_hint)
 
-    let collected = collect_requirements_and_constraints(mut opts, "download")?
+    let collected = collect_requirements_and_constraints(mut opts, "download")
     let .Some((reqs, constraints)) = collected else { return 1 }
 
     let silent = eff_g.quiet > 0
     let eff_env = apply_cross_platform_env(env, opts)
     let http_opts = make_http_options(eff_g, opts.trusted_hosts.view_of())
-    let index_cfg = install_build_index_config(opts, http_opts.clone())
+    let index_cfg = install_build_index_config(opts, http_opts)
     let hash_map = build_required_hashes_map(reqs.view_of())
-    let res_opts = build_resolve_options(opts, constraints, hash_map.clone(), true)
+    let res_opts = build_resolve_options(opts, constraints, hash_map, true)
 
     let empty_installed: Vec<InstalledDist> = []
     let resolve_res: Option<Vec<ResolvedPackage>> = try {
@@ -1966,15 +1966,15 @@ pub fn cmd_wheel(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
     let venv_hint = if env.is_venv { env.prefix.clone() } else { "" }
     apply_install_env_and_config(mut opts, eff_g, "wheel", venv_hint)
 
-    let collected = collect_requirements_and_constraints(mut opts, "wheel")?
+    let collected = collect_requirements_and_constraints(mut opts, "wheel")
     let .Some((reqs, constraints)) = collected else { return 1 }
 
     let silent = eff_g.quiet > 0
     let eff_env = apply_cross_platform_env(env, opts)
     let http_opts = make_http_options(eff_g, opts.trusted_hosts.view_of())
-    let index_cfg = install_build_index_config(opts, http_opts.clone())
+    let index_cfg = install_build_index_config(opts, http_opts)
     let hash_map = build_required_hashes_map(reqs.view_of())
-    let res_opts = build_resolve_options(opts, constraints, hash_map.clone(), true)
+    let res_opts = build_resolve_options(opts, constraints, hash_map, true)
 
     let empty_installed: Vec<InstalledDist> = []
     let resolve_res: Option<Vec<ResolvedPackage>> = try {
