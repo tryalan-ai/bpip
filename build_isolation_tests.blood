@@ -1,0 +1,410 @@
+namespace bpip
+
+priv fn iso_write(path: str, text: str) needs { std.sys.Fs } {
+    assert (try std.sys.write_text(path, text)).is_ok()
+}
+
+priv fn iso_run(program: str, args: [str]) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    let out = try std.sys.Process.run_status(cmd)
+    match out {
+        .Ok(res) => match res.status {
+            .Code { code } => code == 0u8
+            _ => false
+        }
+        .Err(_) => false
+    }
+}
+
+priv fn iso_put(mut archive: zip.Archive, path: str, text: str) {
+    let bytes = std.bytes.of_str(text)
+    assert (try archive.put(path, bytes.view_of(), .Deflated)).is_ok()
+}
+
+priv fn iso_wheel_bytes(dist: str, module_path: str, module_src: str) -> Vec<u8> {
+    let archive = zip.Archive.new()
+    iso_put(mut archive, module_path, module_src)
+    iso_put(mut archive, "$dist-1.0.dist-info/METADATA", "Metadata-Version: 2.1\nName: $dist\nVersion: 1.0\n")
+    iso_put(mut archive, "$dist-1.0.dist-info/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
+    archive.to_bytes()
+}
+
+priv fn iso_backend_src() -> str {
+    """
+import os
+import zipfile
+
+def _read_project():
+    name = "demoiso"
+    version = "0.1.0"
+    dynamic = []
+    module = "demoiso"
+    if os.path.exists("pyproject.toml"):
+        section = ""
+        for raw in open("pyproject.toml", encoding="utf-8"):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("[") and line.endswith("]"):
+                section = line[1:-1].strip()
+                continue
+            if "=" not in line:
+                continue
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if section == "project" and key == "name":
+                name = val
+            elif section == "project" and key == "version":
+                version = val
+            elif section == "tool.mini_backend" and key == "module":
+                module = val
+            elif section == "tool.mini_backend" and key == "dynamic-requires":
+                dynamic = [part.strip() for part in val.split(",") if part.strip()]
+    return name, version, module, dynamic
+
+def get_requires_for_build_wheel(config_settings=None):
+    return _read_project()[3]
+
+def get_requires_for_build_editable(config_settings=None):
+    return get_requires_for_build_wheel(config_settings)
+
+def _build(wheel_directory):
+    name, version, module, dynamic = _read_project()
+    if dynamic:
+        import mini_extra
+    wheel_name = f"{name.replace('-', '_')}-{version}-py3-none-any.whl"
+    wheel_path = os.path.join(wheel_directory, wheel_name)
+    src = f"VALUE = '{name}'\\n"
+    if os.path.exists(module + ".py"):
+        src = open(module + ".py", encoding="utf-8").read()
+    dist = f"{name.replace('-', '_')}-{version}.dist-info"
+    with zipfile.ZipFile(wheel_path, "w") as zf:
+        zf.writestr(module + ".py", src)
+        zf.writestr(dist + "/METADATA", f"Metadata-Version: 2.1\\nName: {name}\\nVersion: {version}\\n")
+        zf.writestr(dist + "/WHEEL", "Wheel-Version: 1.0\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n")
+    return wheel_name
+
+def build_wheel(wheel_directory, config_settings=None, metadata_directory=None):
+    return _build(wheel_directory)
+
+def build_editable(wheel_directory, config_settings=None, metadata_directory=None):
+    return _build(wheel_directory)
+"""
+}
+
+priv fn iso_write_wheel(dir: str, filename: str, bytes: Vec<u8>) -> str needs { std.sys.Fs } {
+    assert (try std.sys.Fs.make_dir_all(dir)).is_ok()
+    let path = std.path.join(dir, filename)
+    assert (try std.sys.Fs.write(path, bytes)).is_ok()
+    path
+}
+
+priv fn iso_make_venv(root: str, name: str) -> (str, str) needs { std.sys.Process } {
+    let venv_dir = std.path.join(root, name)
+    assert iso_run("/usr/bin/python3", ["-m", "venv", "--without-pip", venv_dir.clone()])
+    let py = std.path.join(std.path.join(venv_dir, "bin"), "python")
+    (venv_dir, py)
+}
+
+priv fn iso_installed_names(env: PythonEnv) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    let dists = scan_installed_dists(env, [], false, true)
+    for d in dists {
+        names.push(d.normalized_name.clone())
+    }
+    names
+}
+
+priv fn iso_has_name(names: [str], want: str) -> bool {
+    for n in names {
+        if n == want {
+            return true
+        }
+    }
+    false
+}
+
+priv fn iso_leftover_buildenvs(root: str) -> u64 needs { std.sys.Fs } {
+    let count: u64 = 0
+    if (try std.sys.Fs.list(root)).ok() is .Some(entries) {
+        for e in entries {
+            if e.name.starts_with("bpip-buildenv-") {
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+priv fn iso_tmpdir_patch(root: str) -> std.sys.EnvPatch {
+    let patch = std.sys.EnvPatch.new()
+    let set_res = try patch.set("TMPDIR", root)
+    match set_res {
+        .Ok(p) => p
+        .Err(_) => std.sys.EnvPatch.new()
+    }
+}
+
+priv fn iso_write_project(dir: str, pyproject: str, module: str, module_src: str) needs { std.sys.Fs } {
+    assert (try std.sys.Fs.make_dir_all(dir)).is_ok()
+    iso_write(std.path.join(dir, "pyproject.toml"), pyproject)
+    iso_write(std.path.join(dir, "$module.py"), module_src)
+}
+
+priv fn iso_install(
+    py: str,
+    project: str,
+    wheelhouse: str,
+    cache: str,
+    no_isolation: bool,
+) -> u8 needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
+    std.sys.Clock, FastHttp, std.tasks.Tasks, FastClone
+} fails { std.sys.IoError } {
+    let env = detect_python_env_opts(.Some(py.clone()), true)?
+    let g = GlobalOpts {
+        python: .Some(py.clone())
+        cache_dir: cache.clone()
+        no_cache_dir: false
+        quiet: 1
+    }
+    let args: Vec<str> = ["--no-index", "--find-links", wheelhouse.clone(), "--no-deps", "--no-compile", project.clone()]
+    if no_isolation {
+        args.push("--no-build-isolation")
+    }
+    cmd_install(args.view_of(), g, env)?
+}
+
+priv fn iso_code(
+    py: str,
+    project: str,
+    wheelhouse: str,
+    cache: str,
+    no_isolation: bool,
+) -> u8 needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
+    std.sys.Clock, FastHttp, std.tasks.Tasks, FastClone
+} {
+    let inst = try iso_install(py, project, wheelhouse, cache, no_isolation)
+    match inst {
+        .Ok(code) => code
+        .Err(_) => 99u8
+    }
+}
+
+priv fn iso_env(py: str) -> Option<PythonEnv> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    (try detect_python_env_opts(.Some(py.clone()), false)).ok()
+}
+
+test "isolated PEP 517 build installs a source project without leaking the backend" {
+    provide { std.sys.Host, std.tasks.PoolTasks, CurlNative, FastHttp.Libcurl, NativeClone, FastClone.Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bpip-iso-ok")?
+        let root = tmp.path()
+        provide { std.sys.Env.Overlay(iso_tmpdir_patch(root)) } {
+        let wheelhouse = std.path.join(root, "wheelhouse")
+        let _ = iso_write_wheel(wheelhouse, "mini_backend-1.0-py3-none-any.whl", iso_wheel_bytes("mini-backend", "mini_backend.py", iso_backend_src()))
+        let project = std.path.join(root, "src")
+        iso_write_project(project, """
+[build-system]
+requires = ["mini-backend>=1.0"]
+build-backend = "mini_backend"
+
+[project]
+name = "demoiso"
+version = "0.1.0"
+
+[tool.mini_backend]
+module = "demoiso"
+""", "demoiso", "VALUE = 'demoiso'\n")
+        let (_, py) = iso_make_venv(root, "target")
+        let before = iso_leftover_buildenvs(root)
+        let code = iso_code(py, project, wheelhouse, std.path.join(root, "cache"), false)
+        assert code == 0u8
+        let .Some(env) = iso_env(py) else { assert false; std.r#test.TempDir.close(move tmp)?; return }
+        let names = iso_installed_names(env)
+        assert iso_has_name(names.view_of(), "demoiso")
+        assert !iso_has_name(names.view_of(), "mini-backend")
+        assert iso_leftover_buildenvs(root) == before
+        }
+        std.r#test.TempDir.close(move tmp)?
+    }
+}
+
+test "dynamic get_requires_for_build_wheel extras stay in the build venv" {
+    provide { std.sys.Host, std.tasks.PoolTasks, CurlNative, FastHttp.Libcurl, NativeClone, FastClone.Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bpip-iso-dyn")?
+        let root = tmp.path()
+        provide { std.sys.Env.Overlay(iso_tmpdir_patch(root)) } {
+        let wheelhouse = std.path.join(root, "wheelhouse")
+        let _ = iso_write_wheel(wheelhouse, "mini_backend-1.0-py3-none-any.whl", iso_wheel_bytes("mini-backend", "mini_backend.py", iso_backend_src()))
+        let _ = iso_write_wheel(wheelhouse, "mini_extra-1.0-py3-none-any.whl", iso_wheel_bytes("mini-extra", "mini_extra.py", "VALUE = 1\n"))
+        let project = std.path.join(root, "src")
+        iso_write_project(project, """
+[build-system]
+requires = ["mini-backend>=1.0"]
+build-backend = "mini_backend"
+
+[project]
+name = "demodyn"
+version = "0.1.0"
+
+[tool.mini_backend]
+module = "demodyn"
+dynamic-requires = "mini-extra>=1.0"
+""", "demodyn", "VALUE = 'demodyn'\n")
+        let (_, py) = iso_make_venv(root, "target")
+        let before = iso_leftover_buildenvs(root)
+        let code = iso_code(py, project, wheelhouse, std.path.join(root, "cache"), false)
+        assert code == 0u8
+        let .Some(env) = iso_env(py) else { assert false; std.r#test.TempDir.close(move tmp)?; return }
+        let names = iso_installed_names(env)
+        assert iso_has_name(names.view_of(), "demodyn")
+        assert !iso_has_name(names.view_of(), "mini-backend")
+        assert !iso_has_name(names.view_of(), "mini-extra")
+        assert iso_leftover_buildenvs(root) == before
+        }
+        std.r#test.TempDir.close(move tmp)?
+    }
+}
+
+test "no-build-isolation fails without the backend and succeeds when it is preinstalled" {
+    provide { std.sys.Host, std.tasks.PoolTasks, CurlNative, FastHttp.Libcurl, NativeClone, FastClone.Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bpip-iso-nobi")?
+        let root = tmp.path()
+        let wheelhouse = std.path.join(root, "wheelhouse")
+        let backend_whl = iso_write_wheel(wheelhouse, "mini_backend-1.0-py3-none-any.whl", iso_wheel_bytes("mini-backend", "mini_backend.py", iso_backend_src()))
+        let project = std.path.join(root, "src")
+        iso_write_project(project, """
+[build-system]
+requires = ["mini-backend>=1.0"]
+build-backend = "mini_backend"
+
+[project]
+name = "demonobi"
+version = "0.1.0"
+
+[tool.mini_backend]
+module = "demonobi"
+""", "demonobi", "VALUE = 'demonobi'\n")
+        let (_, py_missing) = iso_make_venv(root, "missing")
+        let fail_code = iso_code(py_missing, project, wheelhouse, std.path.join(root, "cache-a"), true)
+        assert fail_code != 0u8
+
+        let (_, py_ready) = iso_make_venv(root, "ready")
+        let .Some(ready_env) = (try detect_python_env_opts(.Some(py_ready.clone()), true)).ok() else { assert false; std.r#test.TempDir.close(move tmp)?; return }
+        assert (try install_wheel(backend_whl, ready_env, WheelInstallOptions { compile_pyc: false })).is_ok()
+        let ok_code = iso_code(py_ready, project, wheelhouse, std.path.join(root, "cache-b"), true)
+        assert ok_code == 0u8
+        let .Some(env) = iso_env(py_ready) else { assert false; std.r#test.TempDir.close(move tmp)?; return }
+        let names = iso_installed_names(env)
+        assert iso_has_name(names.view_of(), "demonobi")
+        std.r#test.TempDir.close(move tmp)?
+    }
+}
+
+test "backend-path loads an in-tree PEP 517 backend under isolation" {
+    provide { std.sys.Host, std.tasks.PoolTasks, CurlNative, FastHttp.Libcurl, NativeClone, FastClone.Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bpip-iso-path")?
+        let root = tmp.path()
+        provide { std.sys.Env.Overlay(iso_tmpdir_patch(root)) } {
+        let wheelhouse = std.path.join(root, "wheelhouse")
+        assert (try std.sys.Fs.make_dir_all(wheelhouse)).is_ok()
+        let project = std.path.join(root, "src")
+        iso_write_project(project, """
+[build-system]
+requires = []
+build-backend = "mini_backend"
+backend-path = ["backend"]
+
+[project]
+name = "demopath"
+version = "0.1.0"
+
+[tool.mini_backend]
+module = "demopath"
+""", "demopath", "VALUE = 'demopath'\n")
+        let backend_dir = std.path.join(project, "backend")
+        assert (try std.sys.Fs.make_dir_all(backend_dir)).is_ok()
+        iso_write(std.path.join(backend_dir, "mini_backend.py"), iso_backend_src())
+        let (_, py) = iso_make_venv(root, "target")
+        let before = iso_leftover_buildenvs(root)
+        let code = iso_code(py, project, wheelhouse, std.path.join(root, "cache"), false)
+        assert code == 0u8
+        let .Some(env) = iso_env(py) else { assert false; std.r#test.TempDir.close(move tmp)?; return }
+        assert iso_has_name(iso_installed_names(env).view_of(), "demopath")
+        assert iso_leftover_buildenvs(root) == before
+        }
+        std.r#test.TempDir.close(move tmp)?
+    }
+}
+
+test "missing build requirement fails and still removes the temporary build venv" {
+    provide { std.sys.Host, std.tasks.PoolTasks, CurlNative, FastHttp.Libcurl, NativeClone, FastClone.Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bpip-iso-miss")?
+        let root = tmp.path()
+        provide { std.sys.Env.Overlay(iso_tmpdir_patch(root)) } {
+        let wheelhouse = std.path.join(root, "wheelhouse")
+        assert (try std.sys.Fs.make_dir_all(wheelhouse)).is_ok()
+        let project = std.path.join(root, "src")
+        iso_write_project(project, """
+[build-system]
+requires = ["no-such-backend>=1.0"]
+build-backend = "mini_backend"
+
+[project]
+name = "demomiss"
+version = "0.1.0"
+""", "demomiss", "VALUE = 'demomiss'\n")
+        let (_, py) = iso_make_venv(root, "target")
+        let before = iso_leftover_buildenvs(root)
+        let code = iso_code(py, project, wheelhouse, std.path.join(root, "cache"), false)
+        assert code != 0u8
+        let .Some(env) = iso_env(py) else { assert false; std.r#test.TempDir.close(move tmp)?; return }
+        assert !iso_has_name(iso_installed_names(env).view_of(), "demomiss")
+        assert iso_leftover_buildenvs(root) == before
+        }
+        std.r#test.TempDir.close(move tmp)?
+    }
+}
+
+test "isolated build works for a local sdist archive as well as a source directory" {
+    provide { std.sys.Host, std.tasks.PoolTasks, CurlNative, FastHttp.Libcurl, NativeClone, FastClone.Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bpip-iso-sdist")?
+        let root = tmp.path()
+        provide { std.sys.Env.Overlay(iso_tmpdir_patch(root)) } {
+        let wheelhouse = std.path.join(root, "wheelhouse")
+        let _ = iso_write_wheel(wheelhouse, "mini_backend-1.0-py3-none-any.whl", iso_wheel_bytes("mini-backend", "mini_backend.py", iso_backend_src()))
+        let project = std.path.join(root, "demoiso-0.1.0")
+        iso_write_project(project, """
+[build-system]
+requires = ["mini-backend>=1.0"]
+build-backend = "mini_backend"
+
+[project]
+name = "demoiso"
+version = "0.1.0"
+
+[tool.mini_backend]
+module = "demoiso"
+""", "demoiso", "VALUE = 'sdist'\n")
+        let sdist = std.path.join(root, "demoiso-0.1.0.tar.gz")
+        assert iso_run("tar", ["-czf", sdist.clone(), "-C", root.clone(), "demoiso-0.1.0"])
+        let (_, py) = iso_make_venv(root, "target")
+        let before = iso_leftover_buildenvs(root)
+        let code = iso_code(py, sdist, wheelhouse, std.path.join(root, "cache"), false)
+        assert code == 0u8
+        let .Some(env) = iso_env(py) else { assert false; std.r#test.TempDir.close(move tmp)?; return }
+        let names = iso_installed_names(env)
+        assert iso_has_name(names.view_of(), "demoiso")
+        assert !iso_has_name(names.view_of(), "mini-backend")
+        assert iso_leftover_buildenvs(root) == before
+        }
+        std.r#test.TempDir.close(move tmp)?
+    }
+}

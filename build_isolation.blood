@@ -1,0 +1,390 @@
+namespace bpip
+
+priv const MAX_BUILD_ISOLATION_DEPTH: u64 = 8
+priv const DEFAULT_BUILD_REQUIRES: str = "setuptools>=40.8.0"
+
+/// Caller index, cache, and isolation settings used when provisioning a PEP 517 build venv.
+pub struct BuildIsolationOpts {
+    pub no_build_isolation: bool = false
+    pub index_cfg: IndexConfig = IndexConfig {}
+    pub include_prereleases: bool = false
+    pub isolation_depth: u64 = 0
+}
+
+priv fn make_build_isolation_opts(
+    no_build_isolation: bool,
+    index_cfg: IndexConfig,
+    include_prereleases: bool,
+) -> BuildIsolationOpts {
+    BuildIsolationOpts {
+        no_build_isolation
+        index_cfg: index_cfg.clone()
+        include_prereleases
+        isolation_depth: 0
+    }
+}
+
+priv fn wheel_err(path: str, message: str) -> WheelError {
+    WheelError { path: path.clone(), message: message.clone() }
+}
+
+priv fn isolated_child_env() -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<str> = []
+    let vars = std.sys.Env.vars()
+    for pair in vars {
+        let key = pair.0
+        if key == "PYTHONPATH" || key == "PYTHONHOME" || key == "PYTHONSTARTUP" || key == "PYTHONNOUSERSITE" {
+            continue
+        }
+        entries.push("${key}=${pair.1}")
+    }
+    entries.push("PYTHONNOUSERSITE=1")
+    entries
+}
+
+priv fn apply_isolated_child_env(mut cmd: std.sys.Command) needs { std.sys.Env } {
+    cmd.env = .Some(isolated_child_env())
+}
+
+priv fn venv_python_path(venv_dir: str) -> str needs { std.sys.Fs } {
+    let py = std.path.join(std.path.join(venv_dir, "bin"), "python")
+    if (try std.sys.Fs.exists(py)).ok() ?? false {
+        return py
+    }
+    std.path.join(std.path.join(venv_dir, "bin"), "python3")
+}
+
+priv fn run_python_checked(
+    python: str,
+    args: [str],
+    cwd: str,
+    isolate: bool,
+    source_path: str,
+    fail_prefix: str,
+) -> str needs { std.sys.Process, std.sys.Env } fails { WheelError } {
+    let cmd = std.sys.command(python)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    if !cwd.is_empty() {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    if isolate {
+        apply_isolated_child_env(mut cmd)
+    }
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, path } => fail wheel_err(source_path, "$fail_prefix: ${kind.message()}")
+    }
+    let ok_exit = match out.status {
+        .Code { code } => code == 0u8
+        _ => false
+    }
+    if !ok_exit {
+        let detail = if !out.stderr.trim().is_empty() { out.stderr.trim() } else { out.stdout.trim() }
+        fail wheel_err(source_path, "$fail_prefix: $detail")
+    }
+    out.stdout
+}
+
+priv fn create_isolated_build_venv(base_python: str, source_path: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { WheelError } {
+    let tmp_root = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let (pid, nonce) = std.sys.Fs.temp_seed("bpip-buildenv")
+    let tmp_dir = std.path.join(tmp_root, "bpip-buildenv-$pid-$nonce")
+    try {
+        std.sys.Fs.make_dir_all(tmp_dir)?
+    } catch {
+        std.sys.IoError { kind, path } => fail wheel_err(source_path, "failed to create temporary build environment '$tmp_dir': ${kind.message()}")
+    }
+    errdefer remove_tree_quiet(tmp_dir)
+
+    let _ = run_python_checked(
+        base_python,
+        ["-m", "venv", "--without-pip", tmp_dir.clone()],
+        "",
+        true,
+        source_path,
+        "failed to create isolated PEP 517 build environment",
+    )?
+    tmp_dir
+}
+
+priv fn detect_build_env(venv_dir: str, source_path: str) -> PythonEnv needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { WheelError } {
+    let py = venv_python_path(venv_dir)
+    let env_res = try detect_python_env_opts(.Some(py.clone()), true)
+    match env_res {
+        .Ok(env) => env
+        .Err(_) => fail wheel_err(source_path, "failed to inspect isolated build environment Python at '$py'")
+    }
+}
+
+priv fn parse_build_requirement_items(reqs: [str], source_path: str) -> Vec<ParsedReqItem> fails { WheelError } {
+    let items: Vec<ParsedReqItem> = []
+    for raw in reqs {
+        let trimmed = raw.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let parsed = try parse_requirement(trimmed)
+        match parsed {
+            .Ok(req) => {
+                items.push(ParsedReqItem {
+                    kind: .Req(req)
+                    hashes: []
+                    raw: trimmed
+                    source_file: ""
+                })
+            }
+            .Err(err) => fail wheel_err(source_path, "invalid build requirement '$trimmed': ${err.message}")
+        }
+    }
+    items
+}
+
+priv fn archive_path_for_candidate(cand: DistCandidate, http_opts: HttpOptions, source_path: str) -> str needs {
+    std.sys.Fs, std.sys.Env, std.sys.Clock, FastHttp
+} fails { WheelError } {
+    if cand.local_path is .Some(lp) {
+        if !lp.is_empty() {
+            return lp.clone()
+        }
+    }
+    let hashes: [(str, str)] = []
+    let dl = try download_to_cache_fast(cand.url, cand.hashes.view_of(), hashes, http_opts)
+    match dl {
+        .Ok(path) => path
+        .Err(err) => fail wheel_err(source_path, "failed to download build requirement '${cand.filename}': ${err.message}")
+    }
+}
+
+priv fn install_wheel_into_build_env(wheel_path: str, build_env: PythonEnv, source_path: str) needs { std.sys.Fs } fails { WheelError } {
+    let inst = try install_wheel(wheel_path, build_env, WheelInstallOptions {
+        compile_pyc: false
+        requested: false
+        installer_name: "pip"
+    })
+    match inst {
+        .Ok(_) => ()
+        .Err(err) => fail wheel_err(source_path, "failed to install build dependency wheel '$wheel_path': ${err.message}")
+    }
+}
+
+priv fn nested_isolation_opts(isolation: BuildIsolationOpts) -> BuildIsolationOpts {
+    let nested = isolation.clone()
+    nested.isolation_depth = isolation.isolation_depth + 1
+    nested
+}
+
+priv fn materialize_build_package(
+    pkg: ResolvedPackage,
+    build_env: PythonEnv,
+    isolation: BuildIsolationOpts,
+    wheel_out_dir: str,
+    source_path: str,
+) -> str needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, FastHttp, std.tasks.Tasks
+} fails { WheelError } {
+    if pkg.already_installed {
+        return ""
+    }
+    if pkg.local_path is .Some(lp) {
+        if lp.ends_with(".whl") {
+            return lp.clone()
+        }
+        return build_wheel_from_source(lp, wheel_out_dir, build_env, nested_isolation_opts(isolation), false, true)?
+    }
+    let .Some(cand) = pkg.candidate else {
+        fail wheel_err(source_path, "no installable distribution found for build requirement '${pkg.name}'")
+    }
+    let archive = archive_path_for_candidate(cand, isolation.index_cfg.http, source_path)?
+    if cand.is_wheel {
+        return archive
+    }
+    build_wheel_from_source(archive, wheel_out_dir, build_env, nested_isolation_opts(isolation), false, true)?
+}
+
+priv fn install_build_requirements(
+    reqs: [str],
+    build_env: PythonEnv,
+    isolation: BuildIsolationOpts,
+    wheel_out_dir: str,
+    source_path: str,
+    ignore_installed: bool,
+) needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, FastHttp, std.tasks.Tasks
+} fails { WheelError } {
+    if reqs.len() == 0 {
+        return
+    }
+    let items = parse_build_requirement_items(reqs, source_path)?
+    if items.len() == 0 {
+        return
+    }
+
+    let installed: Vec<InstalledDist> = if ignore_installed {
+        []
+    } else {
+        scan_installed_dists(build_env, [], false, true)
+    }
+
+    let res_opts = ResolveOptions {
+        include_prereleases: isolation.include_prereleases
+        ignore_installed
+        will_install: true
+    }
+    let resolved_res = try resolve_dependencies(
+        items.view_of(),
+        build_env,
+        installed.view_of(),
+        isolation.index_cfg,
+        res_opts,
+    )
+    let resolved = match resolved_res {
+        .Ok(pkgs) => pkgs
+        .Err(err) => fail wheel_err(source_path, "could not resolve build requirements: ${err.message}")
+    }
+
+    for pkg in resolved {
+        if pkg.already_installed {
+            continue
+        }
+        let wheel_path = materialize_build_package(pkg, build_env, isolation, wheel_out_dir, source_path)?
+        if wheel_path.is_empty() {
+            continue
+        }
+        install_wheel_into_build_env(wheel_path, build_env, source_path)?
+    }
+}
+
+priv fn dynamic_requires_script() -> str {
+    let s = std.bytes.Bytes.new()
+    s.push_str("import importlib, os, sys\n")
+    s.push_str("backend_spec = sys.argv[1]\n")
+    s.push_str("hook_name = sys.argv[2]\n")
+    s.push_str("for bp in reversed(sys.argv[3:]):\n")
+    s.push_str("    sys.path.insert(0, os.path.abspath(bp))\n")
+    s.push_str("if ':' in backend_spec:\n")
+    s.push_str("    mod_name, obj_path = backend_spec.split(':', 1)\n")
+    s.push_str("else:\n")
+    s.push_str("    mod_name, obj_path = backend_spec, ''\n")
+    s.push_str("backend = importlib.import_module(mod_name)\n")
+    s.push_str("if obj_path:\n")
+    s.push_str("    for attr in obj_path.split('.'):\n")
+    s.push_str("        backend = getattr(backend, attr)\n")
+    s.push_str("hook = getattr(backend, hook_name, None)\n")
+    s.push_str("if hook is None and hook_name == 'get_requires_for_build_editable':\n")
+    s.push_str("    hook = getattr(backend, 'get_requires_for_build_wheel', None)\n")
+    s.push_str("reqs = hook() if hook is not None else []\n")
+    s.push_str("if reqs is None:\n")
+    s.push_str("    reqs = []\n")
+    s.push_str("for req in reqs:\n")
+    s.push_str("    print('__BPIP_BUILD_REQ__:' + str(req))\n")
+    s.to_str() ?? ""
+}
+
+priv fn query_dynamic_build_requires(
+    build_env: PythonEnv,
+    project_dir: str,
+    backend: str,
+    backend_paths: [str],
+    editable: bool,
+    source_path: str,
+) -> Vec<str> needs { std.sys.Process, std.sys.Env } fails { WheelError } {
+    let hook = if editable { "get_requires_for_build_editable" } else { "get_requires_for_build_wheel" }
+    let args: Vec<str> = ["-c", dynamic_requires_script(), backend.clone(), hook.clone()]
+    for bp in backend_paths {
+        args.push(bp.clone())
+    }
+    let stdout = run_python_checked(
+        build_env.executable,
+        args.view_of(),
+        project_dir,
+        true,
+        source_path,
+        "failed to query PEP 517 dynamic build requirements",
+    )?
+    let reqs: Vec<str> = []
+    let marker = "__BPIP_BUILD_REQ__:"
+    for line in stdout.lines() {
+        let t = line.trim()
+        if t.starts_with(marker) {
+            let tail: view str = t[marker.len()..t.len()]
+            let req = tail.to_owned().trim()
+            if !req.is_empty() {
+                reqs.push(req)
+            }
+        }
+    }
+    reqs
+}
+
+/// Create a temporary isolated build venv, install `[build-system].requires` plus any
+/// dynamic backend requirements, and return `(build_env, cleanup_dir)`.
+pub fn provision_isolated_build_env(
+    project_dir: str,
+    backend: str,
+    backend_paths: [str],
+    build_requires: [str],
+    target_env: PythonEnv,
+    isolation: BuildIsolationOpts,
+    editable: bool,
+    source_path: str,
+) -> (PythonEnv, str) needs {
+    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, FastHttp, std.tasks.Tasks
+} fails { WheelError } {
+    if isolation.isolation_depth >= MAX_BUILD_ISOLATION_DEPTH {
+        fail wheel_err(source_path, "PEP 517 build isolation recursion exceeded ${MAX_BUILD_ISOLATION_DEPTH} levels")
+    }
+
+    let venv_dir = create_isolated_build_venv(target_env.executable, source_path)?
+    errdefer remove_tree_quiet(venv_dir)
+
+    let build_env = detect_build_env(venv_dir, source_path)?
+    let wheel_out_dir = std.path.join(venv_dir, "bpip-build-wheels")
+    try {
+        std.sys.Fs.make_dir_all(wheel_out_dir)?
+    } catch {
+        std.sys.IoError { kind, path } => fail wheel_err(source_path, "failed to create build wheel directory: ${kind.message()}")
+    }
+
+    install_build_requirements(
+        build_requires,
+        build_env,
+        isolation,
+        wheel_out_dir,
+        source_path,
+        true,
+    )?
+
+    let dynamic_reqs = query_dynamic_build_requires(
+        build_env,
+        project_dir,
+        backend,
+        backend_paths,
+        editable,
+        source_path,
+    )?
+    install_build_requirements(
+        dynamic_reqs.view_of(),
+        build_env,
+        isolation,
+        wheel_out_dir,
+        source_path,
+        false,
+    )?
+
+    (build_env, venv_dir)
+}
+
+pub fn apply_build_isolation_to_command(mut cmd: std.sys.Command, isolate: bool) needs { std.sys.Env } {
+    if isolate {
+        apply_isolated_child_env(mut cmd)
+    }
+}
+
+pub fn default_pep517_build_requires() -> Vec<str> {
+    [DEFAULT_BUILD_REQUIRES]
+}

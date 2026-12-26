@@ -129,7 +129,7 @@ Reproduce locally:
 
 ## Known Limitations
 
-- Isolated PEP 517 build environments (auto-provisioning `[build-system].requires` into a temporary venv for sdists without pre-installed build tools) are not yet implemented; wheels install without Python build tools.
+- Isolated PEP 517 build environments auto-provision `[build-system].requires` and dynamic `get_requires_for_build_*` extras into a temporary venv when building sdists or local source directories; pass `--no-build-isolation` to build with the target environment instead.
 - VCS (`git+https://...`) cloning is not yet implemented.
 - On macOS APFS, warm installs use single-syscall `clonefile(2)` directory cloning from the unpacked wheel cache; Linux falls back to parallel file copies (reflink/`FICLONE` support can be added similarly).
 
