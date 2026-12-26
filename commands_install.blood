@@ -45,6 +45,9 @@ priv struct InstallCmdOpts {
     pub no_clean: bool = false
     pub config_settings: Vec<str> = []
     pub trusted_hosts: Vec<str> = []
+    pub lock_files: Vec<str> = []
+    pub dependency_groups: Vec<str> = []
+    pub pylock_extras: Vec<str> = []
     pub show_help: bool = false
 }
 
@@ -94,12 +97,20 @@ priv fn print_install_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
 Usage:   
   pip install [options] <requirement specifier> [package-index-options] ...
   pip install [options] -r <requirements file> [package-index-options] ...
+  pip install [options] --lock <pylock.toml> ...
   pip install [options] [-e] <vcs project url> ...
   pip install [options] [-e] <local project path> ...
   pip install [options] <archive url/path> ...
 
 Install Options:
-  -r, --requirement <file>    Install from the given requirements file.
+  -r, --requirement <file>    Install from the given requirements file. The
+                              file can be in pip's requirements.txt format, or
+                              pylock.toml format. Extras may be selected from a
+                              pylock.toml file by appending [extras] to the
+                              file name. pylock.toml support is experimental.
+  --lock <file>               Install from a PEP 751 pylock.toml lock file.
+  --group <[path:]group>      Install a named dependency-group from a
+                              pylock.toml file.
   -c, --constraint <file>     Constrain versions using the given constraints file.
   --no-deps                   Don't install package dependencies.
   --pre                       Include pre-release and development versions.
@@ -371,6 +382,8 @@ priv fn parse_install_like_args(args: [str], mode: str, mut g: GlobalOpts) -> Op
         // `--flag=value` forms
         if arg.starts_with("--") && split_opt_eq(arg) is .Some((k, v)) {
             if k == "--requirement" { opts.req_files.push(v); i += 1; continue }
+            if k == "--lock" || k == "--pylock" { opts.lock_files.push(v); i += 1; continue }
+            if k == "--group" { opts.dependency_groups.push(v); i += 1; continue }
             if k == "--constraint" { opts.constraint_files.push(v); i += 1; continue }
             if k == "--editable" { opts.editables.push(v); i += 1; continue }
             if k == "--target" { opts.target = .Some(v); i += 1; continue }
@@ -413,6 +426,18 @@ priv fn parse_install_like_args(args: [str], mode: str, mut g: GlobalOpts) -> Op
         if arg == "-r" || arg == "--requirement" {
             if i + 1 >= args.len() { write_err_str("ERROR: $arg option requires an argument"); return .None }
             opts.req_files.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if arg == "--lock" || arg == "--pylock" {
+            if i + 1 >= args.len() { write_err_str("ERROR: $arg option requires an argument"); return .None }
+            opts.lock_files.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if arg == "--group" {
+            if i + 1 >= args.len() { write_err_str("ERROR: --group option requires an argument"); return .None }
+            opts.dependency_groups.push(args[i + 1].clone())
             i += 2
             continue
         }
@@ -1461,6 +1486,152 @@ priv fn obtain_wheel_for_package(
     }
 }
 
+priv fn pylock_group_name(raw: str) -> (str, str) {
+    let spec = raw.trim()
+    let colon: Option<u64> = .None
+    for i in 0..spec.len() {
+        if spec.byte(i) == ':' {
+            colon = .Some(i)
+        }
+    }
+    let .Some(idx) = colon else { return ("", spec) }
+    let path_view: view str = spec[0..idx]
+    let group_view: view str = spec[idx + 1..spec.len()]
+    (path_view.to_owned(), group_view.to_owned().trim())
+}
+
+priv fn collect_pylock_install_sources(opts: InstallCmdOpts) -> Option<(Vec<str>, Vec<str>, Vec<str>)> needs { std.sys.Stdio } {
+    let paths: Vec<str> = []
+    let extras: Vec<str> = []
+    let groups: Vec<str> = []
+    let saw_plain_req = false
+
+    for lf in opts.lock_files {
+        let (path, file_extras) = split_pylock_extras(lf)
+        paths.push(path)
+        for ex in file_extras { extras.push(ex.clone()) }
+    }
+
+    for rf in opts.req_files {
+        if is_pylock_filename(rf) {
+            let (path, file_extras) = split_pylock_extras(rf)
+            paths.push(path)
+            for ex in file_extras { extras.push(ex.clone()) }
+        } else {
+            saw_plain_req = true
+        }
+    }
+
+    for raw_group in opts.dependency_groups {
+        let (gpath, gname) = pylock_group_name(raw_group)
+        if !gname.is_empty() {
+            groups.push(gname)
+        }
+        if !gpath.is_empty() {
+            if is_pylock_filename(gpath) || opts.lock_files.len() > 0 {
+                paths.push(gpath)
+            }
+        }
+    }
+
+    if paths.len() == 0 {
+        return .Some((paths, extras, groups))
+    }
+    if saw_plain_req || opts.req_args.len() > 0 || opts.editables.len() > 0 {
+        write_err_str("ERROR: Cannot mix pylock.toml requirements with other requirement sources.")
+        return .None
+    }
+    .Some((paths, extras, groups))
+}
+
+priv fn resolve_pylock_install(
+    lock_path: str,
+    extras: [str],
+    groups: [str],
+    env: PythonEnv,
+    opts: InstallCmdOpts
+) -> Option<(Vec<ResolvedPackage>, Map<str, Vec<(str, str)>>)> needs { std.sys.Fs, std.sys.Stdio } {
+    let loaded = try load_pylock_file(lock_path)
+    let lock = match loaded {
+        .Ok(v) => v
+        .Err(PylockError { message }) => {
+            write_err_str("ERROR: Invalid pylock file '$lock_path': $message")
+            return .None
+        }
+    }
+
+    let ver_res = try validate_pylock_version(lock.lock_version)
+    match ver_res {
+        .Ok(warn) => {
+            if !warn.is_empty() {
+                write_err_str("WARNING: $warn")
+            }
+        }
+        .Err(PylockError { message }) => {
+            write_err_str("ERROR: Invalid pylock file '$lock_path': $message")
+            return .None
+        }
+    }
+
+    write_err_str("WARNING: Using pylock.toml as a requirements source is an experimental feature. It may be removed/changed in a future release without prior warning.")
+
+    let extras_vec: Vec<str> = []
+    for ex in extras { extras_vec.push(ex.clone()) }
+    let groups_vec: Vec<str> = []
+    for g in groups { groups_vec.push(g.clone()) }
+    let select_opts = PylockSelectOpts {
+        extras: extras_vec
+        dependency_groups: groups_vec
+        ignore_requires_python: opts.ignore_requires_python
+        no_binary: opts.no_binary.clone()
+        only_binary: opts.only_binary.clone()
+    }
+    let selected = try select_pylock_packages(lock, lock_path, env, select_opts)
+    match selected {
+        .Ok(pkgs) => {
+            let hash_map: Map<str, Vec<(str, str)>> = Map.new()
+            for pkg in pkgs {
+                if pkg.candidate is .Some(c) {
+                    if c.hashes.len() > 0 {
+                        hash_map.insert(pkg.normalized_name.clone(), c.hashes.clone())
+                    }
+                }
+            }
+            .Some((pkgs, hash_map))
+        }
+        .Err(PylockError { message }) => {
+            write_err_str("ERROR: Cannot select requirements from pylock file '$lock_path': $message")
+            .None
+        }
+    }
+}
+
+priv fn verify_locked_local_artifacts(pkgs: [ResolvedPackage]) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    for pkg in pkgs {
+        if pkg.candidate is .Some(c) {
+            if c.hashes.len() == 0 {
+                continue
+            }
+            let local = match c.local_path {
+                .Some(lp) => lp.clone()
+                .None => match pkg.local_path {
+                    .Some(lp) => lp.clone()
+                    .None => ""
+                }
+            }
+            if local.is_empty() {
+                continue
+            }
+            if local.ends_with(".whl") || local.ends_with(".tar.gz") || local.ends_with(".zip") || local.ends_with(".tgz") {
+                if !verify_pylock_artifact_file(local, c.hashes.view_of(), .None, pkg.name)? {
+                    return false
+                }
+            }
+        }
+    }
+    true
+}
+
 /// `pip install` command implementation (100% pip 26.x compatible).
 pub fn cmd_install(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
@@ -1489,8 +1660,9 @@ pub fn cmd_install(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
         return 1
     }
 
-    let collected = collect_requirements_and_constraints(mut opts, "install")?
-    let .Some((reqs, constraints)) = collected else { return 1 }
+    let lock_sources = collect_pylock_install_sources(opts)
+    let .Some((lock_paths, lock_extras, lock_groups)) = lock_sources else { return 1 }
+    let installing_from_lock = lock_paths.len() > 0
 
     let report_to_stdout = match opts.report_path {
         .Some(rp) => rp == "-"
@@ -1502,9 +1674,10 @@ pub fn cmd_install(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
     let eff_env = apply_cross_platform_env(env, opts)
     let http_opts = make_http_options(eff_g, opts.trusted_hosts.view_of())
     let index_cfg = install_build_index_config(opts, http_opts.clone())
-    let hash_map = build_required_hashes_map(reqs.view_of())
-    let res_opts = build_resolve_options(opts, constraints, hash_map.clone(), opts.target.is_some())
-    res_opts.will_install = !opts.dry_run
+
+    let hash_map: Map<str, Vec<(str, str)>> = Map.new()
+    let res_opts = ResolveOptions {}
+    let resolved: Vec<ResolvedPackage> = []
 
     // Scan existing installed distributions in target site-packages
     let installed: Vec<InstalledDist> = []
@@ -1530,22 +1703,48 @@ pub fn cmd_install(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
         }
     }
 
-    // Resolve dependency graph
-    let resolve_res: Option<Vec<ResolvedPackage>> = try {
-        Option.Some(resolve_dependencies(
-            reqs.view_of(),
-            eff_env,
-            installed.view_of(),
-            index_cfg,
-            res_opts
-        )?)
-    } catch {
-        ResolveError { message } => {
-            write_err_str("ERROR: $message")
-            Option.None
+    let constraints: Vec<Requirement> = []
+    let reqs: Vec<ParsedReqItem> = []
+    if installing_from_lock {
+        if lock_paths.len() > 1 {
+            write_err_str("ERROR: Installing from multiple pylock.toml files is not supported.")
+            return 1
         }
+        opts.no_deps = true
+        let lock_res = resolve_pylock_install(lock_paths[0], lock_extras.view_of(), lock_groups.view_of(), eff_env, opts)
+        let .Some((lock_pkgs, lock_hashes)) = lock_res else { return 1 }
+        resolved = lock_pkgs
+        hash_map = lock_hashes
+    } else {
+        let collected = collect_requirements_and_constraints(mut opts, "install")?
+        let .Some((collected_reqs, collected_constraints)) = collected else { return 1 }
+        hash_map = build_required_hashes_map(collected_reqs.view_of())
+        constraints = collected_constraints
+        reqs = collected_reqs
     }
-    let .Some(resolved) = resolve_res else { return 1 }
+
+    res_opts = build_resolve_options(opts, constraints, hash_map.clone(), opts.target.is_some())
+    res_opts.will_install = !opts.dry_run
+
+    if !installing_from_lock {
+        // Resolve dependency graph
+        let resolve_res: Option<Vec<ResolvedPackage>> = try {
+            Option.Some(resolve_dependencies(
+                reqs.view_of(),
+                eff_env,
+                installed.view_of(),
+                index_cfg,
+                res_opts
+            )?)
+        } catch {
+            ResolveError { message } => {
+                write_err_str("ERROR: $message")
+                Option.None
+            }
+        }
+        let .Some(resolved_pkgs) = resolve_res else { return 1 }
+        resolved = resolved_pkgs
+    }
 
     // Partition into already-satisfied vs to-install packages
     let to_install: Vec<ResolvedPackage> = []
@@ -1589,11 +1788,21 @@ pub fn cmd_install(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
     // Materialize wheels for every package to install (download + build from sdist/editable)
     let build_out_dir = std.path.join(http_opts.cache_dir, "wheels-build")
     let wheel_paths: Vec<str> = []
+    if installing_from_lock {
+        if !verify_locked_local_artifacts(to_install.view_of())? {
+            return 1
+        }
+    }
     warm_archive_cache(to_install.view_of(), hash_map, eff_env, index_cfg, res_opts)
     for pkg in to_install {
         let pkg_hashes = lookup_pkg_hashes(pkg.normalized_name, hash_map)
         let got = obtain_wheel_for_package(pkg, pkg_hashes.view_of(), build_out_dir, eff_env, opts, http_opts, silent)?
-        let .Some((whl_path, _)) = got else { return 1 }
+        let .Some((whl_path, was_built)) = got else { return 1 }
+        if installing_from_lock && !was_built && pkg_hashes.len() > 0 {
+            if !verify_pylock_artifact_file(whl_path, pkg_hashes.view_of(), .None, pkg.name)? {
+                return 1
+            }
+        }
         wheel_paths.push(whl_path)
     }
 

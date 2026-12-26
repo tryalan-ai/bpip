@@ -624,7 +624,7 @@ priv fn util_render_hashes_toml(hashes: [(str, str)], url: str) -> str {
     "hashes = { $joined }\n"
 }
 
-priv fn util_render_pylock_toml(pkgs: [ResolvedPackage]) -> str {
+priv fn util_render_pylock_toml(pkgs: [ResolvedPackage]) -> str needs { std.sys.Fs } {
     let out = std.bytes.Bytes.new()
     out.push_str("lock-version = \"1.0\"\n")
     out.push_str("created-by = \"pip\"\n")
@@ -664,8 +664,28 @@ priv fn util_render_pylock_toml(pkgs: [ResolvedPackage]) -> str {
                 }
             }
         } else if pkg.local_path is .Some(lp) {
-            out.push_str("\n[packages.directory]\n")
-            out.push_str("path = \"${util_toml_escape_str(lp)}\"\n")
+            let lp_low = to_ascii_lower(lp)
+            if lp_low.ends_with(".whl") || lp_low.ends_with(".tar.gz") || lp_low.ends_with(".tgz") || lp_low.ends_with(".zip") {
+                let fname = url_filename(lp)
+                let hashes_line = if (try std.sys.Fs.read(lp)).ok() is .Some(data) {
+                    "hashes = { sha256 = \"${sha256_hex(data.view_of())}\" }\n"
+                } else {
+                    ""
+                }
+                if lp_low.ends_with(".whl") {
+                    out.push_str("\n[[packages.wheels]]\n")
+                } else {
+                    out.push_str("\n[packages.sdist]\n")
+                }
+                out.push_str("name = \"${util_toml_escape_str(fname)}\"\n")
+                out.push_str("path = \"${util_toml_escape_str(lp)}\"\n")
+                if !hashes_line.is_empty() {
+                    out.push_str(hashes_line)
+                }
+            } else {
+                out.push_str("\n[packages.directory]\n")
+                out.push_str("path = \"${util_toml_escape_str(lp)}\"\n")
+            }
         }
     }
 
