@@ -5,7 +5,7 @@
 `bpip` compiles to a single **~2.8 MB native binary** (linking only `libSystem` on macOS, lazy-loading system `libcurl` via `dlopen` on first network request) with zero Python runtime startup overhead for environment inspection, dependency resolution, and wheel installation, while targeting full CLI and output compatibility with `pip 26.x`.
 
 > [!WARNING]
-> `bpip` is experimental and built on pre-alpha Blood (`v0.0.19`). Network TLS uses the system's audited `libcurl` / OS trust store (loaded lazily via `dlopen`).
+> `bpip` is experimental and built on pre-alpha Blood (`v0.0.23`). Network TLS uses the system's audited `libcurl` / OS trust store (loaded lazily via `dlopen`).
 
 ## Features
 
@@ -23,7 +23,7 @@
 
 ### Prerequisites
 
-- [Blood `v0.0.19`](https://github.com/anomalyco/blood) (`curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh`)
+- [Blood `v0.0.23`](https://github.com/anomalyco/blood) (`curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh --version 0.0.23 && rm -f install.sh`)
 - Clang 16+ (macOS 15+ arm64 or Linux x86-64-v3 / arm64)
 
 ### Build & Test

@@ -2,7 +2,7 @@
 
 ## Pre-Alpha Notice
 
-`bpip` is built on pre-alpha [Blood](https://github.com/anomalyco/blood) (`v0.0.19`). Upstream Blood's `pkg/tls` and `std.crypto` implementations are explicitly marked **unaudited**. Treat `bpip` as experimental software and avoid using it in security-critical or untrusted production environments until upstream cryptographic dependencies are audited.
+`bpip` is built on pre-alpha [Blood](https://github.com/anomalyco/blood) (`v0.0.23`). Upstream Blood's `pkg/tls` and `std.crypto` implementations are explicitly marked **unaudited**. Treat `bpip` as experimental software and avoid using it in security-critical or untrusted production environments until upstream cryptographic dependencies are audited.
 
 ## Reporting a Vulnerability
 

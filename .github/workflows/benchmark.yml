@@ -39,7 +39,8 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y -q clang libcurl4-openssl-dev
           curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-          sh install.sh
+          sh install.sh --version 0.0.23
+          rm -f install.sh
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Install uv 0.14.0 and hyperfine 2.0.0
