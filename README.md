@@ -118,18 +118,19 @@ Reproduce locally:
 ├── resolver.blood           # Backtracking dependency resolver
 ├── wheel.blood              # Pure-Blood wheel installer, parallel unpack & APFS clonefile cache
 ├── sdist.blood              # PEP 517 / 660 sdist extraction & wheel builder
+├── build_isolation.blood    # Isolated PEP 517 build venv provisioning
 ├── commands_install.blood   # install, download, wheel
 ├── commands_uninstall.blood # uninstall
 ├── commands_inspect.blood   # list, freeze, show, check, inspect, debug, index
 ├── commands_util.blood      # hash, cache, lock, completion, search
 ├── core_tests.blood         # Unit tests for PEP 503 / 440 / 508 / 425
 ├── install_tests.blood      # Install, cache safety & index regression tests
+├── build_isolation_tests.blood # Offline isolated PEP 517 build tests
 └── bench/                   # Reproducible warm (bench_table.py) & cold (cold_install.sh) benchmarks
 ```
 
 ## Known Limitations
 
-- Isolated PEP 517 build environments auto-provision `[build-system].requires` and dynamic `get_requires_for_build_*` extras into a temporary venv when building sdists or local source directories; pass `--no-build-isolation` to build with the target environment instead.
 - VCS (`git+https://...`) cloning is not yet implemented.
 - On macOS APFS, warm installs use single-syscall `clonefile(2)` directory cloning from the unpacked wheel cache; Linux falls back to parallel file copies (reflink/`FICLONE` support can be added similarly).
 

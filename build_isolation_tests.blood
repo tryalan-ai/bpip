@@ -37,6 +37,7 @@ priv fn iso_wheel_bytes(dist: str, module_path: str, module_src: str) -> Vec<u8>
 priv fn iso_backend_src() -> str {
     """
 import os
+import sys
 import zipfile
 
 def _read_project():
@@ -68,13 +69,24 @@ def _read_project():
                 dynamic = [part.strip() for part in val.split(",") if part.strip()]
     return name, version, module, dynamic
 
+def _assert_build_venv_on_path():
+    if "bpip-buildenv-" not in sys.prefix:
+        return
+    scripts = os.path.join(sys.prefix, "bin")
+    path = os.environ.get("PATH", "")
+    first = path.split(os.pathsep)[0] if path else ""
+    if os.path.realpath(first) != os.path.realpath(scripts):
+        raise RuntimeError("build venv bin is not first on PATH: %r vs %r" % (first, scripts))
+
 def get_requires_for_build_wheel(config_settings=None):
+    _assert_build_venv_on_path()
     return _read_project()[3]
 
 def get_requires_for_build_editable(config_settings=None):
     return get_requires_for_build_wheel(config_settings)
 
 def _build(wheel_directory):
+    _assert_build_venv_on_path()
     name, version, module, dynamic = _read_project()
     if dynamic:
         import mini_extra

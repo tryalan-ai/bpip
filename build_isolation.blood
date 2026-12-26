@@ -28,22 +28,40 @@ priv fn wheel_err(path: str, message: str) -> WheelError {
     WheelError { path: path.clone(), message: message.clone() }
 }
 
-priv fn isolated_child_env() -> Vec<str> needs { std.sys.Env } {
+priv fn isolated_child_env(scripts_dir: str) -> Vec<str> needs { std.sys.Env } {
     let entries: Vec<str> = []
+    let path_val = std.sys.Env.var("PATH") ?? ""
     let vars = std.sys.Env.vars()
     for pair in vars {
         let key = pair.0
-        if key == "PYTHONPATH" || key == "PYTHONHOME" || key == "PYTHONSTARTUP" || key == "PYTHONNOUSERSITE" {
+        if key == "PYTHONPATH" || key == "PYTHONHOME" || key == "PYTHONSTARTUP" || key == "PYTHONNOUSERSITE" || key == "PATH" {
             continue
         }
         entries.push("${key}=${pair.1}")
+    }
+    if !scripts_dir.is_empty() {
+        if path_val.is_empty() {
+            path_val = scripts_dir.clone()
+        } else {
+            path_val = "${scripts_dir}:$path_val"
+        }
+    }
+    if !path_val.is_empty() {
+        entries.push("PATH=$path_val")
     }
     entries.push("PYTHONNOUSERSITE=1")
     entries
 }
 
-priv fn apply_isolated_child_env(mut cmd: std.sys.Command) needs { std.sys.Env } {
-    cmd.env = .Some(isolated_child_env())
+priv fn apply_isolated_child_env(mut cmd: std.sys.Command, scripts_dir: str) needs { std.sys.Env } {
+    cmd.env = .Some(isolated_child_env(scripts_dir))
+}
+
+priv fn build_scripts_dir(build_env: PythonEnv) -> str {
+    if !build_env.scripts.is_empty() {
+        return build_env.scripts.clone()
+    }
+    (try std.path.parent(build_env.executable)).ok() ?? ""
 }
 
 priv fn venv_python_path(venv_dir: str) -> str needs { std.sys.Fs } {
@@ -59,6 +77,7 @@ priv fn run_python_checked(
     args: [str],
     cwd: str,
     isolate: bool,
+    scripts_dir: str,
     source_path: str,
     fail_prefix: str,
 ) -> str needs { std.sys.Process, std.sys.Env } fails { WheelError } {
@@ -70,7 +89,7 @@ priv fn run_python_checked(
         std.sys.in_dir(mut cmd, cwd)
     }
     if isolate {
-        apply_isolated_child_env(mut cmd)
+        apply_isolated_child_env(mut cmd, scripts_dir)
     }
     cmd.stdout = .Capture
     cmd.stderr = .Capture
@@ -106,6 +125,7 @@ priv fn create_isolated_build_venv(base_python: str, source_path: str) -> str ne
         ["-m", "venv", "--without-pip", tmp_dir.clone()],
         "",
         true,
+        "",
         source_path,
         "failed to create isolated PEP 517 build environment",
     )?
@@ -303,6 +323,7 @@ priv fn query_dynamic_build_requires(
         args.view_of(),
         project_dir,
         true,
+        build_scripts_dir(build_env),
         source_path,
         "failed to query PEP 517 dynamic build requirements",
     )?
@@ -379,9 +400,9 @@ pub fn provision_isolated_build_env(
     (build_env, venv_dir)
 }
 
-pub fn apply_build_isolation_to_command(mut cmd: std.sys.Command, isolate: bool) needs { std.sys.Env } {
+pub fn apply_build_isolation_to_command(mut cmd: std.sys.Command, isolate: bool, scripts_dir: str) needs { std.sys.Env } {
     if isolate {
-        apply_isolated_child_env(mut cmd)
+        apply_isolated_child_env(mut cmd, scripts_dir)
     }
 }
 

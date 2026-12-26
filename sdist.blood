@@ -837,7 +837,7 @@ priv fn pep517_runner_script() -> str {
 /// or PEP 660 (`build_editable` when `editable == true`). Returns the path of the built `.whl`.
 /// When `isolation.no_build_isolation` is false, `[build-system].requires` are installed into a
 /// temporary venv created with `python -m venv --without-pip`.
-priv fn build_wheel_from_source(
+pub fn build_wheel_from_source(
     source_path: str,
     out_wheel_dir: str,
     env: PythonEnv,
@@ -880,7 +880,11 @@ priv fn build_wheel_from_source(
         build_env = iso_env
         iso_cleanup = iso_dir
     }
-    defer remove_tree_quiet(iso_cleanup)
+    defer {
+        if !iso_cleanup.is_empty() {
+            remove_tree_quiet(iso_cleanup)
+        }
+    }
 
     let cmd = std.sys.command(build_env.executable)
     std.sys.arg(mut cmd, "-c")
@@ -892,7 +896,7 @@ priv fn build_wheel_from_source(
         std.sys.arg(mut cmd, bp)
     }
     std.sys.in_dir(mut cmd, project_dir)
-    apply_build_isolation_to_command(mut cmd, isolate)
+    apply_build_isolation_to_command(mut cmd, isolate, build_scripts_dir(build_env))
     cmd.stdout = .Capture
     cmd.stderr = .Capture
 
