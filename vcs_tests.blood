@@ -135,6 +135,8 @@ test "git vcs url parse userinfo rev egg and subdirectory" {
     assert git_scheme.requested_revision == "master"
 
     assert (try parse_git_vcs_url("git+https://github.com/org/repo.git@")).is_err()
+    assert (try parse_git_vcs_url("git+https://github.com/org/repo.git@--upload-pack=x")).is_err()
+    assert (try parse_git_vcs_url("git+https://github.com/org/repo.git@-b")).is_err()
     assert (try parse_git_vcs_url("git+https://github.com/org/repo.git#subdirectory=../etc")).is_err()
     assert (try parse_git_vcs_url("git+https://github.com/org/repo.git#subdirectory=/etc")).is_err()
     assert is_safe_vcs_subdirectory("pkg/src")
@@ -172,6 +174,7 @@ test "pep508 and requirements classify git vcs urls" {
     assert editable_target_is_git_vcs("git+file:///tmp/demo-repo")
     assert editable_target_is_git_vcs("demo-pkg @ git+file:///tmp/demo-repo")
     assert !editable_target_is_git_vcs("./local-pkg")
+    assert !editable_target_is_git_vcs("/tmp/my-git+project")
 }
 
 test "direct_url json and freeze formatting for vcs" {
@@ -236,14 +239,14 @@ test "git clone checkout tag sha subdirectory and errors" {
         assert (try std.sys.Fs.exists(std.path.join(got.project_dir, "pyproject.toml"))).ok() ?? false
         let du = direct_url_from_git_checkout(got.clone())
         assert du.url == "file://$repo" || du.url == "file:///${repo}"
-        cleanup_vcs_clone(got.clone_root)
+        remove_tree_quiet(got.clone_root)
 
         let tagged_res = try checkout_git_vcs(parse_git_vcs_url("$file_url@v1.2.3") ?? GitVcsSpec { clone_url: "", pep610_url: "" })
         match tagged_res {
             .Ok(tagged) => {
                 assert tagged.commit_id == head
                 assert tagged.spec.requested_revision == "v1.2.3"
-                cleanup_vcs_clone(tagged.clone_root)
+                remove_tree_quiet(tagged.clone_root)
             }
             .Err(_) => {
                 std.r#test.TempDir.close(move tmp)?
@@ -258,7 +261,7 @@ test "git clone checkout tag sha subdirectory and errors" {
                 match (try checkout_git_vcs(move s)) {
                     .Ok(by_sha) => {
                         assert by_sha.commit_id == head
-                        cleanup_vcs_clone(by_sha.clone_root)
+                        remove_tree_quiet(by_sha.clone_root)
                     }
                     .Err(_) => assert false
                 }
@@ -271,7 +274,7 @@ test "git clone checkout tag sha subdirectory and errors" {
                 match (try checkout_git_vcs(move s)) {
                     .Ok(by_short) => {
                         assert by_short.commit_id == head
-                        cleanup_vcs_clone(by_short.clone_root)
+                        remove_tree_quiet(by_short.clone_root)
                     }
                     .Err(_) => assert false
                 }
@@ -284,7 +287,7 @@ test "git clone checkout tag sha subdirectory and errors" {
                 match (try checkout_git_vcs(move s)) {
                     .Ok(by_branch) => {
                         assert by_branch.commit_id == head
-                        cleanup_vcs_clone(by_branch.clone_root)
+                        remove_tree_quiet(by_branch.clone_root)
                     }
                     .Err(_) => assert false
                 }
@@ -302,7 +305,7 @@ test "git clone checkout tag sha subdirectory and errors" {
                             .Some(m) => assert m.normalized_name == "sub-pkg" || m.name == "sub-pkg"
                             .None => assert false
                         }
-                        cleanup_vcs_clone(sub.clone_root)
+                        remove_tree_quiet(sub.clone_root)
                     }
                     .Err(_) => assert false
                 }

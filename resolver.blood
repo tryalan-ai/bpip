@@ -32,7 +32,6 @@ pub struct ResolvedPackage {
     pub editable_path: Option<str> = .None
     pub local_path: Option<str> = .None
     pub requires_dist: Vec<str> = []
-    pub vcs_clone_root: str = ""
 }
 
 @derive(Eq, Show)
@@ -71,7 +70,6 @@ priv struct Choice {
     pub local_path: Option<str> = .None
     pub requires_dist: Vec<str> = []
     pub deps: Vec<str> = []
-    pub vcs_clone_root: str = ""
 }
 
 priv struct ReqConstraint {
@@ -463,7 +461,6 @@ priv fn clone_choice(c: Choice) -> Choice {
         local_path: match c.local_path { .Some(v) => .Some(v.clone()), .None => .None }
         requires_dist: reqs
         deps
-        vcs_clone_root: c.vcs_clone_root.clone()
     }
 }
 
@@ -682,6 +679,7 @@ priv fn build_git_vcs_choice(
         .Ok(c) => c
         .Err(err) => fail vcs_error_to_resolve(err)
     }
+    errdefer remove_tree_quiet(got.clone_root)
 
     let meta = inspect_local_metadata(got.project_dir)?
     let hint = if !name_hint.is_empty() {
@@ -724,7 +722,6 @@ priv fn build_git_vcs_choice(
         local_path: .Some(got.project_dir.clone())
         requires_dist: reqs
         deps: []
-        vcs_clone_root: got.clone_root.clone()
     }
 }
 
@@ -1653,7 +1650,6 @@ priv fn choice_to_resolved(c: Choice) -> ResolvedPackage {
         editable_path: match c.editable_path { .Some(v) => .Some(v.clone()), .None => .None }
         local_path: match c.local_path { .Some(v) => .Some(v.clone()), .None => .None }
         requires_dist: reqs
-        vcs_clone_root: c.vcs_clone_root.clone()
     }
 }
 

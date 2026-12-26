@@ -44,7 +44,7 @@ pub fn editable_target_is_git_vcs(target: str) -> bool {
             .Some(u) => is_git_vcs_url(u)
             .None => false
         }
-        .Err(_) => t.contains("git+")
+        .Err(_) => false
     }
 }
 
@@ -247,6 +247,9 @@ pub fn parse_git_vcs_url(input: str) -> GitVcsSpec fails { VcsError } {
             fail VcsError { message: "VCS URL '$raw' has an empty revision after '@'" }
         }
         requested_revision = url_percent_decode(rev)
+        if requested_revision.starts_with("-") {
+            fail VcsError { message: "VCS URL '$raw' has an invalid revision '$requested_revision' (revisions must not start with '-')" }
+        }
         path_no_rev = slice_owned(path, 0, at)
     }
 
@@ -317,21 +320,12 @@ pub fn cleanup_stale_vcs_clones() needs { std.sys.Fs, std.sys.Env } {
     }
 }
 
-priv fn cleanup_vcs_clone(clone_root: str) needs { std.sys.Fs } {
-    remove_tree_quiet(clone_root)
-}
-
-pub fn cleanup_resolved_vcs_clones(pkgs: [ResolvedPackage]) needs { std.sys.Fs } {
-    for pkg in pkgs {
-        if !pkg.vcs_clone_root.is_empty() {
-            remove_tree_quiet(pkg.vcs_clone_root)
-        }
-    }
-}
-
 priv fn checkout_revision(clone_root: str, rev: str) needs { std.sys.Process } fails { VcsError } {
     if rev.is_empty() {
         return
+    }
+    if rev.starts_with("-") {
+        fail VcsError { message: "invalid git revision '$rev' (revisions must not start with '-')" }
     }
     let co_args: Vec<str> = ["checkout", "--quiet", rev.clone()]
     let co = run_git(co_args.view_of(), clone_root)?
@@ -339,7 +333,7 @@ priv fn checkout_revision(clone_root: str, rev: str) needs { std.sys.Process } f
         return
     }
     // Full clones omit some SHAs/refs; fetch the requested revision and retry.
-    let fetch_args: Vec<str> = ["fetch", "--quiet", "origin", rev.clone()]
+    let fetch_args: Vec<str> = ["fetch", "--quiet", "origin", "--", rev.clone()]
     let fetched = run_git(fetch_args.view_of(), clone_root)?
     if git_exit_ok(fetched) {
         let co2 = run_git(co_args.view_of(), clone_root)?
@@ -405,6 +399,9 @@ pub fn checkout_git_vcs(move spec: GitVcsSpec) -> GitCheckout needs {
     if !spec.subdirectory.is_empty() && !is_safe_vcs_subdirectory(spec.subdirectory) {
         fail VcsError { message: "unsafe subdirectory '${spec.subdirectory}' in VCS URL (absolute paths and '..' are not allowed)" }
     }
+    if spec.requested_revision.starts_with("-") {
+        fail VcsError { message: "invalid git revision '${spec.requested_revision}' (revisions must not start with '-')" }
+    }
 
     let tmp_root = vcs_temp_root()
     let prefix = vcs_pid_prefix()
@@ -422,12 +419,13 @@ pub fn checkout_git_vcs(move spec: GitVcsSpec) -> GitCheckout needs {
     let clone_args: Vec<str> = []
     clone_args.push("clone")
     clone_args.push("--quiet")
+    clone_args.push("--")
     clone_args.push(spec.clone_url.clone())
     clone_args.push(clone_root.clone())
     let cloned = run_git(clone_args.view_of(), "")?
     if !git_exit_ok(cloned) {
         fail VcsError {
-            message: "git clone failed for '${spec.clone_url}': ${git_failure_detail(cloned)}"
+            message: "git clone failed for '${spec.pep610_url}': ${git_failure_detail(cloned)}"
         }
     }
 
