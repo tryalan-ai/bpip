@@ -440,27 +440,41 @@ priv fn merge_extras_into(mut dst: Vec<str>, more: [str]) -> bool {
     added
 }
 
+priv fn extras_need_merge(have: [str], more: [str]) -> bool {
+    for ex in more {
+        let norm = normalize_name(ex)
+        if norm.is_empty() {
+            continue
+        }
+        let found = for existing in have {
+            if existing == norm {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            return true
+        }
+    }
+    false
+}
+
 priv fn clone_choice(c: Choice) -> Choice {
-    let extras: Vec<str> = []
-    for e in c.extras { extras.push(e.clone()) }
-    let reqs: Vec<str> = []
-    for r in c.requires_dist { reqs.push(r.clone()) }
-    let deps: Vec<str> = []
-    for d in c.deps { deps.push(d.clone()) }
     Choice {
         name: c.name.clone()
         normalized_name: c.normalized_name.clone()
         version: c.version.clone()
         version_str: c.version_str.clone()
         candidate: match c.candidate { .Some(v) => .Some(v.clone()), .None => .None }
-        extras
+        extras: c.extras.clone()
         requested: c.requested
         already_installed: c.already_installed
         direct_url: match c.direct_url { .Some(v) => .Some(v.clone()), .None => .None }
         editable_path: match c.editable_path { .Some(v) => .Some(v.clone()), .None => .None }
         local_path: match c.local_path { .Some(v) => .Some(v.clone()), .None => .None }
-        requires_dist: reqs
-        deps
+        requires_dist: c.requires_dist.clone()
+        deps: c.deps.clone()
     }
 }
 
@@ -992,31 +1006,29 @@ priv fn check_and_propagate_state(
                 continue
             }
 
-            let ch = match state.chosen.get_view(pkg) {
-                .Some(v) => clone_choice(v)
-                .None => continue
-            }
-            let rc = match state.reqs.get_view(pkg) {
-                .Some(v) => clone_req_constraint(v)
-                .None => continue
-            }
+            let .Some(ch_view) = state.chosen.get_view(pkg) else { continue }
+            let .Some(rc_view) = state.reqs.get_view(pkg) else { continue }
 
             // Check specifier + global constraints against the chosen version
-            let eff_spec = effective_spec_for(pkg, rc.spec, constraint_map)
-            if !eff_spec.contains(ch.version, opts.include_prereleases) {
-                cache.last_conflict = "Conflict for ${rc.name}: chosen version ${ch.version_str} does not satisfy ${eff_spec.to_str()}"
+            let eff_spec = effective_spec_for(pkg, rc_view.spec, constraint_map)
+            if !eff_spec.contains(ch_view.version, opts.include_prereleases) {
+                cache.last_conflict = "Conflict for ${rc_view.name}: chosen version ${ch_view.version_str} does not satisfy ${eff_spec.to_str()}"
                 return false
             }
 
-            // Propagate requested flag and newly activated extras
-            let updated_ch = clone_choice(ch)
-            let ch_changed = false
-            if rc.requested && !updated_ch.requested {
-                updated_ch.requested = true
-                ch_changed = true
+            let want_requested = rc_view.requested && !ch_view.requested
+            let want_extras = extras_need_merge(ch_view.extras.view_of(), rc_view.extras.view_of())
+            if !want_requested && !want_extras {
+                continue
             }
-            if merge_extras_into(mut updated_ch.extras, rc.extras.view_of()) {
-                ch_changed = true
+
+            // Clone only when the chosen package actually changes.
+            let updated_ch = clone_choice(ch_view)
+            if want_requested {
+                updated_ch.requested = true
+            }
+            if want_extras {
+                let _ = merge_extras_into(mut updated_ch.extras, rc_view.extras.view_of())
                 expand_choice_requires_dist(
                     mut state,
                     pkg,
@@ -1029,10 +1041,8 @@ priv fn check_and_propagate_state(
                     opts
                 )
             }
-            if ch_changed {
-                state.chosen.insert(pkg.clone(), updated_ch)
-                changed = true
-            }
+            state.chosen.insert(pkg.clone(), updated_ch)
+            changed = true
         }
 
         if !changed {
@@ -1594,17 +1604,24 @@ priv fn topo_visit(
     if visited.contains(pkg) || visiting.contains(pkg) {
         return
     }
-    let .Some(ch_view) = chosen.get_view(pkg) else {
+    let deps: Vec<str> = []
+    if chosen.get_view(pkg) is .Some(ch_view) {
+        for dep in ch_view.deps {
+            deps.push(dep.clone())
+        }
+    } else {
         return
     }
-    let ch = clone_choice(ch_view)
     visiting.insert(pkg.clone())
-    for dep in ch.deps {
+    for dep in deps {
         topo_visit(dep, chosen, mut visited, mut visiting, mut out)
     }
     visiting.remove(pkg)
     visited.insert(pkg.clone())
-    out.push(choice_to_resolved(ch))
+    let .Some(ch_view) = chosen.get_view(pkg) else {
+        return
+    }
+    out.push(choice_to_resolved(ch_view))
 }
 
 priv fn topological_sort_choices(state: SearchState) -> Vec<ResolvedPackage> {
