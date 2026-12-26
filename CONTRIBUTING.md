@@ -4,10 +4,11 @@ Thanks for your interest in contributing to `bpip`!
 
 ## Development Setup
 
-1. Install [Blood `v0.0.19`](https://github.com/anomalyco/blood):
+1. Install [Blood `v0.0.23`](https://github.com/anomalyco/blood):
    ```sh
    curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-   sh install.sh
+   sh install.sh --version 0.0.23
+   rm -f install.sh
    export PATH="$HOME/.blood/bin:$PATH"
    ```
 2. Clone and verify the repository:
