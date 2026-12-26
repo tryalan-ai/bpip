@@ -163,6 +163,11 @@ struct CurlBatch {
     int closed;
 };
 
+static void copy_str_safe(char *dst, size_t cap, const char *src) {
+    if (!dst || cap == 0 || dst == src) return;
+    snprintf(dst, cap, "%s", src ? src : "");
+}
+
 static int setup_easy_for_job(
     CurlJob *job,
     const char *url,
@@ -527,14 +532,14 @@ static int setup_easy_for_job(
 
     job->easy = easy;
     job->mem.max_bytes = max_bytes;
-    snprintf(job->final_url, sizeof(job->final_url), "%s", url ? url : "");
-    snprintf(job->req_url, sizeof(job->req_url), "%s", url ? url : "");
-    snprintf(job->accept, sizeof(job->accept), "%s", accept ? accept : "");
-    snprintf(job->user_agent, sizeof(job->user_agent), "%s", user_agent ? user_agent : "");
-    snprintf(job->extra_headers, sizeof(job->extra_headers), "%s", extra_headers ? extra_headers : "");
-    snprintf(job->proxy, sizeof(job->proxy), "%s", proxy ? proxy : "");
-    snprintf(job->cert, sizeof(job->cert), "%s", cert ? cert : "");
-    snprintf(job->client_cert, sizeof(job->client_cert), "%s", client_cert ? client_cert : "");
+    copy_str_safe(job->final_url, sizeof(job->final_url), url);
+    copy_str_safe(job->req_url, sizeof(job->req_url), url);
+    copy_str_safe(job->accept, sizeof(job->accept), accept);
+    copy_str_safe(job->user_agent, sizeof(job->user_agent), user_agent);
+    copy_str_safe(job->extra_headers, sizeof(job->extra_headers), extra_headers);
+    copy_str_safe(job->proxy, sizeof(job->proxy), proxy);
+    copy_str_safe(job->cert, sizeof(job->cert), cert);
+    copy_str_safe(job->client_cert, sizeof(job->client_cert), client_cert);
     job->insecure = insecure;
     job->connect_timeout_ms = connect_timeout_ms;
     job->total_timeout_ms = total_timeout_ms;
