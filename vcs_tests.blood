@@ -1,0 +1,375 @@
+namespace bpip
+
+priv fn git_ok(args: [str], cwd: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    if !cwd.is_empty() {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = (try std.sys.Process.run_status(cmd)).ok()
+    match out {
+        .Some(o) => match o.status {
+            .Code { code } => code == 0u8
+            _ => false
+        }
+        .None => false
+    }
+}
+
+priv fn git_stdout(args: [str], cwd: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("git")
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    if !cwd.is_empty() {
+        std.sys.in_dir(mut cmd, cwd)
+    }
+    cmd.stdout = .Capture
+    cmd.stderr = .Capture
+    let out = (try std.sys.Process.run_status(cmd)).ok()
+    match out {
+        .Some(o) => o.stdout.trim()
+        .None => ""
+    }
+}
+
+priv fn write_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.write_text(path, text)).is_ok()
+}
+
+priv fn make_demo_repo(root: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if (try std.sys.Fs.make_dir_all(std.path.join(root, "src/demo_pkg"))).is_err() {
+        return false
+    }
+    if (try std.sys.Fs.make_dir_all(std.path.join(root, "subpkg/src/sub_pkg"))).is_err() {
+        return false
+    }
+    let pyproject = """
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "demo-pkg"
+version = "1.2.3"
+dependencies = []
+
+[project.optional-dependencies]
+dev = []
+"""
+    let sub_pyproject = """
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sub-pkg"
+version = "0.4.0"
+"""
+    if !write_text(std.path.join(root, "pyproject.toml"), pyproject) {
+        return false
+    }
+    if !write_text(std.path.join(root, "src/demo_pkg/__init__.py"), "VALUE = 1\n") {
+        return false
+    }
+    if !write_text(std.path.join(root, "subpkg/pyproject.toml"), sub_pyproject) {
+        return false
+    }
+    if !write_text(std.path.join(root, "subpkg/src/sub_pkg/__init__.py"), "SUB = 1\n") {
+        return false
+    }
+    if !git_ok(["init", "-b", "main"], root) {
+        return false
+    }
+    if !git_ok(["config", "user.email", "test@example.com"], root) {
+        return false
+    }
+    if !git_ok(["config", "user.name", "Test"], root) {
+        return false
+    }
+    if !git_ok(["add", "."], root) {
+        return false
+    }
+    if !git_ok(["commit", "-m", "init"], root) {
+        return false
+    }
+    git_ok(["tag", "v1.2.3"], root)
+}
+
+test "git vcs url parse userinfo rev egg and subdirectory" {
+    let ssh = parse_git_vcs_url("git+ssh://git@github.com/org/repo.git@v1.0")?
+    assert ssh.clone_url == "ssh://git@github.com/org/repo.git"
+    assert ssh.pep610_url == "ssh://github.com/org/repo.git"
+    assert ssh.requested_revision == "v1.0"
+
+    let user = parse_git_vcs_url("git+https://user@host/org/repo.git@main")?
+    assert user.clone_url == "https://user@host/org/repo.git"
+    assert user.pep610_url == "https://host/org/repo.git"
+    assert user.requested_revision == "main"
+
+    let creds = parse_git_vcs_url("git+https://user:pass@host/org/repo.git")?
+    assert creds.clone_url == "https://user:pass@host/org/repo.git"
+    assert creds.pep610_url == "https://host/org/repo.git"
+    assert creds.requested_revision == ""
+
+    let file_rev = parse_git_vcs_url("git+file:///tmp/demo-repo@v1.2.3")?
+    assert file_rev.clone_url == "file:///tmp/demo-repo"
+    assert file_rev.pep610_url == "file:///tmp/demo-repo"
+    assert file_rev.requested_revision == "v1.2.3"
+
+    let frag = parse_git_vcs_url("git+https://github.com/org/repo.git#egg=foo[dev,test]&subdirectory=pkg")?
+    assert frag.egg_name == "foo"
+    assert frag.extras.len() == 2
+    assert frag.extras[0] == "dev"
+    assert frag.extras[1] == "test"
+    assert frag.subdirectory == "pkg"
+    assert frag.clone_url == "https://github.com/org/repo.git"
+
+    let http = parse_git_vcs_url("git+http://example.com/repo.git")?
+    assert http.clone_url == "http://example.com/repo.git"
+    let git_scheme = parse_git_vcs_url("git+git://example.com/repo.git@master")?
+    assert git_scheme.requested_revision == "master"
+
+    assert (try parse_git_vcs_url("git+https://github.com/org/repo.git@")).is_err()
+    assert (try parse_git_vcs_url("git+https://github.com/org/repo.git@--upload-pack=x")).is_err()
+    assert (try parse_git_vcs_url("git+https://github.com/org/repo.git@-b")).is_err()
+    assert (try parse_git_vcs_url("git+https://github.com/org/repo.git#subdirectory=../etc")).is_err()
+    assert (try parse_git_vcs_url("git+https://github.com/org/repo.git#subdirectory=/etc")).is_err()
+    assert is_safe_vcs_subdirectory("pkg/src")
+    assert !is_safe_vcs_subdirectory("../x")
+    assert !is_safe_vcs_subdirectory("/abs")
+}
+
+test "pep508 and requirements classify git vcs urls" {
+    let bare = parse_req_spec_arg("git+https://github.com/org/repo.git@main")?
+    match bare.kind {
+        .DirectUrl(u) => assert u == "git+https://github.com/org/repo.git@main"
+        _ => assert false
+    }
+
+    let pep = parse_requirement("demo-pkg[dev] @ git+file:///tmp/demo-repo@v1.2.3 ; python_version >= \"3.8\"")?
+    assert pep.normalized_name == "demo-pkg"
+    assert pep.extras.len() == 1
+    assert pep.extras[0] == "dev"
+    match pep.url {
+        .Some(u) => assert u == "git+file:///tmp/demo-repo@v1.2.3"
+        .None => assert false
+    }
+    match pep.marker {
+        .Some(m) => assert eval_marker(m, linux_x86_env(), "")
+        .None => assert false
+    }
+
+    let pep_ex = parse_requirement("pkg[extra1,extra2] @ git+https://example.com/repo.git")?
+    assert pep_ex.extras.len() == 2
+    match pep_ex.url {
+        .Some(u) => assert is_git_vcs_url(u)
+        .None => assert false
+    }
+
+    assert editable_target_is_git_vcs("git+file:///tmp/demo-repo")
+    assert editable_target_is_git_vcs("demo-pkg @ git+file:///tmp/demo-repo")
+    assert !editable_target_is_git_vcs("./local-pkg")
+    assert !editable_target_is_git_vcs("/tmp/my-git+project")
+}
+
+test "direct_url json and freeze formatting for vcs" {
+    let du = DirectUrl {
+        url: "file:///tmp/demo-repo"
+        vcs: "git"
+        commit_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        requested_revision: "v1.2.3"
+    }
+    let json = format_direct_url(du)
+    assert json == "{\"url\": \"file:///tmp/demo-repo\", \"vcs_info\": {\"commit_id\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\", \"requested_revision\": \"v1.2.3\", \"vcs\": \"git\"}}"
+    let parsed = parse_direct_url(json)
+    match parsed {
+        .Some(p) => {
+            assert p.url == "file:///tmp/demo-repo"
+            assert p.vcs == "git"
+            assert p.commit_id == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            assert p.requested_revision == "v1.2.3"
+            assert p.subdirectory == ""
+        }
+        .None => assert false
+    }
+
+    let du_sub = DirectUrl {
+        url: "file:///tmp/demo-repo"
+        vcs: "git"
+        commit_id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        subdirectory: "subpkg"
+    }
+    let json_sub = format_direct_url(du_sub)
+    assert json_sub == "{\"subdirectory\": \"subpkg\", \"url\": \"file:///tmp/demo-repo\", \"vcs_info\": {\"commit_id\": \"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\", \"vcs\": \"git\"}}"
+    match parse_direct_url(json_sub) {
+        .Some(p) => assert p.subdirectory == "subpkg"
+        .None => assert false
+    }
+}
+
+test "git clone checkout tag sha subdirectory and errors" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bpip-vcs")?
+        let repo = std.path.join(tmp.path(), "demo")
+        assert (try std.sys.Fs.make_dir_all(repo)).is_ok()
+        assert make_demo_repo(repo)
+        let head = git_stdout(["rev-parse", "HEAD"], repo)
+        assert head.len() == 40
+        let short = git_stdout(["rev-parse", "--short", "HEAD"], repo)
+        let file_url = "git+file://$repo"
+
+        let spec_res = try parse_git_vcs_url(file_url)
+        let .Ok(spec) = spec_res else {
+            std.r#test.TempDir.close(move tmp)?
+            assert false
+            return
+        }
+        let got_res = try checkout_git_vcs(move spec)
+        let .Ok(got) = got_res else {
+            std.r#test.TempDir.close(move tmp)?
+            assert false
+            return
+        }
+        assert got.commit_id == head
+        assert (try std.sys.Fs.exists(std.path.join(got.project_dir, "pyproject.toml"))).ok() ?? false
+        let du = direct_url_from_git_checkout(got.clone())
+        assert du.url == "file://$repo" || du.url == "file:///${repo}"
+        remove_tree_quiet(got.clone_root)
+
+        let tagged_res = try checkout_git_vcs(parse_git_vcs_url("$file_url@v1.2.3") ?? GitVcsSpec { clone_url: "", pep610_url: "" })
+        match tagged_res {
+            .Ok(tagged) => {
+                assert tagged.commit_id == head
+                assert tagged.spec.requested_revision == "v1.2.3"
+                remove_tree_quiet(tagged.clone_root)
+            }
+            .Err(_) => {
+                std.r#test.TempDir.close(move tmp)?
+                assert false
+                return
+            }
+        }
+
+        let sha_spec = try parse_git_vcs_url("$file_url@$head")
+        match sha_spec {
+            .Ok(s) => {
+                match (try checkout_git_vcs(move s)) {
+                    .Ok(by_sha) => {
+                        assert by_sha.commit_id == head
+                        remove_tree_quiet(by_sha.clone_root)
+                    }
+                    .Err(_) => assert false
+                }
+            }
+            .Err(_) => assert false
+        }
+
+        match (try parse_git_vcs_url("$file_url@$short")) {
+            .Ok(s) => {
+                match (try checkout_git_vcs(move s)) {
+                    .Ok(by_short) => {
+                        assert by_short.commit_id == head
+                        remove_tree_quiet(by_short.clone_root)
+                    }
+                    .Err(_) => assert false
+                }
+            }
+            .Err(_) => assert false
+        }
+
+        match (try parse_git_vcs_url("$file_url@main")) {
+            .Ok(s) => {
+                match (try checkout_git_vcs(move s)) {
+                    .Ok(by_branch) => {
+                        assert by_branch.commit_id == head
+                        remove_tree_quiet(by_branch.clone_root)
+                    }
+                    .Err(_) => assert false
+                }
+            }
+            .Err(_) => assert false
+        }
+
+        match (try parse_git_vcs_url("$file_url#subdirectory=subpkg")) {
+            .Ok(s) => {
+                match (try checkout_git_vcs(move s)) {
+                    .Ok(sub) => {
+                        assert sub.spec.subdirectory == "subpkg"
+                        assert (try std.sys.Fs.exists(std.path.join(sub.project_dir, "pyproject.toml"))).ok() ?? false
+                        match extract_sdist_metadata(sub.project_dir) {
+                            .Some(m) => assert m.normalized_name == "sub-pkg" || m.name == "sub-pkg"
+                            .None => assert false
+                        }
+                        remove_tree_quiet(sub.clone_root)
+                    }
+                    .Err(_) => assert false
+                }
+            }
+            .Err(_) => assert false
+        }
+
+        match (try parse_git_vcs_url("$file_url@does-not-exist")) {
+            .Ok(s) => assert (try checkout_git_vcs(move s)).is_err()
+            .Err(_) => assert false
+        }
+        assert (try parse_git_vcs_url("$file_url#subdirectory=../outside")).is_err()
+
+        std.r#test.TempDir.close(move tmp)?
+        cleanup_stale_vcs_clones()
+    }
+}
+
+test "requirements file parses git vcs lines" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bpip-vcs-req")?
+        let path = std.path.join(tmp.path(), "requirements.txt")
+        let body = """
+# comment
+git+file:///tmp/demo-repo@v1.2.3
+demo-pkg @ git+https://example.com/org/repo.git
+pkg[dev] @ git+ssh://git@github.com/org/repo.git@main ; python_version >= "3.8"
+"""
+        assert write_text(path, body)
+        let parsed: Option<ReqFileOptions> = try {
+            Option.Some(parse_requirements_file(path, false)?)
+        } catch {
+            std.sys.IoError { .. } => Option.None
+            RequirementParseError { .. } => Option.None
+        }
+        std.r#test.TempDir.close(move tmp)?
+        let .Some(opts) = parsed else {
+            assert false
+            return
+        }
+        assert opts.items.len() == 3
+        match opts.items[0].kind {
+            .DirectUrl(u) => assert u == "git+file:///tmp/demo-repo@v1.2.3"
+            _ => assert false
+        }
+        match opts.items[1].kind {
+            .Req(r) => {
+                match r.url {
+                    .Some(u) => assert u == "git+https://example.com/org/repo.git"
+                    .None => assert false
+                }
+            }
+            _ => assert false
+        }
+        match opts.items[2].kind {
+            .Req(r) => {
+                assert r.extras.len() == 1
+                match r.url {
+                    .Some(u) => assert u == "git+ssh://git@github.com/org/repo.git@main"
+                    .None => assert false
+                }
+                assert r.marker.is_some()
+            }
+            _ => assert false
+        }
+    }
+}

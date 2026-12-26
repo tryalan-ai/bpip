@@ -55,6 +55,7 @@ pub struct DirectUrl {
     pub commit_id: str = ""
     pub requested_revision: str = ""
     pub archive_hash: str = ""
+    pub subdirectory: str = ""
 }
 
 priv fn strip_trailing_cr(s: str) -> str {
@@ -551,6 +552,9 @@ priv fn parse_direct_url_inner(src: [u8]) -> Option<DirectUrl> fails { std.json.
         }
     }
 
+    let subdirectory_opt = cur.opt_str("subdirectory")?
+    let subdirectory = subdirectory_opt ?? ""
+
     let archive_hash = ""
     let arch_opt = cur.opt_field("archive_info")?
     if arch_opt is .Some(arch_cur) {
@@ -595,6 +599,7 @@ priv fn parse_direct_url_inner(src: [u8]) -> Option<DirectUrl> fails { std.json.
         commit_id
         requested_revision
         archive_hash
+        subdirectory
     })
 }
 
@@ -654,6 +659,11 @@ pub fn format_direct_url(du: DirectUrl) -> str {
     out.push_byte('{')
 
     if !du.vcs.is_empty() {
+        if !du.subdirectory.is_empty() {
+            out.push_str("\"subdirectory\": ")
+            push_json_string(mut out, du.subdirectory)
+            out.push_str(", ")
+        }
         out.push_str("\"url\": ")
         push_json_string(mut out, du.url)
         out.push_str(", \"vcs_info\": {")

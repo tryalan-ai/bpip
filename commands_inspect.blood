@@ -229,6 +229,10 @@ priv fn format_direct_url_freeze(dist: InstalledDist, du: DirectUrl) -> str {
             out.push_byte('@')
             out.push_str(du.requested_revision)
         }
+        if !du.subdirectory.is_empty() {
+            out.push_str("#subdirectory=")
+            out.push_str(du.subdirectory)
+        }
         return out.to_str() ?? "${dist.name} @ ${du.url}"
     }
     "${dist.name} @ ${du.url}"
@@ -1450,6 +1454,10 @@ priv fn push_json_direct_url(mut out: std.bytes.Bytes, du: DirectUrl) {
             json_push_str(mut out, du.requested_revision)
         }
         out.push_str("\n        }")
+        if !du.subdirectory.is_empty() {
+            out.push_str(",\n        \"subdirectory\": ")
+            json_push_str(mut out, du.subdirectory)
+        }
     } else if du.editable {
         out.push_str(",\n        \"dir_info\": {\n          \"editable\": true\n        }")
     } else if !du.archive_hash.is_empty() {

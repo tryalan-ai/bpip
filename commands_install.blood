@@ -1466,6 +1466,7 @@ pub fn cmd_install(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
     std.sys.Clock, FastHttp, std.tasks.Tasks, FastClone
 } fails { std.sys.IoError } {
+    defer cleanup_stale_vcs_clones()
     let eff_g = g.clone()
     let parsed_opts = parse_install_like_args(args, "install", mut eff_g)
     let .Some(opts) = parsed_opts else { return 1 }
@@ -1851,6 +1852,7 @@ pub fn cmd_download(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
     std.sys.Clock, FastHttp, std.tasks.Tasks
 } fails { std.sys.IoError } {
+    defer cleanup_stale_vcs_clones()
     let eff_g = g.clone()
     let parsed_opts = parse_install_like_args(args, "download", mut eff_g)
     let .Some(opts) = parsed_opts else { return 1 }
@@ -1954,6 +1956,7 @@ pub fn cmd_wheel(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
     std.sys.Clock, FastHttp, std.tasks.Tasks
 } fails { std.sys.IoError } {
+    defer cleanup_stale_vcs_clones()
     let eff_g = g.clone()
     let parsed_opts = parse_install_like_args(args, "wheel", mut eff_g)
     let .Some(opts) = parsed_opts else { return 1 }
