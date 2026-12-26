@@ -102,9 +102,15 @@ test "cached installs merge namespace packages, replace files and leave the cach
         assert text_at(site, "ns/b.py") == "b"
         assert text_at(site, "ns/shared.py") == "from b"
 
+        let .Some(ameta) = load_cached_wheel_meta(a, cache) else { assert false; return }
+        assert text_at(ameta.u_dir, "root/ns/a.py") == "a"
+        // Replace dest through a new inode so a hardlinked install cannot rewrite the cache.
+        assert (try std.sys.Fs.remove(std.path.join(site, "ns/a.py"))).is_ok()
         assert (try std.sys.Fs.write(std.path.join(site, "ns/a.py"), std.bytes.of_str("edited"))).is_ok()
+        assert text_at(ameta.u_dir, "root/ns/a.py") == "a"
         assert install_to(a, site, cache)
         assert text_at(site, "ns/a.py") == "a"
+        assert text_at(ameta.u_dir, "root/ns/a.py") == "a"
         std.r#test.TempDir.close(move tmp)?
     }
 }
@@ -299,6 +305,135 @@ test "cached bytecode pre-compiles once and clones pyc files with intact cache" 
         let entries = (try std.sys.Fs.list(pycache)).ok() ?? []
         assert entries.len() >= 1
         assert entries[0].name.ends_with(".pyc")
+        std.r#test.TempDir.close(move tmp)?
+    }
+}
+
+priv fn chmod_path(path: str, mode: u32) -> bool needs { std.sys.Fs } {
+    let opened = try std.sys.Fs.open(path, .WriteOnly)
+    let .Ok(fd) = opened else { return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    (try std.sys.set_file_mode(fd, mode)).is_ok()
+}
+
+test "clone hardlinks on linux, preserves mode and mtime, and replaces dest without mutating src" {
+    provide { std.sys.Host, NativeClone, FastClone.Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bpip-clone")?
+        let src = std.path.join(tmp.path(), "src")
+        let dst = std.path.join(tmp.path(), "dst")
+        assert (try std.sys.Fs.make_dir_all(std.path.join(src, "pkg"))).is_ok()
+        let src_py = std.path.join(src, "pkg/mod.py")
+        let src_bin = std.path.join(src, "pkg/tool")
+        assert (try std.sys.Fs.write(src_py, std.bytes.of_str("print(1)\n"))).is_ok()
+        assert (try std.sys.Fs.write(src_bin, std.bytes.of_str("#!/bin/sh\n"))).is_ok()
+        assert chmod_path(src_bin, 493u32)
+        assert (try std.sys.Fs.symlink("mod.py", std.path.join(src, "pkg/link.py"))).is_ok()
+
+        let src_py_st = (try std.sys.Fs.stat(src_py)).ok()
+        let .Some(src_py_before) = src_py_st else { assert false; return }
+        let src_bin_st = (try std.sys.Fs.stat(src_bin)).ok()
+        let .Some(src_bin_before) = src_bin_st else { assert false; return }
+
+        assert (try clone_or_merge_entry(src, dst)).is_ok()
+        assert text_at(dst, "pkg/mod.py") == "print(1)\n"
+        assert text_at(dst, "pkg/tool") == "#!/bin/sh\n"
+        assert ((try std.sys.Fs.read_link(std.path.join(dst, "pkg/link.py"))).ok() ?? "") == "mod.py"
+
+        let dst_py = std.path.join(dst, "pkg/mod.py")
+        let dst_bin = std.path.join(dst, "pkg/tool")
+        let .Some(dst_py_st) = (try std.sys.Fs.stat(dst_py)).ok() else { assert false; return }
+        let .Some(dst_bin_st) = (try std.sys.Fs.stat(dst_bin)).ok() else { assert false; return }
+        assert dst_py_st.modified.ns == src_py_before.modified.ns
+        assert dst_bin_st.modified.ns == src_bin_before.modified.ns
+        assert (dst_bin_st.mode & 73u16) != 0u16
+        if std.os.linux() {
+            assert dst_py_st.inode == src_py_before.inode
+            assert dst_py_st.dev == src_py_before.dev
+            assert dst_bin_st.inode == src_bin_before.inode
+        }
+
+        // Existing dest is replaced by unlinking first; source bytes stay intact.
+        assert (try std.sys.Fs.remove(dst_py)).is_ok()
+        assert (try std.sys.Fs.write(dst_py, std.bytes.of_str("mutated\n"))).is_ok()
+        assert (try clone_or_merge_entry(src, dst)).is_ok()
+        assert text_at(dst, "pkg/mod.py") == "print(1)\n"
+        assert text_at(src, "pkg/mod.py") == "print(1)\n"
+        std.r#test.TempDir.close(move tmp)?
+    }
+}
+
+test "clone merges directories and copies across filesystems when hardlinks cannot" {
+    provide { std.sys.Host, NativeClone, FastClone.Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bpip-xfs")?
+        let src_a = std.path.join(tmp.path(), "a")
+        let src_b = std.path.join(tmp.path(), "b")
+        let dst = std.path.join(tmp.path(), "merged")
+        assert (try std.sys.Fs.make_dir_all(std.path.join(src_a, "ns"))).is_ok()
+        assert (try std.sys.Fs.make_dir_all(std.path.join(src_b, "ns"))).is_ok()
+        assert (try std.sys.Fs.write(std.path.join(src_a, "ns/a.py"), std.bytes.of_str("a"))).is_ok()
+        assert (try std.sys.Fs.write(std.path.join(src_b, "ns/b.py"), std.bytes.of_str("b"))).is_ok()
+        assert (try clone_or_merge_entry(src_a, dst)).is_ok()
+        assert (try clone_or_merge_entry(src_b, dst)).is_ok()
+        assert text_at(dst, "ns/a.py") == "a"
+        assert text_at(dst, "ns/b.py") == "b"
+
+        if std.os.linux() && ((try std.sys.Fs.exists("/dev/shm")).ok() ?? false) {
+            let xsrc = std.path.join(tmp.path(), "xsrc")
+            assert (try std.sys.Fs.make_dir_all(xsrc)).is_ok()
+            let xfile = std.path.join(xsrc, "payload.txt")
+            assert (try std.sys.Fs.write(xfile, std.bytes.of_str("cross-fs\n"))).is_ok()
+            let .Some(xsrc_st) = (try std.sys.Fs.stat(xfile)).ok() else { assert false; return }
+            let (pid, nonce) = std.sys.Fs.temp_seed(xsrc)
+            let xdst = "/dev/shm/bpip-clone-xfs-$pid-$nonce"
+            let _ = try std.sys.Fs.remove_tree(xdst)
+            assert (try clone_or_merge_entry(xsrc, xdst)).is_ok()
+            assert text_at(xdst, "payload.txt") == "cross-fs\n"
+            let .Some(xdst_st) = (try std.sys.Fs.stat(std.path.join(xdst, "payload.txt"))).ok() else { assert false; return }
+            assert xdst_st.modified.ns == xsrc_st.modified.ns
+            assert xdst_st.inode != xsrc_st.inode || xdst_st.dev != xsrc_st.dev
+            assert text_at(xsrc, "payload.txt") == "cross-fs\n"
+            let _ = try std.sys.Fs.remove_tree(xdst)
+        }
+        std.r#test.TempDir.close(move tmp)?
+    }
+}
+
+test "cached install rewrites RECORD without mutating the unpacked cache" {
+    provide { std.sys.Host, NativeClone, FastClone.Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bpip-record")?
+        let cache = std.path.join(tmp.path(), "cache")
+        let site = std.path.join(tmp.path(), "site")
+        let wheel = write_cached_wheel(cache, "rec", [("rec.py", "x = 1\n")])
+        assert install_to(wheel, site, cache)
+        let .Some(meta) = load_cached_wheel_meta(wheel, cache) else { assert false; return }
+        let cache_record = text_at(meta.u_dir, "root/rec-1.0.dist-info/RECORD")
+        let site_record = text_at(site, "rec-1.0.dist-info/RECORD")
+        assert cache_record != "<missing>"
+        assert site_record != cache_record
+        assert site_record.contains("REQUESTED")
+        let site2 = std.path.join(tmp.path(), "site2")
+        assert install_to(wheel, site2, cache)
+        assert text_at(meta.u_dir, "root/rec-1.0.dist-info/RECORD") == cache_record
+        assert text_at(site2, "rec-1.0.dist-info/RECORD").contains("REQUESTED")
+        std.r#test.TempDir.close(move tmp)?
+    }
+}
+
+test "cached install rewrites REQUESTED and direct_url without mutating the cache" {
+    provide { std.sys.Host, NativeClone, FastClone.Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bpip-meta")?
+        let cache = std.path.join(tmp.path(), "cache")
+        let site = std.path.join(tmp.path(), "site")
+        let wheel = write_cached_wheel(cache, "meta", [
+            ("meta.py", "x = 1\n"),
+            ("meta-1.0.dist-info/REQUESTED", "from-wheel\n"),
+            ("meta-1.0.dist-info/direct_url.json", "{\"url\":\"https://example.invalid/meta.whl\"}")
+        ])
+        assert install_to(wheel, site, cache)
+        let .Some(meta) = load_cached_wheel_meta(wheel, cache) else { assert false; return }
+        assert text_at(meta.u_dir, "root/meta-1.0.dist-info/REQUESTED") == "from-wheel\n"
+        assert text_at(meta.u_dir, "root/meta-1.0.dist-info/direct_url.json") == "{\"url\":\"https://example.invalid/meta.whl\"}"
+        assert text_at(site, "meta-1.0.dist-info/REQUESTED") == ""
         std.r#test.TempDir.close(move tmp)?
     }
 }
