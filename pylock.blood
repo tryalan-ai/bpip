@@ -1,0 +1,862 @@
+namespace bpip
+
+/// Error raised while reading, validating, or selecting from a PEP 751 lock file.
+@derive(Eq, Show)
+pub struct PylockError {
+    pub message: str
+}
+
+/// One hashed artifact recorded in a pylock.toml (`wheels`, `sdist`, or `archive`).
+@derive(Eq, Show)
+pub struct PylockArtifact {
+    pub name: str = ""
+    pub url: str = ""
+    pub path: str = ""
+    pub hashes: Vec<(str, str)> = []
+    pub size: Option<u64> = .None
+    pub subdirectory: str = ""
+}
+
+/// `[packages.directory]` source tree.
+@derive(Eq, Show)
+pub struct PylockDirectory {
+    pub path: str = ""
+    pub editable: bool = false
+    pub subdirectory: str = ""
+}
+
+/// `[packages.vcs]` source tree. Installation is rejected until VCS support lands.
+@derive(Eq, Show)
+pub struct PylockVcs {
+    pub vcs_type: str = ""
+    pub url: str = ""
+    pub path: str = ""
+    pub commit_id: str = ""
+    pub subdirectory: str = ""
+}
+
+/// One `[[packages]]` entry.
+@derive(Eq, Show)
+pub struct PylockPackage {
+    pub name: str = ""
+    pub version: str = ""
+    pub marker: str = ""
+    pub requires_python: str = ""
+    pub wheels: Vec<PylockArtifact> = []
+    pub sdist: Option<PylockArtifact> = .None
+    pub archive: Option<PylockArtifact> = .None
+    pub directory: Option<PylockDirectory> = .None
+    pub vcs: Option<PylockVcs> = .None
+}
+
+/// Parsed PEP 751 lock file.
+@derive(Eq, Show)
+pub struct PylockFile {
+    pub lock_version: str = ""
+    pub created_by: str = ""
+    pub requires_python: str = ""
+    pub environments: Vec<str> = []
+    pub extras: Vec<str> = []
+    pub dependency_groups: Vec<str> = []
+    pub default_groups: Vec<str> = []
+    pub packages: Vec<PylockPackage> = []
+}
+
+/// Selection inputs for installing from a lock file.
+@derive(Eq, Show)
+pub struct PylockSelectOpts {
+    pub extras: Vec<str> = []
+    pub dependency_groups: Vec<str> = []
+    pub ignore_requires_python: bool = false
+    pub no_binary: Vec<str> = []
+    pub only_binary: Vec<str> = []
+}
+
+priv fn pylock_fail(message: str) -> PylockError {
+    PylockError { message: message.clone() }
+}
+
+/// Basename of a filesystem path or URL, ignoring a trailing extras suffix.
+pub fn pylock_basename(path: str) -> str {
+    let clean = strip_url_fragment(path)
+    let last: Option<u64> = .None
+    for i in 0..clean.len() {
+        let b = clean.byte(i)
+        if b == '/' || b == '\\' {
+            last = .Some(i)
+        }
+    }
+    match last {
+        .Some(idx) => {
+            let tail: view str = clean[idx + 1..clean.len()]
+            tail.to_owned()
+        }
+        .None => clean
+    }
+}
+
+/// PEP 751 / pip lock-file names: `pylock.toml` or `pylock.<name>.toml`.
+pub fn is_pylock_filename(path: str) -> bool {
+    let (base_path, _) = split_pylock_extras(path)
+    let base = to_ascii_lower(pylock_basename(base_path))
+    if base == "pylock.toml" {
+        return true
+    }
+    if !base.starts_with("pylock.") || !base.ends_with(".toml") {
+        return false
+    }
+    if base.len() <= 12 {
+        return false
+    }
+    let mid_view: view str = base[7..base.len() - 5]
+    let mid = mid_view.to_owned()
+    !mid.is_empty() && !mid.contains(".")
+}
+
+/// Split `pylock.toml[cli,docs]` into the path and requested extras.
+pub fn split_pylock_extras(spec: str) -> (str, Vec<str>) {
+    let extras: Vec<str> = []
+    let trimmed = spec.trim()
+    if !trimmed.ends_with("]") {
+        return (trimmed, extras)
+    }
+    let open: Option<u64> = .None
+    for i in 0..trimmed.len() {
+        if trimmed.byte(i) == '[' {
+            open = .Some(i)
+        }
+    }
+    let .Some(idx) = open else { return (trimmed, extras) }
+    if idx == 0 {
+        return (trimmed, extras)
+    }
+    let path_view: view str = trimmed[0..idx]
+    let inner_view: view str = trimmed[idx + 1..trimmed.len() - 1]
+    for part in inner_view.to_owned().split(",") {
+        let t = part.trim()
+        if !t.is_empty() {
+            extras.push(t)
+        }
+    }
+    (path_view.to_owned(), extras)
+}
+
+priv fn toml_str_array(doc: toml.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if doc.get_array(key) is .Some(items) {
+        for item in items {
+            if item is toml.Value.Str { v } {
+                if !v.trim().is_empty() {
+                    out.push(v.trim())
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn toml_hashes_from(tbl: toml.Value) -> Vec<(str, str)> fails { PylockError } {
+    let out: Vec<(str, str)> = []
+    let .Some(hashes_val) = tbl.get("hashes") else {
+        fail pylock_fail("Missing required value in hashes")
+    }
+    if hashes_val is toml.Value.Table { entries } {
+        for e in entries {
+            if e.value is toml.Value.Str { v: hex } {
+                if e.key.trim().is_empty() || hex.trim().is_empty() {
+                    fail pylock_fail("Invalid hash entry in pylock.toml")
+                }
+                out.push((to_ascii_lower(e.key.trim()), to_ascii_lower(hex.trim())))
+            } else {
+                fail pylock_fail("Hash values in pylock.toml must be strings")
+            }
+        }
+    } else {
+        fail pylock_fail("hashes must be a table")
+    }
+    if out.len() == 0 {
+        fail pylock_fail("hashes must contain at least one entry")
+    }
+    out
+}
+
+priv fn toml_opt_u64(tbl: toml.Value, key: str) -> Option<u64> {
+    if tbl.get_int(key) is .Some(n) {
+        if n >= 0 {
+            return .Some(n.to_u64())
+        }
+    }
+    .None
+}
+
+priv fn parse_artifact(tbl: toml.Value, require_hashes: bool, kind: str) -> PylockArtifact fails { PylockError } {
+    let art = PylockArtifact {}
+    if tbl.get_str("name") is .Some(n) { art.name = n.trim() }
+    if tbl.get_str("url") is .Some(u) { art.url = u.trim() }
+    if tbl.get_str("path") is .Some(p) { art.path = p.trim() }
+    if tbl.get_str("subdirectory") is .Some(s) { art.subdirectory = s.trim() }
+    art.size = toml_opt_u64(tbl, "size")
+    if art.path.is_empty() && art.url.is_empty() {
+        if art.name.is_empty() {
+            fail pylock_fail("$kind is missing both path and url")
+        }
+    }
+    if require_hashes {
+        art.hashes = toml_hashes_from(tbl)?
+    } else if tbl.get("hashes").is_some() {
+        art.hashes = toml_hashes_from(tbl)?
+    }
+    art
+}
+
+priv fn artifact_filename(art: PylockArtifact) -> str {
+    if !art.name.is_empty() {
+        return art.name.clone()
+    }
+    if !art.path.is_empty() {
+        return pylock_basename(art.path)
+    }
+    if !art.url.is_empty() {
+        return url_filename(strip_url_fragment(art.url))
+    }
+    ""
+}
+
+priv fn parse_package(tbl: toml.Value) -> PylockPackage fails { PylockError } {
+    let pkg = PylockPackage {}
+    let .Some(name) = tbl.get_str("name") else {
+        fail pylock_fail("Missing required value in packages.name")
+    }
+    if name.trim().is_empty() {
+        fail pylock_fail("packages.name must be a non-empty string")
+    }
+    pkg.name = name.trim()
+    if tbl.get_str("version") is .Some(v) { pkg.version = v.trim() }
+    if tbl.get_str("marker") is .Some(m) { pkg.marker = m.trim() }
+    if tbl.get_str("requires-python") is .Some(rp) { pkg.requires_python = rp.trim() }
+
+    let source_count: u64 = 0
+    if tbl.get_array("wheels") is .Some(wheels) {
+        source_count += 1
+        for w in wheels {
+            if w is toml.Value.Table { .. } {
+                pkg.wheels.push(parse_artifact(w, true, "packages.wheels")?)
+            } else {
+                fail pylock_fail("packages.wheels entries must be tables")
+            }
+        }
+    }
+    if tbl.get_table("sdist") is .Some(sdist_tbl) {
+        source_count += 1
+        pkg.sdist = .Some(parse_artifact(sdist_tbl, true, "packages.sdist")?)
+    }
+    if tbl.get_table("archive") is .Some(archive_tbl) {
+        source_count += 1
+        pkg.archive = .Some(parse_artifact(archive_tbl, true, "packages.archive")?)
+    }
+    if tbl.get_table("directory") is .Some(dir_tbl) {
+        source_count += 1
+        let dir = PylockDirectory {}
+        let .Some(path) = dir_tbl.get_str("path") else {
+            fail pylock_fail("Missing required value in packages.directory.path")
+        }
+        dir.path = path.trim()
+        if dir_tbl.get_bool("editable") is .Some(ed) { dir.editable = ed }
+        if dir_tbl.get_str("subdirectory") is .Some(s) { dir.subdirectory = s.trim() }
+        pkg.directory = .Some(dir)
+    }
+    if tbl.get_table("vcs") is .Some(vcs_tbl) {
+        source_count += 1
+        let vcs = PylockVcs {}
+        if vcs_tbl.get_str("type") is .Some(t) { vcs.vcs_type = t.trim() }
+        if vcs_tbl.get_str("url") is .Some(u) { vcs.url = u.trim() }
+        if vcs_tbl.get_str("path") is .Some(p) { vcs.path = p.trim() }
+        if vcs_tbl.get_str("commit-id") is .Some(c) { vcs.commit_id = c.trim() }
+        if vcs_tbl.get_str("subdirectory") is .Some(s) { vcs.subdirectory = s.trim() }
+        pkg.vcs = .Some(vcs)
+    }
+
+    let has_index_sources = pkg.wheels.len() > 0 || pkg.sdist.is_some()
+    if pkg.archive.is_some() || pkg.directory.is_some() || pkg.vcs.is_some() {
+        if source_count != 1 {
+            fail pylock_fail("Package '${pkg.name}' has conflicting sources")
+        }
+    } else if !has_index_sources {
+        fail pylock_fail("Package '${pkg.name}' does not specify an installable source")
+    }
+    pkg
+}
+
+/// Parse a PEP 751 `pylock.toml` document.
+pub fn parse_pylock_toml(text: str) -> PylockFile fails { PylockError } {
+    let parsed = try toml.parse(text)
+    let doc = match parsed {
+        .Ok(v) => v
+        .Err(e) => fail pylock_fail("Invalid TOML in pylock file: ${e.msg}")
+    }
+
+    let lock = PylockFile {}
+    let .Some(ver) = doc.get_str("lock-version") else {
+        fail pylock_fail("Missing required value in 'lock-version'")
+    }
+    lock.lock_version = ver.trim()
+    if lock.lock_version.is_empty() {
+        fail pylock_fail("Missing required value in 'lock-version'")
+    }
+
+    let .Some(created) = doc.get_str("created-by") else {
+        fail pylock_fail("Missing required value in 'created-by'")
+    }
+    lock.created_by = created.trim()
+    if lock.created_by.is_empty() {
+        fail pylock_fail("Missing required value in 'created-by'")
+    }
+
+    if doc.get_str("requires-python") is .Some(rp) {
+        lock.requires_python = rp.trim()
+    }
+    lock.environments = toml_str_array(doc, "environments")
+    lock.extras = toml_str_array(doc, "extras")
+    lock.dependency_groups = toml_str_array(doc, "dependency-groups")
+    lock.default_groups = toml_str_array(doc, "default-groups")
+
+    let .Some(pkgs) = doc.get_array("packages") else {
+        fail pylock_fail("Missing required value in 'packages'")
+    }
+    for item in pkgs {
+        if item is toml.Value.Table { .. } {
+            lock.packages.push(parse_package(item)?)
+        } else {
+            fail pylock_fail("packages entries must be tables")
+        }
+    }
+    lock
+}
+
+priv fn parse_lock_version_parts(ver: str) -> Option<(u64, u64)> {
+    let parts = ver.trim().split(".")
+    if parts.len() == 0 || parts[0].is_empty() {
+        return .None
+    }
+    let major = (try std.num.parse_u64(parts[0])).ok()
+    let .Some(maj) = major else { return .None }
+    let minor: u64 = 0
+    if parts.len() >= 2 {
+        if (try std.num.parse_u64(parts[1])).ok() is .Some(n) {
+            minor = n
+        } else {
+            return .None
+        }
+    }
+    .Some((maj, minor))
+}
+
+/// Validate `lock-version`. Supports `1.0` / `1.x`; rejects other major versions.
+pub fn validate_pylock_version(lock_version: str) -> str fails { PylockError } {
+    let .Some((maj, minor)) = parse_lock_version_parts(lock_version) else {
+        fail pylock_fail("pylock version $lock_version is not supported")
+    }
+    if maj != 1 {
+        fail pylock_fail("pylock version $lock_version is not supported")
+    }
+    if minor != 0 {
+        return "pylock minor version $lock_version is not supported"
+    }
+    ""
+}
+
+priv fn python_satisfies(requires_python: str, env: PythonEnv) -> bool {
+    if requires_python.trim().is_empty() {
+        return true
+    }
+    let spec_res = try parse_specifier_set(requires_python)
+    let .Ok(specs) = spec_res else { return false }
+    let ver_str = if !env.marker_env.python_full_version.is_empty() {
+        env.marker_env.python_full_version.clone()
+    } else {
+        env.version.clone()
+    }
+    let ver_res = try parse_version(ver_str)
+    let .Ok(ver) = ver_res else { return false }
+    specs.contains(ver, true)
+}
+
+priv fn name_in_set(name: str, items: [str]) -> bool {
+    let want = normalize_name(name)
+    for item in items {
+        if normalize_name(item) == want {
+            return true
+        }
+    }
+    false
+}
+
+priv fn marker_var_is_set(val: MarkerValue) -> bool {
+    match val {
+        .Var(name) => name == "extras" || name == "dependency_groups"
+        .Lit(_) => false
+    }
+}
+
+/// Evaluate a lock-file marker, including PEP 751 `extras` / `dependency_groups` sets.
+pub fn eval_pylock_marker(expr: MarkerExpr, env: MarkerEnv, extras: [str], groups: [str]) -> bool {
+    match expr {
+        .Cmp { left, op, right } => {
+            if marker_var_is_set(right) || marker_var_is_set(left) {
+                let set_on_right = marker_var_is_set(right)
+                let needle = match (if set_on_right { left } else { right }) {
+                    .Lit(s) => s
+                    .Var(v) => v
+                }
+                let set_name = match (if set_on_right { right } else { left }) {
+                    .Var(v) => v
+                    .Lit(_) => ""
+                }
+                let present = if set_name == "dependency_groups" {
+                    name_in_set(needle, groups)
+                } else {
+                    name_in_set(needle, extras)
+                }
+                if op is .In {
+                    return if set_on_right { present } else { false }
+                }
+                if op is .NotIn {
+                    return if set_on_right { !present } else { true }
+                }
+                return false
+            }
+            eval_marker(expr, env, "")
+        }
+        .And { left, right } => {
+            eval_pylock_marker(left.view(), env, extras, groups) && eval_pylock_marker(right.view(), env, extras, groups)
+        }
+        .Or { left, right } => {
+            eval_pylock_marker(left.view(), env, extras, groups) || eval_pylock_marker(right.view(), env, extras, groups)
+        }
+    }
+}
+
+priv fn environments_match(lock: PylockFile, env: PythonEnv) -> bool fails { PylockError } {
+    if lock.environments.len() == 0 {
+        return true
+    }
+    for marker_str in lock.environments {
+        let parsed = try parse_marker(marker_str)
+        match parsed {
+            .Ok(m) => {
+                if eval_marker(m, env.marker_env, "") {
+                    return true
+                }
+            }
+            .Err(_) => fail pylock_fail("Invalid environment marker '$marker_str' in pylock.toml")
+        }
+    }
+    false
+}
+
+priv fn format_allows_wheel(pkg_name: str, opts: PylockSelectOpts) -> bool {
+    let dummy = DistCandidate {
+        name: pkg_name.clone()
+        filename: ""
+        url: ""
+        version: Version {}
+        version_str: ""
+        is_wheel: true
+        wheel_info: .None
+        requires_python: .None
+        hashes: []
+    }
+    candidate_is_allowed_format(dummy, ResolveOptions {
+        no_binary: opts.no_binary.clone()
+        only_binary: opts.only_binary.clone()
+    })
+}
+
+priv fn format_allows_sdist(pkg_name: str, opts: PylockSelectOpts) -> bool {
+    let dummy = DistCandidate {
+        name: pkg_name.clone()
+        filename: ""
+        url: ""
+        version: Version {}
+        version_str: ""
+        is_wheel: false
+        wheel_info: .None
+        requires_python: .None
+        hashes: []
+    }
+    candidate_is_allowed_format(dummy, ResolveOptions {
+        no_binary: opts.no_binary.clone()
+        only_binary: opts.only_binary.clone()
+    })
+}
+
+/// Pick the best compatible wheel for `env` using PEP 425 tag priority.
+pub fn select_pylock_wheel(wheels: [PylockArtifact], env: PythonEnv) -> Option<PylockArtifact> needs { std.sys.Fs } {
+    let tagged_env = ensure_env_with_full_tags(env)
+    let best: Option<PylockArtifact> = .None
+    let best_rank: Option<u64> = .None
+    for art in wheels {
+        let fname = artifact_filename(art)
+        let .Some(wf) = parse_wheel_filename(fname) else { continue }
+        if wheel_rank_in_map(wf, tagged_env.tag_ranks) is .Some(rank) {
+            match best_rank {
+                .None => {
+                    best_rank = .Some(rank)
+                    best = .Some(art.clone())
+                }
+                .Some(prev) => {
+                    if rank < prev {
+                        best_rank = .Some(rank)
+                        best = .Some(art.clone())
+                    }
+                }
+            }
+        }
+    }
+    best
+}
+
+priv fn lock_dir_of(lock_path: str) -> str {
+    if (try std.path.parent(lock_path)).ok() is .Some(parent) {
+        if parent.is_empty() {
+            return "."
+        }
+        return parent
+    }
+    "."
+}
+
+priv fn is_abs_path(path: str) -> bool {
+    path.starts_with("/") || path.starts_with("\\") || (path.len() >= 2 && path.byte(1) == ':')
+}
+
+priv fn resolve_lock_path(lock_path: str, raw: str) -> str {
+    if raw.starts_with("file://") {
+        return strip_file_url_local(raw)
+    }
+    if is_abs_path(raw) {
+        return raw.clone()
+    }
+    std.path.normalize(std.path.join(lock_dir_of(lock_path), raw))
+}
+
+priv fn strip_file_url_local(url: str) -> str {
+    let clean = strip_url_fragment(url)
+    if clean.starts_with("file://localhost/") {
+        let tail: view str = clean[16..clean.len()]
+        return url_percent_decode(tail.to_owned())
+    }
+    if clean.starts_with("file://") {
+        let tail: view str = clean[7..clean.len()]
+        return url_percent_decode(tail.to_owned())
+    }
+    clean
+}
+
+priv fn artifact_local_path(lock_path: str, art: PylockArtifact) -> Option<str> {
+    if !art.path.is_empty() {
+        return .Some(resolve_lock_path(lock_path, art.path))
+    }
+    if art.url.starts_with("file://") {
+        return .Some(strip_file_url_local(art.url))
+    }
+    .None
+}
+
+priv fn artifact_url(lock_path: str, art: PylockArtifact) -> str {
+    if !art.url.is_empty() {
+        return art.url.clone()
+    }
+    if artifact_local_path(lock_path, art) is .Some(let_path) {
+        let abs_p = std.path.normalize(let_path)
+        if abs_p.starts_with("file://") {
+            return abs_p
+        }
+        return "file://$abs_p"
+    }
+    ""
+}
+
+priv fn join_subdir(base: str, sub: str) -> str {
+    if sub.is_empty() {
+        return base.clone()
+    }
+    std.path.join(base, sub)
+}
+
+priv fn parse_pkg_version(pkg: PylockPackage, filename: str) -> (Version, str) {
+    if !pkg.version.is_empty() {
+        if (try parse_version(pkg.version)).ok() is .Some(v) {
+            return (v, pkg.version.clone())
+        }
+        return (Version {}, pkg.version.clone())
+    }
+    if parse_wheel_filename(filename) is .Some(wf) {
+        return (wf.version, wf.version_str)
+    }
+    if parse_sdist_filename(filename) is .Some(sf) {
+        return (sf.version, sf.version_str)
+    }
+    (Version {}, "")
+}
+
+priv fn make_direct_url_for(url: str, editable: bool) -> DirectUrl {
+    DirectUrl {
+        url: url.clone()
+        editable
+    }
+}
+
+/// Select installable packages from a parsed lock file for `env`.
+pub fn select_pylock_packages(
+    lock: PylockFile,
+    lock_path: str,
+    env: PythonEnv,
+    opts: PylockSelectOpts
+) -> Vec<ResolvedPackage> needs { std.sys.Fs } fails { PylockError } {
+    let _ = validate_pylock_version(lock.lock_version)?
+
+    if !opts.ignore_requires_python && !lock.requires_python.is_empty() {
+        if !python_satisfies(lock.requires_python, env) {
+            let py = if !env.marker_env.python_full_version.is_empty() {
+                env.marker_env.python_full_version.clone()
+            } else {
+                env.version.clone()
+            }
+            fail pylock_fail("python_full_version '$py' in provided environment does not satisfy the Python version requirement '${lock.requires_python}'")
+        }
+    }
+
+    if !environments_match(lock, env)? {
+        fail pylock_fail("the current environment does not match any marker in pylock.toml environments")
+    }
+
+    let groups: Vec<str> = []
+    for g in lock.default_groups {
+        groups.push(g.clone())
+    }
+    for g in opts.dependency_groups {
+        if !name_in_set(g, groups.view_of()) {
+            groups.push(g.clone())
+        }
+    }
+
+    let selected: Vec<ResolvedPackage> = []
+    let seen: Map<str, str> = Map.new()
+
+    for pkg in lock.packages {
+        if !pkg.marker.is_empty() {
+            let parsed = try parse_marker(pkg.marker)
+            match parsed {
+                .Ok(m) => {
+                    if !eval_pylock_marker(m, env.marker_env, opts.extras.view_of(), groups.view_of()) {
+                        continue
+                    }
+                }
+                .Err(_) => fail pylock_fail("Invalid marker '${pkg.marker}' for package '${pkg.name}'")
+            }
+        }
+
+        if !opts.ignore_requires_python && !pkg.requires_python.is_empty() {
+            if !python_satisfies(pkg.requires_python, env) {
+                fail pylock_fail("Package '${pkg.name}' requires Python ${pkg.requires_python}")
+            }
+        }
+
+        let norm = normalize_name(pkg.name)
+        if seen.contains(norm) {
+            fail pylock_fail("Ambiguous lock file: multiple matching entries for '${pkg.name}'")
+        }
+        seen.insert(norm.clone(), pkg.version.clone())
+
+        let resolved = ResolvedPackage {
+            name: pkg.name.clone()
+            normalized_name: norm
+            version: Version {}
+            version_str: pkg.version.clone()
+            requested: true
+        }
+
+        if pkg.vcs is .Some(_) {
+            fail pylock_fail("VCS installs from pylock.toml are not supported yet for '${pkg.name}'")
+        }
+
+        if pkg.directory is .Some(dir) {
+            let root = resolve_lock_path(lock_path, dir.path)
+            let src = join_subdir(root, dir.subdirectory)
+            let src_low = to_ascii_lower(src)
+            let src_is_archive = src_low.ends_with(".whl")
+                || src_low.ends_with(".tar.gz")
+                || src_low.ends_with(".tgz")
+                || src_low.ends_with(".zip")
+                || src_low.ends_with(".tar.bz2")
+                || src_low.ends_with(".tar.xz")
+            if src_is_archive {
+                let fname = pylock_basename(src)
+                let (ver, ver_str) = parse_pkg_version(pkg, fname)
+                resolved.version = ver
+                if resolved.version_str.is_empty() { resolved.version_str = ver_str }
+                resolved.local_path = .Some(src.clone())
+                let url = "file://${std.path.normalize(src)}"
+                resolved.direct_url = .Some(make_direct_url_for(url, false))
+                resolved.candidate = .Some(DistCandidate {
+                    name: pkg.name.clone()
+                    filename: fname.clone()
+                    url
+                    version: resolved.version.clone()
+                    version_str: resolved.version_str.clone()
+                    is_wheel: src_low.ends_with(".whl")
+                    wheel_info: parse_wheel_filename(fname)
+                    requires_python: .None
+                    hashes: []
+                    local_path: .Some(src)
+                })
+                selected.push(resolved)
+                continue
+            }
+            if dir.editable {
+                resolved.editable_path = .Some(src.clone())
+            } else {
+                resolved.local_path = .Some(src.clone())
+            }
+            let url = if src.starts_with("file://") { src.clone() } else { "file://${std.path.normalize(src)}" }
+            resolved.direct_url = .Some(make_direct_url_for(url, dir.editable))
+            selected.push(resolved)
+            continue
+        }
+
+        if pkg.archive is .Some(archive) {
+            let fname = artifact_filename(archive)
+            let (ver, ver_str) = parse_pkg_version(pkg, fname)
+            resolved.version = ver
+            if resolved.version_str.is_empty() { resolved.version_str = ver_str }
+            if artifact_local_path(lock_path, archive) is .Some(lp) {
+                resolved.local_path = .Some(join_subdir(lp, archive.subdirectory))
+            }
+            let url = artifact_url(lock_path, archive)
+            resolved.direct_url = .Some(make_direct_url_for(url, false))
+            resolved.candidate = .Some(DistCandidate {
+                name: pkg.name.clone()
+                filename: fname
+                url
+                version: resolved.version.clone()
+                version_str: resolved.version_str.clone()
+                is_wheel: fname.ends_with(".whl")
+                wheel_info: parse_wheel_filename(fname)
+                requires_python: .None
+                hashes: archive.hashes.clone()
+                local_path: resolved.local_path.clone()
+            })
+            selected.push(resolved)
+            continue
+        }
+
+        let chosen_wheel: Option<PylockArtifact> = .None
+        if format_allows_wheel(pkg.name, opts) && pkg.wheels.len() > 0 {
+            chosen_wheel = select_pylock_wheel(pkg.wheels.view_of(), env)
+        }
+
+        if chosen_wheel is .Some(wheel) {
+            let fname = artifact_filename(wheel)
+            let (ver, ver_str) = parse_pkg_version(pkg, fname)
+            resolved.version = ver
+            if resolved.version_str.is_empty() { resolved.version_str = ver_str }
+            let local = artifact_local_path(lock_path, wheel)
+            let url = artifact_url(lock_path, wheel)
+            if local is .Some(lp) {
+                resolved.local_path = .Some(lp.clone())
+                resolved.direct_url = .Some(make_direct_url_for(url, false))
+            } else if url.starts_with("file://") {
+                resolved.direct_url = .Some(make_direct_url_for(url, false))
+            }
+            resolved.candidate = .Some(DistCandidate {
+                name: pkg.name.clone()
+                filename: fname.clone()
+                url
+                version: resolved.version.clone()
+                version_str: resolved.version_str.clone()
+                is_wheel: true
+                wheel_info: parse_wheel_filename(fname)
+                requires_python: .None
+                hashes: wheel.hashes.clone()
+                local_path: local
+            })
+            selected.push(resolved)
+            continue
+        }
+
+        if pkg.sdist is .Some(sdist) && format_allows_sdist(pkg.name, opts) {
+            let fname = artifact_filename(sdist)
+            let (ver, ver_str) = parse_pkg_version(pkg, fname)
+            resolved.version = ver
+            if resolved.version_str.is_empty() { resolved.version_str = ver_str }
+            let local = artifact_local_path(lock_path, sdist)
+            let url = artifact_url(lock_path, sdist)
+            if local is .Some(lp) {
+                resolved.local_path = .Some(lp.clone())
+                resolved.direct_url = .Some(make_direct_url_for(url, false))
+            }
+            resolved.candidate = .Some(DistCandidate {
+                name: pkg.name.clone()
+                filename: fname
+                url
+                version: resolved.version.clone()
+                version_str: resolved.version_str.clone()
+                is_wheel: false
+                wheel_info: .None
+                requires_python: .None
+                hashes: sdist.hashes.clone()
+                local_path: local
+            })
+            selected.push(resolved)
+            continue
+        }
+
+        fail pylock_fail("No compatible locked artifact found for '${pkg.name}'")
+    }
+
+    selected
+}
+
+/// Verify every declared hash (and optional size) of a local artifact.
+pub fn verify_pylock_artifact_file(path: str, hashes: [(str, str)], size: Option<u64>, pkg_name: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let data = std.sys.Fs.read(path)?
+    if size is .Some(want) {
+        if data.len() != want {
+            write_err_str("ERROR: Locked file size mismatch for '$pkg_name': expected $want bytes, got ${data.len()}")
+            return false
+        }
+    }
+    if hashes.len() == 0 {
+        write_err_str("ERROR: Hashes are required for locked artifact '$pkg_name'.")
+        return false
+    }
+    for h in hashes {
+        let alg = to_ascii_lower(h.0)
+        let expected = to_ascii_lower(h.1)
+        if hash_hex(alg, data.view_of()) is .Some(actual) {
+            if actual != expected {
+                write_err_str("ERROR: THESE PACKAGES DO NOT MATCH THE HASHES FROM THE REQUIREMENTS FILE. If you have updated the package versions, please update the hashes. Otherwise, examine the package contents carefully; someone may have tampered with them.\n    $pkg_name:\n        Expected $alg $expected\n             Got        $actual")
+                return false
+            }
+        } else {
+            write_err_str("ERROR: Unsupported hash algorithm '$alg' for locked artifact '$pkg_name'")
+            return false
+        }
+    }
+    true
+}
+
+/// Read and parse a lock file from disk.
+pub fn load_pylock_file(path: str) -> PylockFile needs { std.sys.Fs } fails { PylockError } {
+    let loaded: Option<str> = try {
+        Option.Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+        std.Malformed { .. } => Option.None
+    }
+    let .Some(text) = loaded else {
+        fail pylock_fail("Could not open pylock file '$path'")
+    }
+    parse_pylock_toml(text)?
+}

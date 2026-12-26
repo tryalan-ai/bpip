@@ -930,3 +930,74 @@ test "pep425 build_tag_rank_map and wheel_rank_in_map priority ranking" {
     }
     assert wheel_rank_in_map(w_win, rank_map) is .None
 }
+
+// ============================================================================
+// 7. PEP 751 pylock.toml parser
+// ============================================================================
+
+test "pylock filename detection and extras suffix" {
+    assert is_pylock_filename("pylock.toml")
+    assert is_pylock_filename("pylock.prod.toml")
+    assert is_pylock_filename("/tmp/pylock.toml[cli]")
+    assert !is_pylock_filename("lock.toml")
+    assert !is_pylock_filename("pylock.prod.dev.toml")
+    let (path, extras) = split_pylock_extras("pylock.toml[cli, docs]")
+    assert path == "pylock.toml"
+    assert extras.len() == 2
+    assert extras[0] == "cli"
+    assert extras[1] == "docs"
+}
+
+test "pylock parser reads lock metadata, wheels, inline hashes and markers" {
+    let text = """
+lock-version = "1.0"
+created-by = "bpip"
+requires-python = ">=3.8"
+environments = ["sys_platform == 'linux'"]
+extras = ["cli"]
+dependency-groups = ["dev"]
+default-groups = ["default"]
+
+[[packages]]
+name = "demo"
+version = "1.0"
+marker = "sys_platform == 'linux'"
+
+[[packages.wheels]]
+name = "demo-1.0-py3-none-any.whl"
+path = "demo-1.0-py3-none-any.whl"
+hashes = { sha256 = "abc123" }
+"""
+    let lock = parse_pylock_toml(text)?
+    assert lock.lock_version == "1.0"
+    assert lock.created_by == "bpip"
+    assert lock.requires_python == ">=3.8"
+    assert lock.environments.len() == 1
+    assert lock.packages.len() == 1
+    assert lock.packages[0].name == "demo"
+    assert lock.packages[0].wheels.len() == 1
+    assert lock.packages[0].wheels[0].hashes.len() == 1
+    assert lock.packages[0].wheels[0].hashes[0].0 == "sha256"
+    assert lock.packages[0].marker == "sys_platform == 'linux'"
+}
+
+test "pylock lock-version accepts 1.x and rejects other majors" {
+    assert validate_pylock_version("1.0")? == ""
+    assert validate_pylock_version("1.1")? == "pylock minor version 1.1 is not supported"
+    assert (try validate_pylock_version("2.0")).is_err()
+}
+
+test "pylock markers honor extras and dependency groups" {
+    let mac = macos_arm64_env()
+    let extras_marker = parse_marker("'cli' in extras")?
+    let no_extras: Vec<str> = []
+    let cli_extras: Vec<str> = ["cli"]
+    let no_groups: Vec<str> = []
+    assert !eval_pylock_marker(extras_marker, mac, no_extras.view_of(), no_groups.view_of())
+    assert eval_pylock_marker(extras_marker, mac, cli_extras.view_of(), no_groups.view_of())
+
+    let group_marker = parse_marker("'dev' in dependency_groups")?
+    let dev_groups: Vec<str> = ["dev"]
+    assert !eval_pylock_marker(group_marker, mac, no_extras.view_of(), no_groups.view_of())
+    assert eval_pylock_marker(group_marker, mac, no_extras.view_of(), dev_groups.view_of())
+}

@@ -302,3 +302,238 @@ test "cached bytecode pre-compiles once and clones pyc files with intact cache" 
         std.r#test.TempDir.close(move tmp)?
     }
 }
+
+priv fn write_named_wheel(dir: str, filename: str, dist: str, version: str, module_text: str) -> str needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let archive = zip.Archive.new()
+    put_file(mut archive, "$dist.py", module_text)
+    put_file(mut archive, "$dist-$version.dist-info/METADATA", "Metadata-Version: 2.1\nName: $dist\nVersion: $version\n")
+    put_file(mut archive, "$dist-$version.dist-info/WHEEL", "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
+    let path = std.path.join(dir, filename)
+    assert (try std.sys.Fs.write(path, archive.to_bytes())).is_ok()
+    path
+}
+
+priv fn sha256_file(path: str) -> str needs { std.sys.Fs } {
+    let data = (try std.sys.Fs.read(path)).ok() ?? []
+    sha256_hex(data.view_of())
+}
+
+priv fn write_lock(path: str, body: str) needs { std.sys.Fs } {
+    assert (try std.sys.Fs.write(path, std.bytes.of_str(body))).is_ok()
+}
+
+priv fn pylock_test_env() -> PythonEnv needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    detect_python_env_opts(.None, true)?
+}
+
+test "pylock round-trip installs a local wheel after sha256 verification" {
+    provide { std.sys.Host, std.tasks.PoolTasks, CurlNative, FastHttp.Libcurl, NativeClone, FastClone.Native } {
+        let env = pylock_test_env()?
+        let tmp = std.r#test.TempDir.with_prefix("bpip-pylock-rt")?
+        let root = tmp.path()
+        let wheel = write_named_wheel(root, "lockpkg-1.0-py3-none-any.whl", "lockpkg", "1.0", "VALUE = 7\n")
+        let digest = sha256_file(wheel)
+        let lock_path = std.path.join(root, "pylock.toml")
+        write_lock(lock_path, """
+lock-version = "1.0"
+created-by = "bpip"
+
+[[packages]]
+name = "lockpkg"
+version = "1.0"
+
+[[packages.wheels]]
+name = "lockpkg-1.0-py3-none-any.whl"
+path = "lockpkg-1.0-py3-none-any.whl"
+hashes = { sha256 = "$digest" }
+""")
+        let target = std.path.join(root, "site")
+        let args: Vec<str> = ["--lock", lock_path, "--target", target.clone(), "--no-compile", "--no-warn-script-location"]
+        let rc = (try cmd_install(args.view_of(), GlobalOpts { quiet: 1, no_cache_dir: true }, env)).ok() ?? 1u8
+        assert rc == 0
+        assert text_at(target, "lockpkg.py") == "VALUE = 7\n"
+        std.r#test.TempDir.close(move tmp)?
+    }
+}
+
+test "pylock -r pylock.toml installs the same local wheel" {
+    provide { std.sys.Host, std.tasks.PoolTasks, CurlNative, FastHttp.Libcurl, NativeClone, FastClone.Native } {
+        let env = pylock_test_env()?
+        let tmp = std.r#test.TempDir.with_prefix("bpip-pylock-r")?
+        let root = tmp.path()
+        let wheel = write_named_wheel(root, "rpkg-1.0-py3-none-any.whl", "rpkg", "1.0", "OK = 1\n")
+        let digest = sha256_file(wheel)
+        let lock_path = std.path.join(root, "pylock.toml")
+        write_lock(lock_path, """
+lock-version = "1.0"
+created-by = "pip"
+
+[[packages]]
+name = "rpkg"
+version = "1.0"
+
+[[packages.wheels]]
+name = "rpkg-1.0-py3-none-any.whl"
+url = "file://$wheel"
+hashes = { sha256 = "$digest" }
+""")
+        let target = std.path.join(root, "site")
+        let args: Vec<str> = ["-r", lock_path, "--target", target.clone(), "--no-compile"]
+        assert ((try cmd_install(args.view_of(), GlobalOpts { quiet: 1, no_cache_dir: true }, env)).ok() ?? 1u8) == 0
+        assert text_at(target, "rpkg.py") == "OK = 1\n"
+        std.r#test.TempDir.close(move tmp)?
+    }
+}
+
+test "pylock marker filtering skips non-matching packages" {
+    provide { std.sys.Host } {
+        let env = pylock_test_env()?
+        let lock = parse_pylock_toml("""
+lock-version = "1.0"
+created-by = "bpip"
+
+[[packages]]
+name = "linuxonly"
+version = "1.0"
+marker = "sys_platform == 'linux'"
+
+[[packages.wheels]]
+name = "linuxonly-1.0-py3-none-any.whl"
+path = "linuxonly-1.0-py3-none-any.whl"
+hashes = { sha256 = "00" }
+
+[[packages]]
+name = "neverpy"
+version = "1.0"
+marker = "python_version == '1.0'"
+
+[[packages.wheels]]
+name = "neverpy-1.0-py3-none-any.whl"
+path = "neverpy-1.0-py3-none-any.whl"
+hashes = { sha256 = "00" }
+
+[[packages]]
+name = "needcli"
+version = "1.0"
+marker = "'cli' in extras"
+
+[[packages.wheels]]
+name = "needcli-1.0-py3-none-any.whl"
+path = "needcli-1.0-py3-none-any.whl"
+hashes = { sha256 = "00" }
+""")?
+        let none = PylockSelectOpts {}
+        let selected = select_pylock_packages(lock, "pylock.toml", env, none)?
+        let linux_ok = env.marker_env.sys_platform == "linux"
+        if linux_ok {
+            assert selected.len() == 1
+            assert selected[0].normalized_name == "linuxonly"
+        } else {
+            assert selected.len() == 0
+        }
+        let with_extra = PylockSelectOpts { extras: ["cli"] }
+        let selected_extra = select_pylock_packages(lock, "pylock.toml", env, with_extra)?
+        if linux_ok {
+            assert selected_extra.len() == 2
+        } else {
+            assert selected_extra.len() == 1
+            assert selected_extra[0].normalized_name == "needcli"
+        }
+    }
+}
+
+test "pylock wheel tag selection prefers the best compatible wheel" {
+    provide { std.sys.Host } {
+        let env = pylock_test_env()?
+        let wheels: Vec<PylockArtifact> = [
+            PylockArtifact { name: "tagpkg-1.0-py3-none-any.whl", path: "pure.whl", hashes: [("sha256", "aa")] },
+            PylockArtifact { name: "tagpkg-1.0-cp312-cp312-manylinux_2_17_x86_64.whl", path: "native.whl", hashes: [("sha256", "bb")] },
+            PylockArtifact { name: "tagpkg-1.0-cp37-cp37m-win_amd64.whl", path: "win.whl", hashes: [("sha256", "cc")] }
+        ]
+        let .Some(best) = select_pylock_wheel(wheels.view_of(), env) else { assert false; return }
+        assert best.name != "tagpkg-1.0-cp37-cp37m-win_amd64.whl"
+        if env.marker_env.sys_platform == "linux" && env.marker_env.platform_machine == "x86_64" {
+            assert best.name == "tagpkg-1.0-cp312-cp312-manylinux_2_17_x86_64.whl" || best.name == "tagpkg-1.0-py3-none-any.whl"
+        } else {
+            assert best.name == "tagpkg-1.0-py3-none-any.whl"
+        }
+    }
+}
+
+test "pylock hash mismatch rejects the install and leaves the target empty" {
+    provide { std.sys.Host, std.tasks.PoolTasks, CurlNative, FastHttp.Libcurl, NativeClone, FastClone.Native } {
+        let env = pylock_test_env()?
+        let tmp = std.r#test.TempDir.with_prefix("bpip-pylock-hash")?
+        let root = tmp.path()
+        let _ = write_named_wheel(root, "badhash-1.0-py3-none-any.whl", "badhash", "1.0", "NOPE = 1\n")
+        let lock_path = std.path.join(root, "pylock.toml")
+        write_lock(lock_path, """
+lock-version = "1.0"
+created-by = "bpip"
+
+[[packages]]
+name = "badhash"
+version = "1.0"
+
+[[packages.wheels]]
+name = "badhash-1.0-py3-none-any.whl"
+path = "badhash-1.0-py3-none-any.whl"
+hashes = { sha256 = "0000000000000000000000000000000000000000000000000000000000000000" }
+""")
+        let target = std.path.join(root, "site")
+        let args: Vec<str> = ["--lock", lock_path, "--target", target.clone(), "--no-compile"]
+        assert ((try cmd_install(args.view_of(), GlobalOpts { quiet: 1, no_cache_dir: true }, env)).ok() ?? 1u8) != 0
+        assert text_at(target, "badhash.py") == "<missing>"
+        std.r#test.TempDir.close(move tmp)?
+    }
+}
+
+test "pylock unsupported lock-version is rejected" {
+    provide { std.sys.Host, std.tasks.PoolTasks, CurlNative, FastHttp.Libcurl, NativeClone, FastClone.Native } {
+        let env = pylock_test_env()?
+        let tmp = std.r#test.TempDir.with_prefix("bpip-pylock-ver")?
+        let lock_path = std.path.join(tmp.path(), "pylock.toml")
+        write_lock(lock_path, """
+lock-version = "2.0"
+created-by = "bpip"
+
+[[packages]]
+name = "demo"
+version = "1.0"
+
+[[packages.wheels]]
+name = "demo-1.0-py3-none-any.whl"
+path = "demo-1.0-py3-none-any.whl"
+hashes = { sha256 = "00" }
+""")
+        let args: Vec<str> = ["--lock", lock_path, "--target", std.path.join(tmp.path(), "site"), "--dry-run"]
+        assert ((try cmd_install(args.view_of(), GlobalOpts { quiet: 1, no_cache_dir: true }, env)).ok() ?? 1u8) != 0
+        std.r#test.TempDir.close(move tmp)?
+    }
+}
+
+test "pylock requires-python mismatch is rejected" {
+    provide { std.sys.Host, std.tasks.PoolTasks, CurlNative, FastHttp.Libcurl, NativeClone, FastClone.Native } {
+        let env = pylock_test_env()?
+        let tmp = std.r#test.TempDir.with_prefix("bpip-pylock-py")?
+        let lock_path = std.path.join(tmp.path(), "pylock.toml")
+        write_lock(lock_path, """
+lock-version = "1.0"
+created-by = "bpip"
+requires-python = ">=3.99"
+
+[[packages]]
+name = "demo"
+version = "1.0"
+
+[[packages.wheels]]
+name = "demo-1.0-py3-none-any.whl"
+path = "demo-1.0-py3-none-any.whl"
+hashes = { sha256 = "00" }
+""")
+        let args: Vec<str> = ["-r", lock_path, "--target", std.path.join(tmp.path(), "site"), "--dry-run"]
+        assert ((try cmd_install(args.view_of(), GlobalOpts { quiet: 1, no_cache_dir: true }, env)).ok() ?? 1u8) != 0
+        std.r#test.TempDir.close(move tmp)?
+    }
+}

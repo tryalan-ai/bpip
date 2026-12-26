@@ -16,7 +16,7 @@
   - **PEP 508**: Requirement specifiers, extras, direct URLs, and full boolean environment marker evaluation.
   - **PEP 425 / PEP 427 / PEP 376**: Wheel tag ranking, pure-Blood ZIP wheel extraction, `.data/` scheme mapping, `#!python` shebang rewriting, `console_scripts`/`gui_scripts` launcher generation, and SHA-256 `RECORD`/`INSTALLER`/`REQUESTED` writing.
   - **PEP 517 / PEP 660**: Source distribution (`.tar.gz`/`.zip`/local dir) & editable wheel building via `pyproject.toml`.
-  - **PEP 592 / PEP 610 / PEP 658 / PEP 668 / PEP 751**: Yanked release filtering, `direct_url.json`, fast `.metadata` fetching without full wheel download, externally-managed environment checks, and `pylock.toml` lockfile generation.
+  - **PEP 592 / PEP 610 / PEP 658 / PEP 668 / PEP 751**: Yanked release filtering, `direct_url.json`, fast `.metadata` fetching without full wheel download, externally-managed environment checks, and `pylock.toml` lockfile generation plus installation (`pip install -r pylock.toml`).
 - **Byte-for-byte parity**: Verified with `diff -u` against `pip 26.1.2` for `list` (`columns`, `freeze`, `json`), `freeze`, `check`, `show`, `hash`, and `uninstall`.
 
 ## Quick Start
@@ -49,6 +49,7 @@ Use `bpip` anywhere you use `pip`:
 ./bpip show requests
 ./bpip check
 ./bpip lock -o pylock.toml requests
+./bpip install -r pylock.toml
 ./bpip uninstall -y requests
 ```
 
@@ -118,6 +119,7 @@ Reproduce locally:
 ├── resolver.blood           # Backtracking dependency resolver
 ├── wheel.blood              # Pure-Blood wheel installer, parallel unpack & APFS clonefile cache
 ├── sdist.blood              # PEP 517 / 660 sdist extraction & wheel builder
+├── pylock.blood             # PEP 751 pylock.toml parser, marker selection & artifact hashing
 ├── commands_install.blood   # install, download, wheel
 ├── commands_uninstall.blood # uninstall
 ├── commands_inspect.blood   # list, freeze, show, check, inspect, debug, index
