@@ -859,7 +859,7 @@ priv fn scan_find_links_entry(
     opts: HttpOptions,
     mut out: Vec<DistCandidate>,
     mut seen: Set<str>,
-) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, FastHttp, std.tasks.Tasks } {
+) needs { std.sys.Fs, std.sys.Clock, FastHttp } {
     let trimmed = fl.trim()
     if trimmed.is_empty() {
         return
@@ -941,7 +941,7 @@ priv fn scan_find_links_entry(
 /// Fetch all distribution candidates for `norm_name` across `index_url`, `extra_index_urls`
 /// (unless `cfg.no_index`), and `find_links` (local directories, local files, and HTML URLs).
 pub fn fetch_package_candidates(norm_name: str, cfg: IndexConfig) -> Vec<DistCandidate>
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, FastHttp, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Clock, FastHttp }
     fails { HttpError }
 {
     let target_norm = normalize_name(norm_name)
@@ -1103,15 +1103,15 @@ priv fn read_env_index_cache(cache_dir: str, key: str, target_norm: str) -> Opti
 
         let rank_opt: Option<u64> = if is_wheel && p7 < c7_end {
             let rk: u64 = 0
-            let ok_rk = true
-            for k in p7..c7_end {
+            let ok_rk = for k in p7..c7_end {
                 let b = text.byte(k)
                 if b >= '0' && b <= '9' {
                     rk = rk * 10 + (b - '0').to_u64()
                 } else {
-                    ok_rk = false
-                    break
+                    break false
                 }
+            } else {
+                true
             }
             if ok_rk { .Some(rk) } else { .None }
         } else {
@@ -1202,7 +1202,7 @@ priv fn write_env_index_cache(cache_dir: str, key: str, cands: [DistCandidate]) 
     }
     sort_candidates_best_first(mut sorted)
     let dir = std.path.join(cache_dir, "simple-env-v3")
-    let _ = try std.sys.Fs.make_dir_all(dir)
+    std.sys.Fs.make_dir_all(dir) ?? ()
     let path = std.path.join(dir, "$key.tsv")
     let out = std.bytes.Bytes.with_capacity(sorted.len() * 148)
     for c in sorted {
@@ -1231,7 +1231,7 @@ priv fn write_env_index_cache(cache_dir: str, key: str, cands: [DistCandidate]) 
         out.push_str(c.cached_build_tag)
         out.push_byte('\n')
     }
-    let _ = try write_cache_file(path, out.view_of())
+    write_cache_file(path, out.view_of()) ?? ()
 }
 
 /// O(1)-amortized top-match reader over pre-sorted `simple-env-v3/<key>.tsv`:
@@ -1265,12 +1265,12 @@ pub fn try_read_best_env_candidate(
         is_wheel: false, wheel_info: .None, requires_python: .None, hashes: []
     }, opts)
 
-    let has_exact_pin = false
-    for sp in spec.specs {
+    let has_exact_pin = for sp in spec.specs {
         if (sp.op is .Equal && !sp.wildcard) || sp.op is .Arbitrary {
-            has_exact_pin = true
-            break
+            break true
         }
+    } else {
+        false
     }
 
     let pos: u64 = 0
@@ -1317,12 +1317,12 @@ pub fn try_read_best_env_candidate(
             continue
         }
         if yanked {
-            let exact_match = false
-            for sp in spec.specs {
+            let exact_match = for sp in spec.specs {
                 if ((sp.op is .Equal && !sp.wildcard) || sp.op is .Arbitrary) && sp.contains(parsed_ver) {
-                    exact_match = true
-                    break
+                    break true
                 }
+            } else {
+                false
             }
             if !exact_match { continue }
         }
@@ -1338,15 +1338,15 @@ pub fn try_read_best_env_candidate(
         }
         let rank_opt: Option<u64> = if is_wheel && p7 < c7_end {
             let rk: u64 = 0
-            let ok_rk = true
-            for k in p7..c7_end {
+            let ok_rk = for k in p7..c7_end {
                 let b = text.byte(k)
                 if b >= '0' && b <= '9' {
                     rk = rk * 10 + (b - '0').to_u64()
                 } else {
-                    ok_rk = false
-                    break
+                    break false
                 }
+            } else {
+                true
             }
             if ok_rk { .Some(rk) } else { .None }
         } else {
@@ -1503,7 +1503,7 @@ pub fn fetch_package_candidates_for_env(
     cfg: IndexConfig,
     require_hashes: bool,
 ) -> Vec<DistCandidate>
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, FastHttp, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Clock, FastHttp }
     fails { HttpError }
 {
     let target_norm = normalize_name(norm_name)
@@ -1655,7 +1655,7 @@ pub fn read_compact_meta_cache(cache_dir: str, url_key: str) -> Option<DistMetad
 
 pub fn write_compact_meta_cache(cache_dir: str, url_key: str, meta: DistMetadata) needs { std.sys.Fs } {
     let dir = std.path.join(cache_dir, "meta-v1")
-    let _ = try std.sys.Fs.make_dir_all(dir)
+    std.sys.Fs.make_dir_all(dir) ?? ()
     let key = sha256_hex(std.bytes.of_str(url_key).view_of())
     let path = std.path.join(dir, "$key.txt")
     let out = std.bytes.Bytes.new()
@@ -1684,7 +1684,7 @@ pub fn write_compact_meta_cache(cache_dir: str, url_key: str, meta: DistMetadata
         out.push_str(rd)
         out.push_byte('\n')
     }
-    let _ = try write_cache_file(path, out.view_of())
+    write_cache_file(path, out.view_of()) ?? ()
 }
 
 /// Fetch package core metadata for a candidate:
@@ -1692,7 +1692,7 @@ pub fn write_compact_meta_cache(cache_dir: str, url_key: str, meta: DistMetadata
 /// 1. PEP 658 `.metadata` fast path (cached on disk via `http_get`)
 /// 2. Fallback: download wheel to cache (or read local wheel) and extract `*.dist-info/METADATA`
 pub fn fetch_candidate_metadata(cand: DistCandidate, cfg: IndexConfig) -> Option<DistMetadata>
-    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, FastHttp, std.tasks.Tasks }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, FastHttp }
 {
     let meta_cache_key = strip_url_fragment(cand.url)
     let use_meta_cache = !cfg.http.no_cache && !cfg.http.cache_dir.is_empty()

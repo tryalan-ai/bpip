@@ -481,13 +481,13 @@ pub fn parse_record(text: str) -> Vec<RecordEntry> {
 }
 
 priv fn push_csv_field(mut out: std.bytes.Bytes, s: str) {
-    let needs_quote = false
-    for i in 0..s.len() {
+    let needs_quote = for i in 0..s.len() {
         let b = s.byte(i)
         if b == ',' || b == '"' || b == '\n' || b == '\r' {
-            needs_quote = true
-            break
+            break true
         }
+    } else {
+        false
     }
     if !needs_quote {
         out.push_str(s)

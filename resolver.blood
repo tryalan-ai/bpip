@@ -667,8 +667,8 @@ priv fn build_direct_url_choice(
     expected_hashes: [(str, str)],
     index_cfg: IndexConfig
 ) -> Choice needs {
-    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock,
-    FastHttp, std.tasks.Tasks
+    std.sys.Fs, std.sys.Env, std.sys.Clock,
+    FastHttp
 } fails { ResolveError } {
     let local_file = if url.starts_with("file://") {
         strip_file_url_prefix(url)
@@ -745,8 +745,8 @@ priv fn get_candidates_cached(
     require_hashes: bool,
     mut cache: ResolverCache
 ) -> Vec<DistCandidate> needs {
-    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock,
-    FastHttp, std.tasks.Tasks
+    std.sys.Fs, std.sys.Clock,
+    FastHttp
 } {
     if cache.candidates.get_view(pkg_norm) is .Some(existing) {
         let copy: Vec<DistCandidate> = Vec.with_capacity<DistCandidate>(existing.len())
@@ -798,8 +798,8 @@ priv fn get_candidate_metadata_cached(
     index_cfg: IndexConfig,
     mut cache: ResolverCache
 ) -> Option<DistMetadata> needs {
-    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock,
-    FastHttp, std.tasks.Tasks
+    std.sys.Fs, std.sys.Env, std.sys.Clock,
+    FastHttp
 } {
     let key = strip_url_fragment(cand.url)
     if cache.metadata.get_view(key) is .Some(existing) {
@@ -927,8 +927,8 @@ priv fn expand_choice_requires_dist(
     hash_map: Map<str, Vec<(str, str)>>,
     opts: ResolveOptions
 ) needs {
-    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock,
-    FastHttp, std.tasks.Tasks
+    std.sys.Fs, std.sys.Env, std.sys.Clock,
+    FastHttp
 } {
     if opts.no_deps {
         return
@@ -945,7 +945,7 @@ priv fn expand_choice_requires_dist(
 
         let dep_norm = req.normalized_name.clone()
         if dep_norm != pkg_norm {
-            vec_push_unique_str(mut deps_out, dep_norm.clone())
+            vec_push_unique_str(mut deps_out, dep_norm)
         }
 
         let pinned: Option<Choice> = match req.url {
@@ -975,8 +975,8 @@ priv fn check_and_propagate_state(
     opts: ResolveOptions,
     mut cache: ResolverCache
 ) -> bool needs {
-    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock,
-    FastHttp, std.tasks.Tasks
+    std.sys.Fs, std.sys.Env, std.sys.Clock,
+    FastHttp
 } {
     loop {
         let changed = false
@@ -1063,12 +1063,12 @@ priv fn pick_next_unresolved(
             score = 0u64
         } else {
             let eff = effective_spec_for(pkg, rc.spec, constraint_map)
-            let has_exact = false
-            for sp in eff.specs {
+            let has_exact = for sp in eff.specs {
                 if (sp.op is .Equal && !sp.wildcard) || sp.op is .Arbitrary {
-                    has_exact = true
-                    break
+                    break true
                 }
+            } else {
+                false
             }
             if has_exact {
                 score = 10u64
@@ -1455,7 +1455,7 @@ priv fn solve_greedy_fast(
     opts: ResolveOptions,
     mut cache: ResolverCache
 ) -> Option<SearchState> needs {
-    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, FastHttp, std.tasks.Tasks
+    std.sys.Fs, std.sys.Env, std.sys.Clock, FastHttp
 } {
     if opts.prefer_binary || opts.require_hashes || index_cfg.find_links.len() > 0 || index_cfg.no_index || index_cfg.http.no_cache || index_cfg.http.cache_dir.is_empty() {
         return .None

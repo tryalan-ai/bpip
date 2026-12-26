@@ -90,7 +90,7 @@ priv fn remove_tree_quiet(dir: str) needs { std.sys.Fs } {
         return
     }
     // Scratch directories only: a leftover costs disk space, not correctness.
-    let _ = try std.sys.Fs.remove_tree(dir)
+    std.sys.Fs.remove_tree(dir) ?? ()
 }
 
 priv fn push_header_line(mut out: std.bytes.Bytes, key: str, val: str) {
@@ -832,7 +832,7 @@ priv fn pep517_runner_script() -> str {
 
 /// Build a wheel from a source directory or sdist archive using PEP 517 (`build_wheel`)
 /// or PEP 660 (`build_editable` when `editable == true`). Returns the path of the built `.whl`.
-pub fn build_wheel_from_source(
+priv fn build_wheel_from_source(
     source_path: str,
     out_wheel_dir: str,
     env: PythonEnv,
