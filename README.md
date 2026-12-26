@@ -31,7 +31,7 @@
 GitHub Releases publish `bpip-<tag>-linux-x86_64.tar.gz` and `bpip-<tag>-linux-aarch64.tar.gz`, plus `SHA256SUMS.txt`. After downloading a matching tarball:
 
 ```sh
-sha256sum -c SHA256SUMS.txt
+sha256sum -c --ignore-missing SHA256SUMS.txt
 tar xzf bpip-<tag>-linux-x86_64.tar.gz
 ./bpip --version
 ```
