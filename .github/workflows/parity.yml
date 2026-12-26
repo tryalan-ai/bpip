@@ -1,0 +1,65 @@
+name: Pip parity
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  parity:
+    name: Pip parity (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Clang & libcurl (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang libcurl4-openssl-dev
+
+      - name: Install Blood from package.lock
+        run: |
+          tag="$(grep -o 'refs/tags/v[0-9][0-9.]*' package.lock | head -n1 | sed 's#refs/tags/##')"
+          if [ -z "$tag" ]; then
+            echo "could not read Blood tag from package.lock" >&2
+            exit 1
+          fi
+          echo "Installing Blood $tag"
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh --version "${tag#v}"
+          rm -f install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Verify Blood toolchain
+        run: blood --version
+
+      - name: Fetch dependencies
+        run: blood pkg fetch
+
+      - name: Build release binary
+        run: blood build bpip.main -o ./bpip
+
+      - name: Install upstream pip 26.x
+        run: |
+          python3 -m venv "$RUNNER_TEMP/pip-host"
+          "$RUNNER_TEMP/pip-host/bin/python" -m pip install -q --upgrade pip
+          "$RUNNER_TEMP/pip-host/bin/python" -m pip install -q 'pip==26.1.2'
+          mkdir -p "$RUNNER_TEMP/pip-wheels"
+          "$RUNNER_TEMP/pip-host/bin/python" -m pip download -q 'pip==26.1.2' -d "$RUNNER_TEMP/pip-wheels" --no-deps
+          "$RUNNER_TEMP/pip-host/bin/python" -m pip --version
+
+      - name: Run pip parity suite
+        run: |
+          PYTHON="$RUNNER_TEMP/pip-host/bin/python" \
+          PIP_FIND_LINKS="$RUNNER_TEMP/pip-wheels" \
+          ./scripts/pip_parity.sh
