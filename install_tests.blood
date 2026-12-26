@@ -31,7 +31,7 @@ priv fn text_at(root: str, rel: str) -> str needs { std.sys.Fs } {
     (try std.sys.Fs.read_text(std.path.join(root, rel))).ok() ?? "<missing>"
 }
 
-priv fn install_to(wheel: str, target: str, cache: str) -> bool needs { std.sys.Fs, FastClone } {
+priv fn install_to(wheel: str, target: str, cache: str) -> bool needs { std.sys.Fs, std.tasks.Tasks, FastClone } {
     let _ = try std.sys.Fs.make_dir_all(target)
     let env = PythonEnv {
         executable: "/usr/bin/python3"
@@ -58,8 +58,15 @@ priv fn install_to(wheel: str, target: str, cache: str) -> bool needs { std.sys.
     (try install_wheel_cached(wheel, env, WheelInstallOptions { target_dir: .Some(target.clone()), cache_dir: cache.clone() })).is_ok()
 }
 
+priv fn chmod_path(path: str, mode: u32) -> bool needs { std.sys.Fs } {
+    let opened = try std.sys.Fs.open(path, .WriteOnly)
+    let .Ok(fd) = opened else { return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    (try std.sys.set_file_mode(fd, mode)).is_ok()
+}
+
 test "cached and direct installs write the same files" {
-    provide { std.sys.Host, NativeClone, FastClone.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks, NativeClone, FastClone.Native } {
         let tmp = std.r#test.TempDir.with_prefix("bpip-install")?
         let root = tmp.path()
         let files: Vec<(str, str)> = []
@@ -90,7 +97,7 @@ test "cached and direct installs write the same files" {
 }
 
 test "cached installs merge namespace packages, replace files and leave the cache untouched" {
-    provide { std.sys.Host, NativeClone, FastClone.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks, NativeClone, FastClone.Native } {
         let tmp = std.r#test.TempDir.with_prefix("bpip-merge")?
         let cache = std.path.join(tmp.path(), "cache")
         let site = std.path.join(tmp.path(), "site")
@@ -110,7 +117,7 @@ test "cached installs merge namespace packages, replace files and leave the cach
 }
 
 test "wheels with a .data directory install through extraction" {
-    provide { std.sys.Host, NativeClone, FastClone.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks, NativeClone, FastClone.Native } {
         let tmp = std.r#test.TempDir.with_prefix("bpip-data")?
         let cache = std.path.join(tmp.path(), "cache")
         let site = std.path.join(tmp.path(), "site")
@@ -123,7 +130,7 @@ test "wheels with a .data directory install through extraction" {
 }
 
 test "wheels with paths outside the target are refused" {
-    provide { std.sys.Host, NativeClone, FastClone.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks, NativeClone, FastClone.Native } {
         let tmp = std.r#test.TempDir.with_prefix("bpip-unsafe")?
         let cache = std.path.join(tmp.path(), "cache")
         let dir = std.path.join(cache, "wheels")
@@ -191,7 +198,7 @@ test "pep691 JSON files, yanks, metadata flags and malformed input" {
 }
 
 test "a rebuilt local wheel of the same size installs its new contents" {
-    provide { std.sys.Host, NativeClone, FastClone.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks, NativeClone, FastClone.Native } {
         let tmp = std.r#test.TempDir.with_prefix("bpip-rebuilt")?
         let cache = std.path.join(tmp.path(), "cache")
         let site = std.path.join(tmp.path(), "site")
@@ -213,7 +220,7 @@ test "cached wheel names drop the URL hash" {
 }
 
 test "an unpacked tree with a missing entry is unpacked again" {
-    provide { std.sys.Host, NativeClone, FastClone.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks, NativeClone, FastClone.Native } {
         let tmp = std.r#test.TempDir.with_prefix("bpip-damaged")?
         let cache = std.path.join(tmp.path(), "cache")
         let wheel = write_cached_wheel(cache, "dmg", [("dmg.py", "x")])
@@ -229,7 +236,7 @@ test "an unpacked tree with a missing entry is unpacked again" {
 }
 
 test "an unusable cache directory does not stop an install" {
-    provide { std.sys.Host, NativeClone, FastClone.Native } {
+    provide { std.sys.Host, std.tasks.PoolTasks, NativeClone, FastClone.Native } {
         let tmp = std.r#test.TempDir.with_prefix("bpip-nocache")?
         let wheel = write_cached_wheel(tmp.path(), "ncd", [("ncd.py", "x")])
         // A file where the cache directory should be fails every write, even for root.
@@ -299,6 +306,123 @@ test "cached bytecode pre-compiles once and clones pyc files with intact cache" 
         let entries = (try std.sys.Fs.list(pycache)).ok() ?? []
         assert entries.len() >= 1
         assert entries[0].name.ends_with(".pyc")
+        std.r#test.TempDir.close(move tmp)?
+    }
+}
+
+test "clone walks nested directories, recreates symlinks, and preserves mode and mtime" {
+    provide { std.sys.Host, NativeClone, FastClone.Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bpip-walk")?
+        let src = std.path.join(tmp.path(), "src")
+        let dst = std.path.join(tmp.path(), "dst")
+        assert (try std.sys.Fs.make_dir_all(std.path.join(src, "pkg/nested/deep"))).is_ok()
+        let py = std.path.join(src, "pkg/nested/deep/mod.py")
+        let tool = std.path.join(src, "pkg/tool")
+        assert (try std.sys.Fs.write(py, std.bytes.of_str("print(1)\n"))).is_ok()
+        assert (try std.sys.Fs.write(tool, std.bytes.of_str("#!/bin/sh\n"))).is_ok()
+        assert chmod_path(tool, 493u32)
+        assert (try std.sys.Fs.symlink("nested/deep/mod.py", std.path.join(src, "pkg/link.py"))).is_ok()
+        assert (try std.sys.Fs.symlink("pkg", std.path.join(src, "pkg-link"))).is_ok()
+
+        let .Some(py_before) = (try std.sys.Fs.stat(py)).ok() else { assert false; return }
+        let .Some(tool_before) = (try std.sys.Fs.stat(tool)).ok() else { assert false; return }
+
+        assert (try clone_or_merge_entry(src, dst)).is_ok()
+        assert text_at(dst, "pkg/nested/deep/mod.py") == "print(1)\n"
+        assert text_at(dst, "pkg/tool") == "#!/bin/sh\n"
+        assert ((try std.sys.Fs.read_link(std.path.join(dst, "pkg/link.py"))).ok() ?? "") == "nested/deep/mod.py"
+        assert ((try std.sys.Fs.read_link(std.path.join(dst, "pkg-link"))).ok() ?? "") == "pkg"
+
+        let .Some(py_after) = (try std.sys.Fs.stat(std.path.join(dst, "pkg/nested/deep/mod.py"))).ok() else { assert false; return }
+        let .Some(tool_after) = (try std.sys.Fs.stat(std.path.join(dst, "pkg/tool"))).ok() else { assert false; return }
+        assert py_after.modified.ns == py_before.modified.ns
+        assert tool_after.modified.ns == tool_before.modified.ns
+        assert (tool_after.mode & 73u16) != 0u16
+
+        // Existing destination files are replaced without mutating the source tree.
+        assert (try std.sys.Fs.write(std.path.join(dst, "pkg/nested/deep/mod.py"), std.bytes.of_str("mutated\n"))).is_ok()
+        assert (try clone_or_merge_entry(src, dst)).is_ok()
+        assert text_at(dst, "pkg/nested/deep/mod.py") == "print(1)\n"
+        assert text_at(src, "pkg/nested/deep/mod.py") == "print(1)\n"
+        std.r#test.TempDir.close(move tmp)?
+    }
+}
+
+test "clone merges PEP 420 namespace directories from two source trees" {
+    provide { std.sys.Host, NativeClone, FastClone.Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bpip-ns-walk")?
+        let a = std.path.join(tmp.path(), "a")
+        let b = std.path.join(tmp.path(), "b")
+        let dst = std.path.join(tmp.path(), "merged")
+        assert (try std.sys.Fs.make_dir_all(std.path.join(a, "ns/pkg"))).is_ok()
+        assert (try std.sys.Fs.make_dir_all(std.path.join(b, "ns/pkg"))).is_ok()
+        assert (try std.sys.Fs.write(std.path.join(a, "ns/pkg/a.py"), std.bytes.of_str("a"))).is_ok()
+        assert (try std.sys.Fs.write(std.path.join(b, "ns/pkg/b.py"), std.bytes.of_str("b"))).is_ok()
+        assert (try clone_or_merge_entry(a, dst)).is_ok()
+        assert (try clone_or_merge_entry(b, dst)).is_ok()
+        assert text_at(dst, "ns/pkg/a.py") == "a"
+        assert text_at(dst, "ns/pkg/b.py") == "b"
+        std.r#test.TempDir.close(move tmp)?
+    }
+}
+
+test "clone refuses trees deeper than the ELOOP limit" {
+    provide { std.sys.Host, std.mem.Arena, NativeClone, FastClone.Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bpip-depth")?
+        let src = std.path.join(tmp.path(), "src")
+        let dst = std.path.join(tmp.path(), "dst")
+        let cur = src.clone()
+        assert (try std.sys.Fs.make_dir_all(cur)).is_ok()
+        for i in 0..70 {
+            cur = std.path.join(cur, "d")
+            assert (try std.sys.Fs.make_dir_all(cur)).is_ok()
+        }
+        assert (try std.sys.Fs.write(std.path.join(cur, "leaf.txt"), std.bytes.of_str("x"))).is_ok()
+        let .Some(csrc) = (try std.ffi.CStr.from_str(src)).ok() else { assert false; return }
+        let .Some(cdst) = (try std.ffi.CStr.from_str(dst)).ok() else { assert false; return }
+        assert NativeClone.clone_or_merge_tree(csrc, cdst) != 0i32
+        std.r#test.TempDir.close(move tmp)?
+    }
+}
+
+test "large wheels unpack in parallel with stable RECORD, permissions and contents" {
+    provide { std.sys.Host, std.tasks.PoolTasks, NativeClone, FastClone.Native } {
+        let tmp = std.r#test.TempDir.with_prefix("bpip-large")?
+        let cache = std.path.join(tmp.path(), "cache")
+        let files: Vec<(str, str)> = []
+        for i in 0..160 {
+            files.push(("big/pkg/m$i.py", "value = $i\n"))
+        }
+        files.push(("big/pkg/nested/tool", "#!/bin/sh\necho hi\n"))
+        let wheel = write_cached_wheel(cache, "big", files.view_of())
+        let raw = (try std.sys.Fs.read(wheel)).ok() ?? []
+        assert warm_unpacked_wheel_from_bytes(raw.view_of(), wheel, cache).is_some()
+        let .Some(meta) = load_cached_wheel_meta(wheel, cache) else { assert false; return }
+        let record_a = text_at(meta.u_dir, "root/big-1.0.dist-info/RECORD")
+        assert parse_record(record_a).len() >= 162
+        assert text_at(meta.u_dir, "root/big/pkg/m159.py") == "value = 159\n"
+        assert text_at(meta.u_dir, "root/big/pkg/nested/tool") == "#!/bin/sh\necho hi\n"
+
+        // Disk-path unpack of the same wheel must match the in-memory parallel unpack.
+        let cache_b = std.path.join(tmp.path(), "cache-b")
+        let wheel_b = write_cached_wheel(cache_b, "big", files.view_of())
+        warm_unpacked_wheel(wheel_b, cache_b)
+        let .Some(meta_b) = load_cached_wheel_meta(wheel_b, cache_b) else { assert false; return }
+        let rec_a = parse_record(record_a)
+        let rec_b = parse_record(text_at(meta_b.u_dir, "root/big-1.0.dist-info/RECORD"))
+        assert rec_a.len() == rec_b.len()
+        for i in 0..rec_a.len() {
+            assert rec_a[i].path == rec_b[i].path
+            assert rec_a[i].hash == rec_b[i].hash
+            assert rec_a[i].size == rec_b[i].size
+        }
+
+        let site = std.path.join(tmp.path(), "site")
+        assert install_to(wheel, site, cache)
+        assert text_at(site, "big/pkg/m0.py") == "value = 0\n"
+        assert text_at(site, "big/pkg/m159.py") == "value = 159\n"
+        let site_record = parse_record(text_at(site, "big-1.0.dist-info/RECORD"))
+        assert site_record.len() >= rec_a.len()
         std.r#test.TempDir.close(move tmp)?
     }
 }

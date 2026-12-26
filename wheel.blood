@@ -1102,7 +1102,7 @@ priv fn unpack_wheel_bytes_to_par(
 }
 
 /// Unpack `wheel_path` into the cache unless it is there already. Failures surface at install time.
-pub fn warm_unpacked_wheel(wheel_path: str, cache_dir: str) needs { std.sys.Fs } {
+pub fn warm_unpacked_wheel(wheel_path: str, cache_dir: str) needs { std.sys.Fs, std.tasks.Tasks } {
     if load_cached_wheel_meta(wheel_path, cache_dir).is_some() {
         return
     }
@@ -1117,7 +1117,7 @@ priv fn populate_unpacked_wheel_cache(
     wheel_path: str,
     u_dir: str,
     installer_name: str,
-) -> Option<CachedWheelMeta> needs { std.sys.Fs } fails { WheelError } {
+) -> Option<CachedWheelMeta> needs { std.sys.Fs, std.tasks.Tasks } fails { WheelError } {
     let (pid, nonce) = std.sys.Fs.temp_seed(u_dir)
     let stage = "$u_dir.tmp-$pid-$nonce"
     errdefer remove_tree_quiet(stage)
@@ -1141,156 +1141,20 @@ priv fn unpack_wheel_to(
     wheel_path: str,
     u_dir: str,
     installer_name: str,
-) -> Option<CachedWheelMeta> needs { std.sys.Fs } fails { WheelError } {
-    let zopts = wheel_zip_options()
-    let archive = open_wheel_archive(wheel_path, zopts)?
-    let entries = archive.entries()
-
-    let dist_info_prefix = ""
-    let meta_idx: Option<u64> = .None
-    let wheel_idx: Option<u64> = .None
-    let ep_idx: Option<u64> = .None
-    let has_data = false
-
-    for i in 0..entries.len() {
-        let p = entries[i].path.clone()
-        if split_first_segment(p) is .Some((first, rest)) {
-            if first.ends_with(".dist-info") {
-                if dist_info_prefix.is_empty() { dist_info_prefix = first.clone() }
-                if rest == "METADATA" && meta_idx.is_none() { meta_idx = .Some(i) }
-                else if rest == "WHEEL" && wheel_idx.is_none() { wheel_idx = .Some(i) }
-                else if rest == "entry_points.txt" && ep_idx.is_none() { ep_idx = .Some(i) }
-            } else if first.ends_with(".data") {
-                has_data = true
-            }
+) -> Option<CachedWheelMeta> needs { std.sys.Fs, std.tasks.Tasks } fails { WheelError } {
+    let raw = try {
+        std.sys.Fs.read(wheel_path)?
+    } catch {
+        std.sys.IoError { kind, path } => fail WheelError {
+            path: path.clone()
+            message: "failed to read wheel '$wheel_path': ${kind.message()}"
         }
     }
-
-    if has_data {
-        return .None
+    let unpacked = unpack_wheel_bytes_to_par(raw.view_of(), wheel_path, u_dir, installer_name)?
+    match unpacked {
+        .Some((cmeta, _)) => .Some(cmeta)
+        .None => .None
     }
-
-    let .Some(mi) = meta_idx else { return .None }
-    let .Some(wi) = wheel_idx else { return .None }
-    let meta = parse_metadata_headers_only(decode_entry_text(archive, mi, wheel_path, zopts)?)
-    let wmeta = parse_wheel_meta(decode_entry_text(archive, wi, wheel_path, zopts)?)
-
-    let root_dir = std.path.join(u_dir, "root")
-    let dist_info_dir = std.path.join(root_dir, dist_info_prefix)
-    let created_dirs: Set<str> = Set.new()
-    ensure_dir(root_dir, mut created_dirs)?
-    ensure_dir(dist_info_dir, mut created_dirs)?
-
-    let tops: Vec<str> = []
-    let seen_tops: Set<str> = Set.new()
-    let py_rels: Vec<str> = []
-    let records: Vec<RecordEntry> = []
-    let scratch = zip.DecodeScratch.new()
-    let buf: Vec<u8> = []
-
-    for i in 0..entries.len() {
-        let p = entries[i].path.clone()
-        let vmb = entries[i].version_made_by
-        let ext_attrs = entries[i].external_attrs
-        if p.ends_with("/") { continue }
-        if !is_safe_archive_path(p) {
-            fail WheelError { path: wheel_path.clone(), message: "unsafe archive entry path '$p'" }
-        }
-        if split_first_segment(p) is .Some((first, rest)) {
-            if first == dist_info_prefix {
-                if rest == "RECORD" || rest == "RECORD.jws" || rest == "RECORD.p7s" || rest == "INSTALLER" {
-                    continue
-                }
-            }
-            if !seen_tops.contains(first) {
-                let _ = seen_tops.insert(first.clone())
-                tops.push(first)
-            }
-        } else {
-            if !seen_tops.contains(p) {
-                let _ = seen_tops.insert(p.clone())
-                tops.push(p.clone())
-            }
-        }
-
-        let dest_path = std.path.join(root_dir, p)
-        if (try std.path.parent(dest_path)).ok() is .Some(parent) {
-            ensure_dir(parent, mut created_dirs)?
-        }
-
-        buf.clear()
-        try {
-            let _ = archive.bytes_at_into(i, zopts, mut scratch, mut buf)?
-        } catch {
-            err => fail WheelError { path: wheel_path.clone(), message: "failed to extract '$p': ${std.text.show(err)}" }
-        }
-
-        let is_exec = entry_has_unix_exec_bit(vmb, ext_attrs)
-        write_file_checked(dest_path, buf.view_of(), is_exec)?
-        records.push(make_record_entry(p.clone(), buf.view_of()))
-        if p.ends_with(".py") {
-            py_rels.push(p)
-        }
-    }
-
-    // Write INSTALLER into cached dist-info
-    let installer_path = std.path.join(dist_info_dir, "INSTALLER")
-    let installer_bytes = std.bytes.of_str("$installer_name\n")
-    write_file_checked(installer_path, installer_bytes.view_of(), false)?
-    records.push(make_record_entry("$dist_info_prefix/INSTALLER", installer_bytes.view_of()))
-
-    // Write RECORD base directly into cached dist-info/RECORD (without final RECORD,, line;
-    // install_wheel_cached appends REQUESTED/scripts + RECORD,, via a single O_APPEND write!)
-    let record_base_text = format_record(records.view_of())
-    write_file_checked(std.path.join(dist_info_dir, "RECORD"), std.bytes.of_str(record_base_text).view_of(), false)?
-
-    // Write py_files.txt for fast --compile runs
-    if py_rels.len() > 0 {
-        let py_buf = std.bytes.Bytes.new()
-        for pr in py_rels {
-            py_buf.push_str(pr)
-            py_buf.push_byte('\n')
-        }
-        write_file_checked(std.path.join(u_dir, "py_files.txt"), py_buf.view_of(), false)?
-    }
-
-    // Parse entry_points.txt once
-    let eps: Vec<(str, str, str)> = []
-    if ep_idx is .Some(ei) {
-        let ep_text = decode_entry_text(archive, ei, wheel_path, zopts)?
-        for ep in parse_entry_points(ep_text) {
-            if (ep.group == "console_scripts" || ep.group == "gui_scripts") && !ep.name.is_empty() {
-                if parse_entry_point_value(ep.value) is .Some((mod_name, attr_name)) {
-                    eps.push((ep.name.clone(), mod_name, attr_name))
-                }
-            }
-        }
-    }
-
-    let m_buf = std.bytes.Bytes.new()
-    m_buf.push_str("name\t${meta.name}\n")
-    m_buf.push_str("version\t${meta.version}\n")
-    m_buf.push_str("dist_info\t$dist_info_prefix\n")
-    m_buf.push_str(if wmeta.root_is_purelib { "pure\t1\n" } else { "pure\t0\n" })
-    m_buf.push_str("data\t0\n")
-    for t in tops {
-        m_buf.push_str("top\t$t\n")
-    }
-    for ep in eps {
-        m_buf.push_str("ep\t${ep.0}\t${ep.1}\t${ep.2}\n")
-    }
-    write_file_checked(std.path.join(u_dir, "meta.tsv"), m_buf.view_of(), false)?
-
-    .Some(CachedWheelMeta {
-        name: meta.name
-        version: meta.version
-        dist_info: dist_info_prefix
-        root_is_purelib: wmeta.root_is_purelib
-        has_data: false
-        tops
-        eps
-        u_dir: u_dir.clone()
-    })
 }
 
 /// Ultra-fast cached wheel installation:
@@ -1301,7 +1165,7 @@ pub fn install_wheel_cached(
     wheel_path: str,
     env: PythonEnv,
     opts: WheelInstallOptions,
-) -> WheelInstallResult needs { std.sys.Fs, FastClone } fails { WheelError } {
+) -> WheelInstallResult needs { std.sys.Fs, std.tasks.Tasks, FastClone } fails { WheelError } {
     if opts.cache_dir.is_empty() {
         return install_wheel(wheel_path, env, opts)?
     }
