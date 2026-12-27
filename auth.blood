@@ -78,11 +78,6 @@ priv fn url_userinfo_at(url: str) -> Option<(u64, u64)> {
     }
 }
 
-/// True when `url` carries `userinfo@` in the authority.
-pub fn url_has_userinfo(url: str) -> bool {
-    url_userinfo_at(url).is_some()
-}
-
 /// Username and password embedded in `url`, percent-decoded. Token-only
 /// (`token@host`) yields an empty password; password-only (`:pass@host`) yields
 /// an empty username. Returns `.None` when the URL has no userinfo.

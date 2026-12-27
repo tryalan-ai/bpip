@@ -965,8 +965,8 @@ test "url userinfo parsing percent-decodes credentials" {
         .None => assert false
     }
     assert url_userinfo("https://host/simple/").is_none()
-    assert url_has_userinfo("https://user:pass@host/simple/")
-    assert !url_has_userinfo("https://host/simple/")
+    assert url_userinfo("https://token@host/simple/path@tag") == .Some(("token", ""))
+    assert url_userinfo("https://host/simple/path@tag").is_none()
 }
 
 test "redact_auth_from_url matches pip password masking" {
