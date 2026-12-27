@@ -640,7 +640,7 @@ priv fn util_render_pylock_toml(pkgs: [ResolvedPackage]) -> str {
             out.push_str("path = \"${util_toml_escape_str(ep)}\"\n")
             out.push_str("editable = true\n")
         } else if pkg.candidate is .Some(cand) {
-            let clean_url = strip_url_fragment(cand.url)
+            let clean_url = redact_auth_from_url(strip_url_fragment(cand.url))
             let fname = if cand.filename.is_empty() { url_filename(clean_url) } else { cand.filename.clone() }
             let hashes_line = util_render_hashes_toml(cand.hashes.view_of(), cand.url)
 
@@ -878,11 +878,11 @@ pub fn cmd_lock(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
 
     let http_opts = make_http_options(g, extra_trusted.view_of())
     let idx_cfg = IndexConfig {
-        index_url
-        extra_index_urls
-        find_links
+        index_url: index_url.clone()
+        extra_index_urls: extra_index_urls.clone()
+        find_links: find_links.clone()
         no_index
-        http: http_opts
+        http: http_options_with_index_auth(http_opts, index_url, extra_index_urls.view_of(), find_links.view_of())
     }
     let res_opts = ResolveOptions {
         include_prereleases: pre
@@ -910,7 +910,7 @@ pub fn cmd_lock(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
         )?)
     } catch {
         ResolveError { message } => {
-            write_err_str("ERROR: $message")
+            write_err_str("ERROR: ${redact_auth_in_text(message)}")
             Option.None
         }
     }

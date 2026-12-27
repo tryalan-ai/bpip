@@ -149,7 +149,7 @@ priv fn run_cpu_worker(
                     let text = std.text.from_utf8_lossy(body.view_of())
                     let meta = parse_metadata_headers_only(text)
                     if !ctx.cfg.http.no_cache && !ctx.cfg.http.cache_dir.is_empty() {
-                        write_compact_meta_cache(ctx.cfg.http.cache_dir, strip_url_fragment(cand.url), meta)
+                        write_compact_meta_cache(ctx.cfg.http.cache_dir, redact_auth_from_url(strip_url_fragment(cand.url)), meta)
                     }
                     let deps = extract_next_warm_deps(meta, item.extras.view_of(), ctx.env, ctx.opts.no_deps)
                     let _ = events.send(.MetaReady(move item, move deps))
@@ -167,7 +167,7 @@ priv fn run_cpu_worker(
                         let meta_opt = warm_unpacked_wheel_from_bytes(body.view_of(), whl_path, ctx.cfg.http.cache_dir)
                         if meta_opt is .Some(meta) {
                             if !ctx.cfg.http.no_cache && !ctx.cfg.http.cache_dir.is_empty() {
-                                write_compact_meta_cache(ctx.cfg.http.cache_dir, strip_url_fragment(arch.url), meta)
+                                write_compact_meta_cache(ctx.cfg.http.cache_dir, redact_auth_from_url(strip_url_fragment(arch.url)), meta)
                             }
                             if item_opt is .Some(it) {
                                 deps = extract_next_warm_deps(meta, it.extras.view_of(), ctx.env, ctx.opts.no_deps)
@@ -301,7 +301,7 @@ priv fn run_resolution_pipeline(
                                     e == 0 || body[e - 1] != '}'
                                 })
                                 if !damaged {
-                                    let fu_copy = if final_url.is_empty() { url } else { final_url }
+                                    let fu_copy = if final_url.is_empty() { remove_auth_from_url(url) } else { remove_auth_from_url(final_url) }
                                     cpu_inflight += 1
                                     let _ = work_ch.send(.ParseIndex(move item, move fu_copy, move ct, move body))
                                 }

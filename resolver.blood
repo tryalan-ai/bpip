@@ -677,7 +677,7 @@ priv fn build_direct_url_choice(
             let p = download_to_cache(url, expected_hashes, index_cfg.http)?
             Result.Ok(p)
         } catch {
-            HttpError { url: _, message } => Result.Err("failed downloading '$url': $message")
+            HttpError { url: _, message } => Result.Err("failed downloading '${redact_auth_from_url(url)}': ${redact_auth_in_text(message)}")
         }
         match move dl_res {
             .Ok(p) => p
@@ -715,7 +715,7 @@ priv fn build_direct_url_choice(
         .None => ""
     }
     let durl = DirectUrl {
-        url: strip_url_fragment(url)
+        url: redact_auth_from_url(strip_url_fragment(url))
         editable: false
         archive_hash: frag_hash_str
     }
