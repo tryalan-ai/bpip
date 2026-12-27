@@ -104,10 +104,16 @@ test "cached installs merge namespace packages, replace files and leave the cach
 
         let .Some(ameta) = load_cached_wheel_meta(a, cache) else { assert false; return }
         assert text_at(ameta.u_dir, "root/ns/a.py") == "a"
-        // Replace dest through a new inode so a hardlinked install cannot rewrite the cache.
-        assert (try std.sys.Fs.remove(std.path.join(site, "ns/a.py"))).is_ok()
-        assert (try std.sys.Fs.write(std.path.join(site, "ns/a.py"), std.bytes.of_str("edited"))).is_ok()
+        // Edit the installed file in place, without replacing its inode.
+        let .Ok(fd) = try std.sys.Fs.open(std.path.join(site, "ns/a.py"), .Truncate) else { assert false; return }
+        let written = try std.sys.Fs.write_all(fd, std.bytes.of_str("edited").view_of())
+        std.sys.Fs.close_quiet(move fd)
+        assert written.is_ok()
+        assert text_at(site, "ns/a.py") == "edited"
         assert text_at(ameta.u_dir, "root/ns/a.py") == "a"
+        let other = std.path.join(tmp.path(), "other")
+        assert install_to(a, other, cache)
+        assert text_at(other, "ns/a.py") == "a"
         assert install_to(a, site, cache)
         assert text_at(site, "ns/a.py") == "a"
         assert text_at(ameta.u_dir, "root/ns/a.py") == "a"
@@ -316,7 +322,7 @@ priv fn chmod_path(path: str, mode: u32) -> bool needs { std.sys.Fs } {
     (try std.sys.set_file_mode(fd, mode)).is_ok()
 }
 
-test "clone hardlinks on linux, preserves mode and mtime, and replaces dest without mutating src" {
+test "clone keeps files independent, preserves mode and mtime, and replaces dest without mutating src" {
     provide { std.sys.Host, NativeClone, FastClone.Native } {
         let tmp = std.r#test.TempDir.with_prefix("bpip-clone")?
         let src = std.path.join(tmp.path(), "src")
@@ -346,11 +352,8 @@ test "clone hardlinks on linux, preserves mode and mtime, and replaces dest with
         assert dst_py_st.modified.ns == src_py_before.modified.ns
         assert dst_bin_st.modified.ns == src_bin_before.modified.ns
         assert (dst_bin_st.mode & 73u16) != 0u16
-        if std.os.linux() {
-            assert dst_py_st.inode == src_py_before.inode
-            assert dst_py_st.dev == src_py_before.dev
-            assert dst_bin_st.inode == src_bin_before.inode
-        }
+        assert dst_py_st.inode != src_py_before.inode || dst_py_st.dev != src_py_before.dev
+        assert dst_bin_st.inode != src_bin_before.inode || dst_bin_st.dev != src_bin_before.dev
 
         // Existing dest is replaced by unlinking first; source bytes stay intact.
         assert (try std.sys.Fs.remove(dst_py)).is_ok()
@@ -362,7 +365,7 @@ test "clone hardlinks on linux, preserves mode and mtime, and replaces dest with
     }
 }
 
-test "clone merges directories and copies across filesystems when hardlinks cannot" {
+test "clone merges directories and copies across filesystems" {
     provide { std.sys.Host, NativeClone, FastClone.Native } {
         let tmp = std.r#test.TempDir.with_prefix("bpip-xfs")?
         let src_a = std.path.join(tmp.path(), "a")

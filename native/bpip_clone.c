@@ -112,29 +112,17 @@ static int copy_single_file(const char *src, const char *dst, const struct stat 
     }
 #endif
 
-#if defined(__linux__)
-    /* Fresh venvs have no dest yet: try link(2) first and only unlink on EEXIST,
-     * matching the macOS clonefile replace path. A later open/copy still unlinks
-     * dest so a failed hardlink never writes through an existing inode. */
-    if (link(src, dst) == 0) {
-        return 0;
-    }
-    if (errno == EEXIST) {
-        if (unlink(dst) != 0 && errno != ENOENT) {
-            return -errno;
-        }
-        if (link(src, dst) == 0) {
-            return 0;
-        }
-    }
-#endif
-
+    /* Installed files must have independent inodes even on the cache filesystem. */
     int in_fd = open(src, O_RDONLY);
     if (in_fd < 0) return -errno;
 
     mode_t mode = (st->st_mode & 0777) ? (st->st_mode & 0777) : 0644;
-    unlink(dst);
-    int out_fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC, mode);
+    if (unlink(dst) != 0 && errno != ENOENT) {
+        int e = errno;
+        close(in_fd);
+        return -e;
+    }
+    int out_fd = open(dst, O_WRONLY | O_CREAT | O_EXCL, mode);
     if (out_fd < 0) {
         int e = errno;
         close(in_fd);
@@ -309,7 +297,7 @@ static int clone_or_merge_rec(const char *src, const char *dst, int depth) {
 /*
  * Recursively clone or copy `src` into `dst`, merging into existing directories (e.g. PEP 420
  * namespace packages), replacing existing files without mutating `src`, and preserving permissions
- * and nanosecond mtimes. On Linux, same-filesystem files are hardlinked when `link(2)` succeeds.
+ * and nanosecond mtimes.
  * Returns 0 on success, or negative errno on failure.
  */
 int32_t bpip_clone_or_merge_tree(const char *src, const char *dst) {
