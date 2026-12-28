@@ -28,12 +28,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang libcurl4-openssl-dev
 
-      - name: Install Blood v0.0.23
-        run: |
-          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-          sh install.sh --version 0.0.23
-          rm -f install.sh
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Install pinned Blood toolchain
+        run: bash scripts/install-blood.sh
 
       - name: Verify Blood toolchain
         run: blood --version
