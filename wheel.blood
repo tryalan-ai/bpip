@@ -386,7 +386,7 @@ priv fn write_file_checked(dest_path: str, data: [u8], executable: bool) needs {
             std.sys.Fs.write_all(fd, data)?
         }
         if executable {
-            let _ = try std.sys.set_file_mode(fd, 493u32)
+            std.sys.set_file_mode(fd, 493u32) ?? ()
         }
     } catch {
         std.sys.IoError { kind, path } => fail WheelError {
@@ -805,7 +805,7 @@ pub fn install_from_cached_meta(
     }
 
     if cmeta.eps.len() > 0 {
-        let _ = try std.sys.Fs.make_dir_all(scheme.scripts)
+        std.sys.Fs.make_dir_all(scheme.scripts) ?? ()
         for ep in cmeta.eps {
             let script_path = std.path.join(scheme.scripts, ep.0)
             let script_body = build_entry_point_script(env.executable, ep.1, ep.2)
@@ -1108,7 +1108,7 @@ pub fn warm_unpacked_wheel(wheel_path: str, cache_dir: str) needs { std.sys.Fs }
     }
     let .Some(key) = wheel_unpacked_cache_key(wheel_path, cache_dir) else { return }
     let u_dir = std.path.join(std.path.join(cache_dir, UNPACKED_CACHE_DIR), key)
-    let _ = try populate_unpacked_wheel_cache(wheel_path, u_dir, "pip")
+    let _ = populate_unpacked_wheel_cache(wheel_path, u_dir, "pip") ?? .None
 }
 
 /// Unpack a wheel into a private staging directory, then rename it to `u_dir`, so concurrent
@@ -1227,7 +1227,7 @@ priv fn unpack_wheel_to(
 
         let is_exec = entry_has_unix_exec_bit(vmb, ext_attrs)
         write_file_checked(dest_path, buf.view_of(), is_exec)?
-        records.push(make_record_entry(p.clone(), buf.view_of()))
+        records.push(make_record_entry(p, buf.view_of()))
         if p.ends_with(".py") {
             py_rels.push(p)
         }

@@ -426,7 +426,7 @@ priv fn run_resolution_pipeline(
 priv fn run_archive_pipeline(
     move archives: Vec<ArchiveItem>,
     ctx: WarmContext
-) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, FastHttp, std.tasks.Tasks } {
+) needs { std.sys.Fs, FastHttp, std.tasks.Tasks } {
     if archives.len() == 0 {
         return
     }
@@ -507,7 +507,7 @@ priv fn run_archive_pipeline(
 
 /// Fetch one index page and its best candidate's metadata; answer the work that brings in.
 priv fn warm_package(item: WarmItem, env: PythonEnv, cfg: IndexConfig, opts: ResolveOptions, wheel_first: bool) -> WarmResult needs {
-    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, FastHttp, std.tasks.Tasks
+    std.sys.Fs, std.sys.Env, std.sys.Clock, FastHttp
 } {
     let cands: Vec<DistCandidate> = try {
         fetch_package_candidates_for_env(item.name, env, cfg, opts.require_hashes)?
@@ -552,7 +552,7 @@ priv fn warm_archive(item: ArchiveItem, unpack: bool, opts: HttpOptions) needs {
 }
 
 priv fn run_warm_job(job: WarmJob, ctx: WarmContext) -> WarmResult needs {
-    std.sys.Fs, std.sys.Process, std.sys.Clock, FastHttp, std.tasks.Tasks
+    std.sys.Fs, std.sys.Clock, FastHttp
 } {
     provide { std.sys.Env.Fixed(ctx.vars.clone()) } {
         match job {
@@ -566,14 +566,14 @@ priv fn run_warm_job(job: WarmJob, ctx: WarmContext) -> WarmResult needs {
 }
 
 priv fn take_warm_job(todo: std.sync.Channel<WarmJob>, done: std.sync.Channel<WarmResult>, ctx: WarmContext) needs {
-    std.sys.Fs, std.sys.Process, std.sys.Clock, FastHttp, std.tasks.Tasks
+    std.sys.Fs, std.sys.Clock, FastHttp
 } {
     let .Some(job) = (try todo.recv()).ok() else { return }
     let _ = done.send(run_warm_job(job, ctx))
 }
 
 priv fn run_warm_jobs(move queue: Vec<WarmJob>, move seen: Set<str>, ctx: WarmContext) -> Map<str, str> needs {
-    std.sys.Fs, std.sys.Process, std.sys.Clock, FastHttp, std.tasks.Tasks
+    std.sys.Fs, std.sys.Clock, FastHttp, std.tasks.Tasks
 } {
     let index_errors: Map<str, str> = Map.new()
     let done: std.sync.Channel<WarmResult> = std.sync.Channel.new(0u64)
@@ -625,7 +625,7 @@ priv fn warm_resolution_caches(
     cfg: IndexConfig,
     opts: ResolveOptions
 ) -> Map<str, str> needs {
-    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, FastHttp, std.tasks.Tasks
+    std.sys.Fs, std.sys.Env, std.sys.Clock, FastHttp, std.tasks.Tasks
 } {
     if cfg.no_index || cfg.http.no_cache || cfg.http.cache_dir.is_empty() || !cache_is_writable(cfg.http.cache_dir) {
         return Map.new()
@@ -666,7 +666,7 @@ priv fn warm_archive_cache(
     cfg: IndexConfig,
     opts: ResolveOptions
 ) needs {
-    std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, FastHttp, std.tasks.Tasks
+    std.sys.Fs, std.sys.Env, FastHttp, std.tasks.Tasks
 } {
     if cfg.http.no_cache || cfg.http.cache_dir.is_empty() {
         return

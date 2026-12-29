@@ -521,9 +521,9 @@ pub fn cmd_cache(args: [str], g: GlobalOpts) -> u8 needs { std.sys.Fs, std.sys.E
         util_collect_cache_files(wheels_dir, false, mut all_files)
         let total = all_files.len()
 
-        let _ = try std.sys.Fs.remove_tree(http_v2_dir)
-        let _ = try std.sys.Fs.remove_tree(http_legacy_dir)
-        let _ = try std.sys.Fs.remove_tree(wheels_dir)
+        std.sys.Fs.remove_tree(http_v2_dir) ?? ()
+        std.sys.Fs.remove_tree(http_legacy_dir) ?? ()
+        std.sys.Fs.remove_tree(wheels_dir) ?? ()
         // Derived caches, including those left by earlier bpip versions
         for dir in [UNPACKED_CACHE_DIR, "unpacked-v2", "unpacked-v1", "simple-env-v3", "simple-env-v2", "simple-env-v1", "meta-v1", "tmp"] {
             remove_tree_quiet(std.path.join(cache_dir, dir))
@@ -924,7 +924,7 @@ pub fn cmd_lock(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
     } else {
         if (try std.path.parent(output_path)).ok() is .Some(parent) {
             if !parent.is_empty() && parent != "." {
-                let _ = try std.sys.Fs.make_dir_all(parent)
+                std.sys.Fs.make_dir_all(parent) ?? ()
             }
         }
         std.sys.write_text(output_path, toml_out)?
