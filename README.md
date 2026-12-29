@@ -38,7 +38,10 @@ blood pkg fetch
 blood check
 blood test
 blood build bpip.main -o ./bpip
+./scripts/pip_parity.sh
 ```
+
+`scripts/pip_parity.sh` diffs `./bpip` against pip 26.x for `list`, `freeze`, `check`, `show`, `hash`, and `uninstall`.
 
 ### Usage
 

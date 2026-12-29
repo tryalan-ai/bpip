@@ -231,6 +231,10 @@ priv fn format_direct_url_freeze(dist: InstalledDist, du: DirectUrl) -> str {
         }
         return out.to_str() ?? "${dist.name} @ ${du.url}"
     }
+    // pip freeze appends the PEP 610 archive hash as a URL fragment.
+    if !du.archive_hash.is_empty() && (try du.url.find("#")).ok() is .None {
+        return "${dist.name} @ ${du.url}#${du.archive_hash}"
+    }
     "${dist.name} @ ${du.url}"
 }
 

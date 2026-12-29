@@ -28,8 +28,9 @@ Thanks for your interest in contributing to `bpip`!
   blood test
   blood lint
   blood build bpip.main -o ./bpip
+  ./scripts/pip_parity.sh
   ```
-- For any CLI compatibility or output change, diff `./bpip` output directly against `pip` on the same Python environment (`diff -u <(python3 -m pip ...) <(./bpip ...)`).
+- For any CLI compatibility or output change, diff `./bpip` output directly against `pip` on the same Python environment (`diff -u <(python3 -m pip ...) <(./bpip ...)`). `scripts/pip_parity.sh` runs that comparison for `list`, `freeze`, `check`, `show`, `hash`, and `uninstall` using locally built wheels (pip 26.x required; no PyPI access during the checks).
 - Never commit secrets, tokens, `.blood/` store files, compiled binaries (`/bpip`), or local test caches.
 
 ## Compatibility Philosophy
