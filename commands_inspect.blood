@@ -1016,8 +1016,8 @@ pub fn cmd_freeze(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
             }
             if trimmed.starts_with("-e ") || trimmed.starts_with("--editable ") || trimmed.starts_with("--editable=") {
                 if extract_editable_req_name(trimmed) is .Some(norm) {
-                    if by_norm.get_view(norm) is .Some(idx_v) {
-                        let d_idx: u64 = idx_v.to_owned()
+                    if (try by_norm.get(norm)).ok() is .Some(idx_v) {
+                        let d_idx: u64 = idx_v
                         if !emitted.contains(norm) {
                             out.push_str(format_freeze_line(all_dists[d_idx]))
                             out.push_byte('\n')
@@ -1054,8 +1054,8 @@ pub fn cmd_freeze(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
             }
             let cleaned = strip_req_inline_comment(trimmed)
             if (try parse_requirement(cleaned)).ok() is .Some(req) {
-                if by_norm.get_view(req.normalized_name) is .Some(idx_v) {
-                    let d_idx: u64 = idx_v.to_owned()
+                if (try by_norm.get(req.normalized_name)).ok() is .Some(idx_v) {
+                    let d_idx: u64 = idx_v
                     if !emitted.contains(req.normalized_name) {
                         out.push_str(format_freeze_line(all_dists[d_idx]))
                         out.push_byte('\n')
@@ -1164,8 +1164,8 @@ pub fn cmd_show(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
 
     for q in queries {
         let norm = normalize_name(q)
-        if by_norm.get_view(norm) is .Some(idx_v) {
-            let d_idx: u64 = idx_v.to_owned()
+        if (try by_norm.get(norm)).ok() is .Some(idx_v) {
+            let d_idx: u64 = idx_v
             if !seen_found.contains(norm) {
                 seen_found.insert(norm)
                 found_indices.push(d_idx)
@@ -1328,7 +1328,7 @@ pub fn cmd_check(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
                     continue
                 }
             }
-            match installed_map.get_view(req.normalized_name) {
+            match (try installed_map.get(req.normalized_name)).ok() {
                 .None => {
                     out.push_str(d.name)
                     out.push_byte(' ')
@@ -1339,7 +1339,7 @@ pub fn cmd_check(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
                     has_broken = true
                 }
                 .Some(inst_idx_v) => {
-                    let inst = all_dists[inst_idx_v.to_owned()]
+                    let inst = all_dists[inst_idx_v]
                     if !req.specifiers.is_empty() {
                         if (try parse_version(inst.version)).ok() is .Some(inst_ver) {
                             if !req.specifiers.contains(inst_ver, true) {

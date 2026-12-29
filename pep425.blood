@@ -169,8 +169,8 @@ pub fn wheel_rank_in_map(wf: WheelFilename, rank_map: Map<str, u64>) -> Option<u
     let best: Option<u64> = .None
     for wt in wf.tags {
         let key = wt.to_str()
-        if rank_map.get_view(key) is .Some(idx) {
-            let rank: u64 = idx.to_owned()
+        if (try rank_map.get(key)).ok() is .Some(idx) {
+            let rank: u64 = idx
             match best {
                 .None => best = .Some(rank)
                 .Some(prev) => if rank < prev { best = .Some(rank) }

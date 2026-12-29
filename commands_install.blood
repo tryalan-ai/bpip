@@ -1708,8 +1708,8 @@ pub fn cmd_install(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
     for idx in 0..to_install.len() {
         if cached_metas[idx] is .Some(cm) {
             for t in cm.tops {
-                let cur = match top_counts.get_view(t) {
-                    .Some(c) => c.to_owned()
+                let cur = match (try top_counts.get(t)).ok() {
+                    .Some(c) => c
                     .None => 0u64
                 }
                 top_counts.insert(t.clone(), cur + 1)
@@ -1724,8 +1724,8 @@ pub fn cmd_install(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
     let shared_keys = top_counts.keys_view()
     for i in 0..shared_keys.len() {
         let k = shared_keys[i]
-        if top_counts.get_view(k) is .Some(c) {
-            if c.to_owned() > 1 {
+        if (try top_counts.get(k)).ok() is .Some(c) {
+            if c > 1 {
                 std.sys.Fs.make_dir_all(std.path.join(scheme.purelib, k)) ?? ()
                 if scheme.platlib != scheme.purelib {
                     std.sys.Fs.make_dir_all(std.path.join(scheme.platlib, k)) ?? ()
