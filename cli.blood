@@ -440,7 +440,8 @@ pub fn run_cli(argv: [str]) -> u8 needs {
     let venv_hint = std.sys.Env.var("VIRTUAL_ENV") ?? ""
     apply_env_and_config(mut g, cmd, venv_hint)
 
-    let env_res = try detect_python_env_opts(g.python, false)
+    let load_tags = cmd == "index" || (cmd == "list" && list_needs_network(cmd_args.view_of()))
+    let env_res = try detect_python_env_opts(g.python, load_tags)
     let env = match env_res {
         .Ok(e) => e
         .Err(ioe) => {
