@@ -1385,8 +1385,13 @@ priv fn obtain_wheel_for_package(
             write_out_str("Obtaining file://$ep\n")?
         }
         std.sys.Fs.make_dir_all(build_out_dir)?
+        let isolation = make_build_isolation_opts(
+            opts.no_build_isolation,
+            install_build_index_config(opts, http_opts),
+            opts.pre,
+        )
         let built_res: Option<str> = try {
-            Option.Some(build_wheel_from_source(ep, build_out_dir, env, opts.no_build_isolation, true, silent)?)
+            Option.Some(build_wheel_from_source(ep, build_out_dir, env, isolation, true, silent)?)
         } catch {
             WheelError { path, message } => {
                 write_err_str("ERROR: Failed building editable wheel for '$path': $message")
@@ -1411,8 +1416,13 @@ priv fn obtain_wheel_for_package(
             write_out_str("Processing $lp\n")?
         }
         std.sys.Fs.make_dir_all(build_out_dir)?
+        let isolation = make_build_isolation_opts(
+            opts.no_build_isolation,
+            install_build_index_config(opts, http_opts),
+            opts.pre,
+        )
         let built_res: Option<str> = try {
-            Option.Some(build_wheel_from_source(lp, build_out_dir, env, opts.no_build_isolation, false, silent)?)
+            Option.Some(build_wheel_from_source(lp, build_out_dir, env, isolation, false, silent)?)
         } catch {
             WheelError { path, message } => {
                 write_err_str("ERROR: Failed building wheel for '$path': $message")
@@ -1447,8 +1457,13 @@ priv fn obtain_wheel_for_package(
         write_out_str("Building wheel for ${pkg.name} (${cand.filename})\n")?
     }
     std.sys.Fs.make_dir_all(build_out_dir)?
+    let isolation = make_build_isolation_opts(
+        opts.no_build_isolation,
+        install_build_index_config(opts, http_opts),
+        opts.pre,
+    )
     let built_res: Option<str> = try {
-        Option.Some(build_wheel_from_source(archive_path, build_out_dir, env, opts.no_build_isolation, false, silent)?)
+        Option.Some(build_wheel_from_source(archive_path, build_out_dir, env, isolation, false, silent)?)
     } catch {
         WheelError { path, message } => {
             write_err_str("ERROR: Failed building wheel for '$path': $message")
@@ -1893,6 +1908,7 @@ pub fn cmd_download(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
     std.sys.Fs.make_dir_all(opts.dest_dir)?
     let downloaded_names: Vec<str> = []
     warm_archive_cache(resolved.view_of(), hash_map, eff_env, index_cfg, res_opts)
+    let download_isolation = make_build_isolation_opts(opts.no_build_isolation, index_cfg, opts.pre)
 
     for pkg in resolved {
         let pkg_hashes = lookup_pkg_hashes(pkg.normalized_name, hash_map)
@@ -1925,7 +1941,7 @@ pub fn cmd_download(args: [str], g: GlobalOpts, env: PythonEnv) -> u8 needs {
                 downloaded_names.push(pkg.name.clone())
             } else {
                 let built_res: Option<str> = try {
-                    Option.Some(build_wheel_from_source(lp, opts.dest_dir, eff_env, opts.no_build_isolation, false, silent)?)
+                    Option.Some(build_wheel_from_source(lp, opts.dest_dir, eff_env, download_isolation, false, silent)?)
                 } catch {
                     WheelError { path, message } => {
                         write_err_str("ERROR: Failed packaging '$path': $message")
