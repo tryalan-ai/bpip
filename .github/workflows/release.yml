@@ -43,19 +43,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang libcurl4-openssl-dev
 
-      - name: Install Blood from package.lock
-        run: |
-          set -euo pipefail
-          REF=$(awk -F '"' '/^[[:space:]]*ref:/ { print $2 }' package.lock | sort -u)
-          if [[ ! $REF =~ ^refs/tags/v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo 'package.lock must pin one Blood release tag' >&2
-            exit 1
-          fi
-          VER="${REF#refs/tags/v}"
-          curl -fsSLo install.sh "https://github.com/anomalyco/blood/raw/${REF}/tools/install/install.sh"
-          sh install.sh --version "$VER"
-          rm -f install.sh
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Install pinned Blood toolchain
+        run: bash scripts/install-blood.sh
 
       - name: Verify Blood toolchain
         run: blood --version

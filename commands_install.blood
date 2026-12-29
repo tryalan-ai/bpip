@@ -1377,7 +1377,7 @@ priv fn obtain_wheel_for_package(
     silent: bool
 ) -> Option<(str, bool)> needs {
     std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio,
-    std.sys.Clock, FastHttp
+    std.sys.Clock, FastHttp, std.tasks.Tasks
 } fails { std.sys.IoError } {
     // Case 1: Editable local project (-e)
     if pkg.editable_path is .Some(ep) {

@@ -21,14 +21,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang libcurl4-openssl-dev
 
-      - name: Install Blood from package.lock
-        run: |
-          REF=$(python3 -c 'import re; text=open("package.lock", encoding="utf-8").read(); m=re.search(r"ref: \"refs/tags/(v[0-9]+\.[0-9]+\.[0-9]+)\"", text); assert m, "package.lock is missing a refs/tags/vX.Y.Z pin"; print(m.group(1))')
-          VER="${REF#v}"
-          curl -fsSLO "https://github.com/anomalyco/blood/raw/refs/tags/${REF}/tools/install/install.sh"
-          sh install.sh --version "$VER"
-          rm -f install.sh
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Install pinned Blood toolchain
+        run: bash scripts/install-blood.sh
 
       - name: Verify Blood toolchain
         run: blood --version

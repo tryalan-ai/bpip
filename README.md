@@ -153,7 +153,7 @@ Reproduce locally:
 ## Known Limitations
 
 - VCS (`git+https://...`) cloning is not yet implemented.
-- On macOS APFS, warm installs use single-syscall `clonefile(2)` directory cloning from the unpacked wheel cache; Linux falls back to parallel file copies (reflink/`FICLONE` support can be added similarly).
+- Private index authentication (`.netrc` / embedded credentials) and installing from PEP 751 `pylock.toml` lockfiles are not yet implemented (`bpip lock` already writes `pylock.toml`).
 
 ## Contributing
 

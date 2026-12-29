@@ -27,18 +27,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang libcurl4-openssl-dev
 
-      - name: Install Blood from package.lock
-        run: |
-          tag="$(grep -o 'refs/tags/v[0-9][0-9.]*' package.lock | head -n1 | sed 's#refs/tags/##')"
-          if [ -z "$tag" ]; then
-            echo "could not read Blood tag from package.lock" >&2
-            exit 1
-          fi
-          echo "Installing Blood $tag"
-          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-          sh install.sh --version "${tag#v}"
-          rm -f install.sh
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Install pinned Blood toolchain
+        run: bash scripts/install-blood.sh
 
       - name: Verify Blood toolchain
         run: blood --version
@@ -63,3 +53,4 @@ jobs:
           PYTHON="$RUNNER_TEMP/pip-host/bin/python" \
           PIP_FIND_LINKS="$RUNNER_TEMP/pip-wheels" \
           ./scripts/pip_parity.sh
+          "$RUNNER_TEMP/pip-host/bin/python" tests/test_wheel_candidates.py

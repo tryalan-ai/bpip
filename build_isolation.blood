@@ -34,7 +34,7 @@ priv fn isolated_child_env(scripts_dir: str) -> Vec<str> needs { std.sys.Env } {
     let vars = std.sys.Env.vars()
     for pair in vars {
         let key = pair.0
-        if key == "PYTHONPATH" || key == "PYTHONHOME" || key == "PYTHONSTARTUP" || key == "PYTHONNOUSERSITE" || key == "PATH" {
+        if key == "PYTHONPATH" || key == "PYTHONHOME" || key == "PYTHONSTARTUP" || key == "PYTHONNOUSERSITE" || key == "__PYVENV_LAUNCHER__" || key == "PATH" {
             continue
         }
         entries.push("${key}=${pair.1}")
