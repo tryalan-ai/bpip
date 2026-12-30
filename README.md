@@ -1,5 +1,7 @@
 # bpip
 
+[![BloodPkg](https://bloodpkg.org/badge/tryalan-ai/bpip.svg)](https://bloodpkg.org/pkg/tryalan-ai/bpip/)
+
 **A drop-in `pip` implementation written in [Blood](https://github.com/anomalyco/blood).**
 
 `bpip` compiles to a single **~2.8 MB native binary** (linking only `libSystem` on macOS, lazy-loading system `libcurl` via `dlopen` on first network request) with zero Python runtime startup overhead for environment inspection, dependency resolution, and wheel installation, while targeting full CLI and output compatibility with `pip 26.x`.
